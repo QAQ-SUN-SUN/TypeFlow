@@ -1,0 +1,613 @@
+import AppKit
+import InputMethodKit
+
+private struct GrabbedSegment {
+    let text: String
+    /// Start location in client UTF-16 coordinates, or nil if client does not support range replacement
+    let startLocation: Int?
+    let originalUTF16Length: Int
+    let originalCharCount: Int
+}
+
+private struct ActiveReplacementSession {
+    let action: TransformAction
+    let originalText: String
+    var candidates: [String]
+    var selectedIndex: Int
+    /// Start location in client UTF-16 coordinates if supported
+    let baseLocation: Int?
+    var currentUTF16Length: Int
+    var currentCharCount: Int
+    let cursorRect: NSRect
+    let latencyMs: Int?
+}
+
+@objc(TypeFlowInputController)
+public final class TypeFlowInputController: IMKInputController {
+    private var shadowBuffer: String = ""
+    private var activeSession: ActiveReplacementSession?
+    private var inFlightTask: Task<Void, Never>?
+
+    // Double-tap Right Shift detection
+    private var rightShiftDownAlone = false
+    private var lastRightShiftTapTime: TimeInterval = 0
+    private let doubleTapThreshold: TimeInterval = 0.35
+
+    private weak var lastClient: AnyObject?
+
+    public override func recognizedEvents(_ sender: Any!) -> Int {
+        let mask: NSEvent.EventTypeMask = [.keyDown, .flagsChanged]
+        return Int(mask.rawValue)
+    }
+
+    public override func activateServer(_ sender: Any!) {
+        super.activateServer(sender)
+        lastClient = sender as AnyObject
+        resetTransientState()
+    }
+
+    public override func deactivateServer(_ sender: Any!) {
+        super.deactivateServer(sender)
+        resetTransientState()
+    }
+
+    public override func commitComposition(_ sender: Any!) {
+        super.commitComposition(sender)
+        resetTransientState()
+    }
+
+    private func resetTransientState() {
+        inFlightTask?.cancel()
+        inFlightTask = nil
+        activeSession = nil
+        shadowBuffer = ""
+        rightShiftDownAlone = false
+        Task { @MainActor in
+            FloatingCandidatePanel.shared.hide()
+        }
+    }
+
+    // MARK: - Event Handling
+
+    public override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
+        guard let event = event, let client = sender as? (IMKTextInput & NSObjectProtocol) else {
+            return false
+        }
+        lastClient = client
+
+        if event.type == .flagsChanged {
+            return handleFlagsChanged(event, client: client)
+        }
+
+        guard event.type == .keyDown else {
+            return false
+        }
+
+        // Any normal key cancels pending single Right-Shift tap
+        rightShiftDownAlone = false
+
+        // 1. If a request is in flight, Esc cancels it
+        if inFlightTask != nil {
+            if event.keyCode == 53 { // Escape
+                cancelInFlight()
+                return true
+            }
+            // Otherwise cancel in-flight and let user keep typing seamlessly
+            cancelInFlight()
+        }
+
+        // 2. If candidate adjustment HUD is active, handle quick selection / revert
+        if let session = activeSession {
+            if handleActiveSessionKey(event, session: session, client: client) {
+                return true
+            } else {
+                // Any other typing confirms current candidate and continues normal handling
+                dismissActiveSession()
+            }
+        }
+
+        // 3. Check configured hotkeys
+        let config = ConfigStore.shared.config
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+        if config.convertHotkey.matches(event: event) {
+            triggerTransform(action: .convert, client: client)
+            return true
+        }
+
+        // Option + Shift + Return -> Polish
+        if flags == [.option, .shift] && (event.keyCode == 36 || event.keyCode == 76) {
+            triggerTransform(action: .polish, client: client)
+            return true
+        }
+
+        // Control + Option + Return -> Translate
+        if flags == [.control, .option] && (event.keyCode == 36 || event.keyCode == 76) {
+            triggerTransform(action: .translate, client: client)
+            return true
+        }
+
+        // 4. Normal passthrough typing: update ShadowBuffer and return false for zero interference
+        updateShadowBuffer(with: event)
+        return false
+    }
+
+    private func handleFlagsChanged(_ event: NSEvent, client: IMKTextInput & NSObjectProtocol) -> Bool {
+        guard ConfigStore.shared.config.enableDoubleTapRightShift else { return false }
+
+        // KeyCode 60 is Right Shift on macOS
+        if event.keyCode == 60 {
+            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            if flags == [.shift] {
+                rightShiftDownAlone = true
+            } else if flags.isEmpty && rightShiftDownAlone {
+                rightShiftDownAlone = false
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastRightShiftTapTime <= doubleTapThreshold {
+                    lastRightShiftTapTime = 0
+                    triggerTransform(action: .convert, client: client)
+                } else {
+                    lastRightShiftTapTime = now
+                }
+            } else {
+                rightShiftDownAlone = false
+            }
+        } else {
+            rightShiftDownAlone = false
+        }
+        return false
+    }
+
+    private func handleActiveSessionKey(
+        _ event: NSEvent,
+        session: ActiveReplacementSession,
+        client: IMKTextInput & NSObjectProtocol
+    ) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+        // Esc -> Revert to original raw text
+        if event.keyCode == 53 && flags.isEmpty {
+            revertSession(session, client: client)
+            return true
+        }
+
+        // Return -> Confirm current candidate and close HUD
+        if (event.keyCode == 36 || event.keyCode == 76) && flags.isEmpty {
+            dismissActiveSession()
+            return true
+        }
+
+        // Multi-candidate selection via 1..4 or Up/Down arrows
+        if session.candidates.count > 1 && flags.isEmpty {
+            if let chars = event.charactersIgnoringModifiers,
+               let digit = Int(chars),
+               digit >= 1 && digit <= session.candidates.count {
+                switchCandidate(to: digit - 1, client: client)
+                return true
+            }
+
+            if event.keyCode == 125 { // Down arrow
+                let next = (session.selectedIndex + 1) % session.candidates.count
+                switchCandidate(to: next, client: client)
+                return true
+            }
+
+            if event.keyCode == 126 { // Up arrow
+                let prev = (session.selectedIndex - 1 + session.candidates.count) % session.candidates.count
+                switchCandidate(to: prev, client: client)
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private func updateShadowBuffer(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection([.command, .option, .control])
+
+        // Command or Control shortcuts invalidate continuous typing buffer
+        if flags.contains(.command) || flags.contains(.control) {
+            shadowBuffer = ""
+            return
+        }
+
+        switch event.keyCode {
+        case 51: // Backspace
+            if flags.contains(.option) {
+                // Option+Backspace deletes last word
+                while shadowBuffer.last == " " { shadowBuffer.removeLast() }
+                while let last = shadowBuffer.last, last != " " { shadowBuffer.removeLast() }
+            } else if !shadowBuffer.isEmpty {
+                shadowBuffer.removeLast()
+            }
+        case 36, 76, 48, 53, 123, 124, 125, 126, 115, 119, 116, 121:
+            // Return, Tab, Esc, Arrows, Home, End, PageUp, PageDown
+            shadowBuffer = ""
+        default:
+            guard !flags.contains(.option), let chars = event.characters, !chars.isEmpty else {
+                return
+            }
+            for scalar in chars.unicodeScalars {
+                if scalar.value >= 0x20 && scalar.value != 0x7F {
+                    shadowBuffer.append(Character(scalar))
+                }
+            }
+            if shadowBuffer.count > 300 {
+                shadowBuffer = String(shadowBuffer.suffix(300))
+            }
+        }
+    }
+
+    // MARK: - Grabbing & Transforming
+
+    private func triggerTransform(action: TransformAction, client: IMKTextInput & NSObjectProtocol) {
+        inFlightTask?.cancel()
+        activeSession = nil
+
+        guard let segment = grabSegment(for: action, client: client) else {
+            let rect = caretRect(for: client)
+            Task { @MainActor in
+                FloatingCandidatePanel.shared.show(
+                    state: .error(message: "未检测到可转换的文本，请先输入或选中内容"),
+                    near: rect,
+                    autoHideAfter: 2.0
+                )
+            }
+            return
+        }
+
+        let config = ConfigStore.shared.config
+        let rect = caretRect(for: client)
+
+        Task { @MainActor in
+            FloatingCandidatePanel.shared.show(
+                state: .loading(action: action, preview: ""),
+                near: rect,
+                autoHideAfter: nil
+            )
+        }
+
+        inFlightTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await LLMClient.shared.streamTransform(
+                    input: segment.text,
+                    action: action,
+                    config: config
+                ) { partials in
+                    let primary = partials.first ?? ""
+                    Task { @MainActor in
+                        FloatingCandidatePanel.shared.show(
+                            state: .loading(action: action, preview: primary),
+                            near: rect,
+                            autoHideAfter: nil
+                        )
+                    }
+                }
+
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    self.applyTransformResult(
+                        result,
+                        action: action,
+                        segment: segment,
+                        cursorRect: rect,
+                        client: client
+                    )
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                await MainActor.run {
+                    self.inFlightTask = nil
+                    FloatingCandidatePanel.shared.show(
+                        state: .error(message: error.localizedDescription),
+                        near: rect,
+                        autoHideAfter: 3.5
+                    )
+                }
+            }
+        }
+    }
+
+    private func grabSegment(for action: TransformAction, client: IMKTextInput & NSObjectProtocol) -> GrabbedSegment? {
+        let sel = client.selectedRange()
+
+        // Strategy A: Explicit selection takes top priority
+        if sel.location != NSNotFound && sel.length > 0 {
+            if let selected = client.attributedSubstring(from: sel)?.string,
+               !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return GrabbedSegment(
+                    text: selected,
+                    startLocation: sel.location,
+                    originalUTF16Length: sel.length,
+                    originalCharCount: selected.count
+                )
+            }
+        }
+
+        // Strategy B: Read context before cursor via IMKTextInput
+        if sel.location != NSNotFound && sel.location > 0 {
+            let lookback = min(sel.location, 240)
+            let range = NSRange(location: sel.location - lookback, length: lookback)
+            if let beforeText = client.attributedSubstring(from: range)?.string, !beforeText.isEmpty {
+                let extracted = extractTailSegment(from: beforeText, action: action)
+                if !extracted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let utf16Len = (extracted as NSString).length
+                    return GrabbedSegment(
+                        text: extracted,
+                        startLocation: sel.location - utf16Len,
+                        originalUTF16Length: utf16Len,
+                        originalCharCount: extracted.count
+                    )
+                }
+            }
+        }
+
+        // Strategy C: Fallback to ShadowBuffer (e.g., Terminal / Electron apps)
+        let fallback = shadowBuffer.trimmingCharacters(in: .newlines)
+        if !fallback.trimmingCharacters(in: .whitespaces).isEmpty {
+            let utf16Len = (fallback as NSString).length
+            let startLoc: Int? = (sel.location != NSNotFound && sel.location >= utf16Len)
+                ? (sel.location - utf16Len)
+                : nil
+            return GrabbedSegment(
+                text: fallback,
+                startLocation: startLoc,
+                originalUTF16Length: utf16Len,
+                originalCharCount: fallback.count
+            )
+        }
+
+        return nil
+    }
+
+    private func extractTailSegment(from beforeText: String, action: TransformAction) -> String {
+        // 1. Cut at the last newline
+        let lineTail: String
+        if let newlineIdx = beforeText.lastIndex(where: { $0 == "\n" || $0 == "\r" }) {
+            lineTail = String(beforeText[beforeText.index(after: newlineIdx)...])
+        } else {
+            lineTail = beforeText
+        }
+
+        // 2. If ShadowBuffer matches the tail, prefer exact shadowBuffer slice
+        if !shadowBuffer.isEmpty && lineTail.hasSuffix(shadowBuffer) {
+            return shadowBuffer
+        }
+
+        // 3. For Convert mode, if there is already Chinese before the newly typed Latin/Pinyin, grab only the Latin tail
+        if action == .convert {
+            if let lastCJKIndex = lineTail.lastIndex(where: { isCJKOrChinesePunctuation($0) }) {
+                let afterCJK = String(lineTail[lineTail.index(after: lastCJKIndex)...])
+                if !afterCJK.trimmingCharacters(in: .whitespaces).isEmpty {
+                    return afterCJK
+                }
+            }
+        }
+
+        return lineTail
+    }
+
+    private func isCJKOrChinesePunctuation(_ ch: Character) -> Bool {
+        for scalar in ch.unicodeScalars {
+            let v = scalar.value
+            if (0x4E00...0x9FFF).contains(v) || (0x3000...0x303F).contains(v) || (0xFF00...0xFFEF).contains(v) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // MARK: - Applying, Switching, and Reverting
+
+    @MainActor
+    private func applyTransformResult(
+        _ result: LLMStreamResult,
+        action: TransformAction,
+        segment: GrabbedSegment,
+        cursorRect: NSRect,
+        client: IMKTextInput & NSObjectProtocol
+    ) {
+        inFlightTask = nil
+        guard let primary = result.candidates.first else { return }
+
+        replaceTextInClient(
+            client,
+            baseLocation: segment.startLocation,
+            oldUTF16Length: segment.originalUTF16Length,
+            oldCharCount: segment.originalCharCount,
+            newText: primary
+        )
+
+        shadowBuffer = ""
+
+        let session = ActiveReplacementSession(
+            action: action,
+            originalText: segment.text,
+            candidates: result.candidates,
+            selectedIndex: 0,
+            baseLocation: segment.startLocation,
+            currentUTF16Length: (primary as NSString).length,
+            currentCharCount: primary.count,
+            cursorRect: cursorRect,
+            latencyMs: result.totalMs
+        )
+        activeSession = session
+
+        let hud = FloatingCandidatePanel.shared
+        hud.model.onSelectCandidate = { [weak self, weak client] idx in
+            guard let self, let client else { return }
+            self.switchCandidate(to: idx, client: client)
+        }
+        hud.model.onRevert = { [weak self, weak client] in
+            guard let self, let client, let current = self.activeSession else { return }
+            self.revertSession(current, client: client)
+        }
+
+        let hideAfter = ConfigStore.shared.config.candidateAutoHideSeconds
+        hud.show(
+            state: .ready(
+                action: action,
+                candidates: result.candidates,
+                selectedIndex: 0,
+                latencyMs: result.totalMs
+            ),
+            near: cursorRect,
+            autoHideAfter: hideAfter
+        )
+    }
+
+    private func switchCandidate(to index: Int, client: IMKTextInput & NSObjectProtocol) {
+        guard var session = activeSession,
+              index >= 0 && index < session.candidates.count,
+              index != session.selectedIndex else {
+            return
+        }
+
+        let chosen = session.candidates[index]
+        replaceTextInClient(
+            client,
+            baseLocation: session.baseLocation,
+            oldUTF16Length: session.currentUTF16Length,
+            oldCharCount: session.currentCharCount,
+            newText: chosen
+        )
+
+        session.selectedIndex = index
+        session.currentUTF16Length = (chosen as NSString).length
+        session.currentCharCount = chosen.count
+        activeSession = session
+
+        let hideAfter = ConfigStore.shared.config.candidateAutoHideSeconds
+        Task { @MainActor in
+            FloatingCandidatePanel.shared.show(
+                state: .ready(
+                    action: session.action,
+                    candidates: session.candidates,
+                    selectedIndex: index,
+                    latencyMs: session.latencyMs
+                ),
+                near: session.cursorRect,
+                autoHideAfter: hideAfter
+            )
+        }
+    }
+
+    private func revertSession(_ session: ActiveReplacementSession, client: IMKTextInput & NSObjectProtocol) {
+        replaceTextInClient(
+            client,
+            baseLocation: session.baseLocation,
+            oldUTF16Length: session.currentUTF16Length,
+            oldCharCount: session.currentCharCount,
+            newText: session.originalText
+        )
+        shadowBuffer = session.originalText
+        dismissActiveSession()
+    }
+
+    private func dismissActiveSession() {
+        activeSession = nil
+        Task { @MainActor in
+            FloatingCandidatePanel.shared.hide()
+        }
+    }
+
+    private func cancelInFlight() {
+        inFlightTask?.cancel()
+        inFlightTask = nil
+        Task { @MainActor in
+            FloatingCandidatePanel.shared.hide()
+        }
+    }
+
+    private func replaceTextInClient(
+        _ client: IMKTextInput & NSObjectProtocol,
+        baseLocation: Int?,
+        oldUTF16Length: Int,
+        oldCharCount: Int,
+        newText: String
+    ) {
+        if let baseLocation {
+            let range = NSRange(location: baseLocation, length: oldUTF16Length)
+            client.insertText(newText, replacementRange: range)
+        } else {
+            // Fallback for terminals / clients without replacementRange support
+            sendBackspaces(count: oldCharCount)
+            client.insertText(newText, replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
+    }
+
+    private func sendBackspaces(count: Int) {
+        guard count > 0, let source = CGEventSource(stateID: .hidSystemState) else { return }
+        for _ in 0..<count {
+            let down = CGEvent(keyboardEventSource: source, virtualKey: 51, keyDown: true)
+            let up = CGEvent(keyboardEventSource: source, virtualKey: 51, keyDown: false)
+            down?.post(tap: .cghidEventTap)
+            up?.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func caretRect(for client: IMKTextInput & NSObjectProtocol) -> NSRect {
+        var actualRange = NSRange(location: NSNotFound, length: 0)
+        let sel = client.selectedRange()
+        let queryRange = NSRange(location: sel.location == NSNotFound ? 0 : sel.location, length: 0)
+        return client.firstRect(forCharacterRange: queryRange, actualRange: &actualRange)
+    }
+
+    // MARK: - System Input Source Menu
+
+    public override func menu() -> NSMenu! {
+        let menu = NSMenu(title: "TypeFlow")
+        let config = ConfigStore.shared.config
+
+        let header = NSMenuItem(title: "当前模型：\(config.activeProfile.name)", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+
+        let profilesMenu = NSMenu(title: "切换模型")
+        for profile in config.profiles {
+            let item = NSMenuItem(title: profile.name, action: #selector(selectProfileFromMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = profile.id
+            item.state = (profile.id == config.activeProfileID) ? .on : .off
+            profilesMenu.addItem(item)
+        }
+        let switchItem = NSMenuItem(title: "切换模型配置", action: nil, keyEquivalent: "")
+        switchItem.submenu = profilesMenu
+        menu.addItem(switchItem)
+
+        menu.addItem(.separator())
+
+        let periodItem = NSMenuItem(
+            title: "禁止句尾自动加句号",
+            action: #selector(toggleSuppressPeriod(_:)),
+            keyEquivalent: ""
+        )
+        periodItem.target = self
+        periodItem.state = config.suppressTrailingPeriod ? .on : .off
+        menu.addItem(periodItem)
+
+        let prefsItem = NSMenuItem(title: "偏好设置与测试台…", action: #selector(openPreferences(_:)), keyEquivalent: ",")
+        prefsItem.target = self
+        menu.addItem(prefsItem)
+
+        return menu
+    }
+
+    @objc private func selectProfileFromMenu(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? UUID {
+            ConfigStore.shared.selectProfile(id: id)
+        }
+    }
+
+    @objc private func toggleSuppressPeriod(_ sender: NSMenuItem) {
+        ConfigStore.shared.config.suppressTrailingPeriod.toggle()
+    }
+
+    @objc private func openPreferences(_ sender: Any?) {
+        Task { @MainActor in
+            PreferencesWindowController.shared.show()
+        }
+    }
+}
