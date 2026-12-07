@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""
+TypeFlow Host Server — 统一主机模型中转服务（零第三方依赖，Python 3.9+）
+
+所有客户端（Windows / iOS / macOS）不直接调用外部 LLM，也不存储 API Key，
+统一通过本服务的 HTTP + SSE 接口进行流式拼音转换、润色与翻译。
+
+启动方式：
+    python3 server/typeflow_server.py
+    python3 server/typeflow_server.py --config server/config.json --port 8765
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
+
+LIST_PREFIX_RE = re.compile(r"^(?:[1-4][\.\)、]\s+|-\s+)")
+
+DEFAULT_PROTECTED_TERMS = [
+    "API", "SDK", "Git", "PR", "Docker", "Kubernetes", "Swift", "Python", "C#",
+    "React", "TypeScript", "JavaScript", "JSON", "YAML", "SQL", "LLM",
+    "Claude", "Gemini", "OpenAI", "macOS", "iOS", "Windows", "Xcode", "HTTP", "URL",
+    "SSH", "CLI", "MCP", "Bug", "Issue", "Commit", "Branch", "Merge",
+]
+
+
+def build_system_prompt(action: str, options: Dict[str, Any]) -> str:
+    suppress_period = bool(options.get("suppress_trailing_period", True))
+    add_cjk_spacing = bool(options.get("add_cjk_spacing", True))
+    enable_multi = bool(options.get("enable_multi_candidates", True))
+    raw_terms = options.get("protected_terms")
+    terms_list = raw_terms if isinstance(raw_terms, list) and raw_terms else DEFAULT_PROTECTED_TERMS
+    terms = ", ".join(str(t).strip() for t in terms_list if str(t).strip())
+
+    period_rule = (
+        "绝对禁止在输出末尾添加句号（。或 .），除非原文本身末尾明确带有句号；句中按需使用逗号、顿号、问号或感叹号即可。"
+        if suppress_period
+        else "按自然语境合理使用标点符号。"
+    )
+    spacing_rule = (
+        "中文与英文/数字之间加一个半角空格。"
+        if add_cjk_spacing
+        else "不要刻意在中英文之间插入额外空格。"
+    )
+
+    if enable_multi and action == "convert":
+        candidate_rule = (
+            "输出格式：\n"
+            "- 第 1 行直接输出最自然、最准确的主结果。\n"
+            "- 仅当输入存在真实的同音词或断句歧义时，才在后续最多 2 行各输出 1 个备选结果；若无明显歧义，只输出 1 行。\n"
+            "- 严禁输出序号、解释、引号或 Markdown 标记。"
+        )
+    else:
+        candidate_rule = "只输出最终结果文本本身，严禁输出任何解释、序号、引号或 Markdown 标记。"
+
+    if action == "polish":
+        return (
+            "你是一个文字润色助手。在不改变原意和专业术语的前提下，将用户输入润色得更自然、清晰、地道（保持原语言与原有换行结构）。\n"
+            "规则：\n"
+            f"1. 严格保留代码、URL、路径、英文技术词与以下保护词：{terms}\n"
+            f"2. {period_rule}\n"
+            f"3. {spacing_rule}\n"
+            f"4. {candidate_rule}"
+        )
+
+    if action == "translate":
+        return (
+            "你是一个精准的中英互译引擎：若输入主要是中文（或中文拼音），翻译为地道自然的英文；若输入主要是英文，翻译为地道自然的简体中文。\n"
+            "规则：\n"
+            f"1. 保留代码、URL、文件路径、原有换行结构与专有技术名词（如 {terms}）。\n"
+            f"2. {period_rule}\n"
+            f"3. {spacing_rule}\n"
+            f"4. {candidate_rule}"
+        )
+
+    return (
+        "你是一个极速中英混输拼音转换引擎。将用户盲打的拉丁字母（含全拼、简拼、连打无空格、轻微拼写错误）转换为自然流畅的简体中文。\n"
+        "核心规则：\n"
+        "1. 严格保留英文单词、代码标识符（camelCase/snake_case/kebab-case）、CLI 命令、URL、文件路径、邮箱、数字与缩写，绝不强行汉化。\n"
+        f"2. 优先保留以下保护词表的原样拼写：{terms}\n"
+        f"3. {period_rule}\n"
+        f"4. {spacing_rule}\n"
+        f"5. {candidate_rule}"
+    )
+
+
+def clean_candidate(
+    text: str,
+    original_input: str,
+    suppress_trailing_period: bool,
+    preserve_newlines: bool = False,
+) -> str:
+    s = text.strip()
+    if s.startswith("```") and s.endswith("```"):
+        s = s.strip("`").strip()
+
+    if not preserve_newlines and not original_input.lstrip().startswith("1."):
+        s = LIST_PREFIX_RE.sub("", s)
+
+    if suppress_trailing_period:
+        trimmed_orig = original_input.strip()
+        orig_ended_with_period = trimmed_orig.endswith("。") or trimmed_orig.endswith(".")
+        if not orig_ended_with_period:
+            while s.endswith("。"):
+                s = s[:-1]
+            if s.endswith(".") and not s.endswith("..."):
+                without_dot = s[:-1]
+                if without_dot and not without_dot[-1].isdigit():
+                    s = without_dot
+
+    return s.strip("\r\n ") if preserve_newlines else s.strip()
+
+
+def parse_candidates(
+    raw_output: str,
+    original_input: str,
+    action: str,
+    options: Dict[str, Any],
+) -> List[str]:
+    normalized = raw_output.replace("\r\n", "\n")
+    suppress_period = bool(options.get("suppress_trailing_period", True))
+    enable_multi = bool(options.get("enable_multi_candidates", True))
+
+    if not enable_multi or action != "convert":
+        single = clean_candidate(
+            normalized,
+            original_input,
+            suppress_trailing_period=suppress_period,
+            preserve_newlines=True,
+        )
+        return [single] if single else []
+
+    seen = set()
+    result: List[str] = []
+    for raw_line in normalized.split("\n"):
+        if not raw_line.strip():
+            continue
+        cleaned = clean_candidate(
+            raw_line,
+            original_input,
+            suppress_trailing_period=suppress_period,
+            preserve_newlines=False,
+        )
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+            if len(result) >= 4:
+                break
+    return result
+
+
+class UpstreamError(Exception):
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _extract_delta(payload: str, provider: str) -> Optional[str]:
+    try:
+        obj = json.loads(payload)
+    except json.JSONDecodeError:
+        return None
+
+    if provider == "openai":
+        choices = obj.get("choices")
+        if isinstance(choices, list) and choices:
+            delta = choices[0].get("delta", {})
+            content = delta.get("content")
+            if isinstance(content, str):
+                return content
+        return None
+
+    if provider == "gemini":
+        candidates = obj.get("candidates")
+        if isinstance(candidates, list) and candidates:
+            parts = candidates[0].get("content", {}).get("parts", [])
+            chunks = []
+            for part in parts:
+                if part.get("thought") is True:
+                    continue
+                t = part.get("text")
+                if isinstance(t, str):
+                    chunks.append(t)
+            return "".join(chunks) if chunks else None
+        return None
+
+    if provider == "anthropic":
+        if obj.get("type") == "content_block_delta":
+            text = obj.get("delta", {}).get("text")
+            if isinstance(text, str):
+                return text
+        return None
+
+    return None
+
+
+def build_upstream_request(
+    profile: Dict[str, Any],
+    system_prompt: str,
+    user_text: str,
+) -> urllib.request.Request:
+    provider = str(profile.get("provider", "openai")).lower()
+    base_url = str(profile.get("base_url", "")).strip().rstrip("/")
+    api_key = str(profile.get("api_key", "")).strip()
+    model = str(profile.get("model", "")).strip()
+    temperature = float(profile.get("temperature", 0.1))
+    disable_thinking = bool(profile.get("disable_thinking", True))
+
+    if not base_url:
+        raise UpstreamError(400, f"模型配置 {profile.get('id')} 缺少 base_url")
+
+    headers: Dict[str, str] = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+    }
+
+    if provider == "openai":
+        endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        body: Dict[str, Any] = {
+            "model": model,
+            "stream": True,
+            "temperature": temperature,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_text},
+            ],
+        }
+        if disable_thinking and "gemini-2.5" in model.lower():
+            body["reasoning_effort"] = "none"
+
+    elif provider == "gemini":
+        if base_url.endswith("/openai"):
+            base_url = base_url[:-7]
+        endpoint = f"{base_url}/models/{model}:streamGenerateContent?alt=sse"
+        if api_key:
+            headers["x-goog-api-key"] = api_key
+        gen_cfg: Dict[str, Any] = {"temperature": temperature}
+        if disable_thinking and "2.5" in model.lower():
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        body = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+            "generationConfig": gen_cfg,
+        }
+
+    elif provider == "anthropic":
+        endpoint = base_url if base_url.endswith("/messages") else f"{base_url}/messages"
+        if api_key:
+            headers["x-api-key"] = api_key
+        headers["anthropic-version"] = "2023-06-01"
+        body = {
+            "model": model,
+            "max_tokens": 1024,
+            "stream": True,
+            "temperature": temperature,
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": user_text}],
+        }
+
+    else:
+        raise UpstreamError(400, f"不支持的协议类型: {provider}")
+
+    extra_headers = profile.get("extra_headers")
+    if isinstance(extra_headers, dict):
+        for k, v in extra_headers.items():
+            headers[str(k)] = str(v)
+
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    return urllib.request.Request(endpoint, data=data, headers=headers, method="POST")
+
+
+def stream_upstream(
+    profile: Dict[str, Any],
+    system_prompt: str,
+    user_text: str,
+    timeout: int = 30,
+) -> Generator[str, None, None]:
+    provider = str(profile.get("provider", "openai")).lower()
+    req = build_upstream_request(profile, system_prompt, user_text)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if not payload or payload == "[DONE]":
+                    if payload == "[DONE]":
+                        break
+                    continue
+                delta = _extract_delta(payload, provider)
+                if delta:
+                    yield delta
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="ignore")[:240]
+        raise UpstreamError(e.code, f"上游模型错误 (HTTP {e.code}): {err_body}") from e
+    except urllib.error.URLError as e:
+        raise UpstreamError(502, f"无法连接上游模型: {e.reason}") from e
+
+
+class ServerState:
+    def __init__(self, config_path: Path):
+        self.config_path = config_path
+        self.config: Dict[str, Any] = {}
+        self.reload()
+
+    def reload(self) -> None:
+        if not self.config_path.exists():
+            example = self.config_path.parent / "config.example.json"
+            if example.exists():
+                shutil.copyfile(example, self.config_path)
+            else:
+                raise FileNotFoundError(f"配置文件不存在: {self.config_path}")
+        with self.config_path.open("r", encoding="utf-8") as f:
+            self.config = json.load(f)
+
+    def public_profiles(self) -> List[Dict[str, Any]]:
+        out = []
+        for p in self.config.get("profiles", []):
+            out.append({
+                "id": p.get("id", ""),
+                "name": p.get("name", p.get("id", "")),
+                "provider": p.get("provider", "openai"),
+                "model": p.get("model", ""),
+                "configured": bool(str(p.get("api_key", "")).strip())
+                or any(h in str(p.get("base_url", "")) for h in ("127.0.0.1", "localhost")),
+            })
+        return out
+
+    def resolve_profile(self, profile_id: Optional[str]) -> Dict[str, Any]:
+        profiles = self.config.get("profiles", [])
+        target_id = profile_id or self.config.get("active_profile_id")
+        for p in profiles:
+            if p.get("id") == target_id:
+                return p
+        if profiles:
+            return profiles[0]
+        raise UpstreamError(500, "主机未配置任何模型接口")
+
+
+def make_handler(
+    state: ServerState,
+    upstream_streamer: Callable[[Dict[str, Any], str, str], Generator[str, None, None]] = stream_upstream,
+):
+    class TypeFlowRequestHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            sys.stderr.write(f"[TypeFlowHost] {self.address_string()} - {format % args}\n")
+
+        def _check_auth(self) -> bool:
+            token = str(state.config.get("access_token", "")).strip()
+            if not token:
+                return True
+            auth = self.headers.get("Authorization", "").strip()
+            if auth == f"Bearer {token}":
+                return True
+            self._send_json(401, {"error": "未授权：访问令牌无效或缺失"})
+            return False
+
+        def _send_json(self, code: int, obj: Dict[str, Any]) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_sse_event(self, obj: Dict[str, Any]) -> None:
+            line = f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
+            self.wfile.write(line)
+            self.wfile.flush()
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path == "/health":
+                self._send_json(200, {
+                    "ok": True,
+                    "service": "TypeFlow Host Server",
+                    "version": "0.2.0",
+                    "active_profile_id": state.config.get("active_profile_id", ""),
+                    "profile_count": len(state.config.get("profiles", [])),
+                })
+                return
+
+            if not self._check_auth():
+                return
+
+            if path == "/v1/profiles":
+                self._send_json(200, {
+                    "active_profile_id": state.config.get("active_profile_id", ""),
+                    "profiles": state.public_profiles(),
+                })
+                return
+
+            self._send_json(404, {"error": f"未知路径: {path}"})
+
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if not self._check_auth():
+                return
+
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw_body = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                req_json = json.loads(raw_body.decode("utf-8"))
+            except json.JSONDecodeError:
+                self._send_json(400, {"error": "请求体不是有效的 JSON"})
+                return
+
+            if path == "/v1/reload":
+                try:
+                    state.reload()
+                    self._send_json(200, {"ok": True, "profile_count": len(state.config.get("profiles", []))})
+                except Exception as e:
+                    self._send_json(500, {"error": str(e)})
+                return
+
+            if path == "/v1/transform":
+                self._handle_transform(req_json)
+                return
+
+            self._send_json(404, {"error": f"未知路径: {path}"})
+
+        def _handle_transform(self, req_json: Dict[str, Any]) -> None:
+            text = str(req_json.get("text", ""))
+            action = str(req_json.get("action", "convert")).lower()
+            if action not in ("convert", "polish", "translate"):
+                self._send_json(400, {"error": f"不支持的 action: {action}"})
+                return
+            if not text.strip():
+                self._send_json(400, {"error": "输入文本不能为空"})
+                return
+
+            options = req_json.get("options") if isinstance(req_json.get("options"), dict) else {}
+            profile_id = req_json.get("profile_id")
+            try:
+                profile = state.resolve_profile(profile_id)
+            except UpstreamError as e:
+                self._send_json(e.status_code, {"error": str(e)})
+                return
+
+            system_prompt = build_system_prompt(action, options)
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            start = time.perf_counter()
+            ttft_ms: Optional[int] = None
+            accumulated = ""
+
+            try:
+                for delta in upstream_streamer(profile, system_prompt, text):
+                    if ttft_ms is None:
+                        ttft_ms = int((time.perf_counter() - start) * 1000)
+                    accumulated += delta
+                    partials = parse_candidates(accumulated, text, action, options)
+                    if partials:
+                        self._send_sse_event({"type": "delta", "candidates": partials})
+
+                total_ms = int((time.perf_counter() - start) * 1000)
+                final_candidates = parse_candidates(accumulated, text, action, options)
+                if not final_candidates:
+                    self._send_sse_event({"type": "error", "message": "模型未返回有效文本"})
+                else:
+                    self._send_sse_event({
+                        "type": "done",
+                        "candidates": final_candidates,
+                        "ttft_ms": ttft_ms if ttft_ms is not None else total_ms,
+                        "total_ms": total_ms,
+                        "profile_id": profile.get("id", ""),
+                    })
+            except UpstreamError as e:
+                self._send_sse_event({"type": "error", "message": str(e)})
+            except BrokenPipeError:
+                pass
+            except Exception as e:
+                try:
+                    self._send_sse_event({"type": "error", "message": f"主机处理异常: {e}"})
+                except BrokenPipeError:
+                    pass
+
+    return TypeFlowRequestHandler
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="TypeFlow Host Server (统一主机模型中转服务)")
+    default_cfg = Path(__file__).resolve().parent / "config.json"
+    parser.add_argument("--config", type=Path, default=default_cfg, help="配置文件路径")
+    parser.add_argument("--host", type=str, default=None, help="监听地址（覆盖配置文件）")
+    parser.add_argument("--port", type=int, default=None, help="监听端口（覆盖配置文件）")
+    args = parser.parse_args()
+
+    state = ServerState(args.config)
+    host = args.host or str(state.config.get("host", "0.0.0.0"))
+    port = args.port or int(state.config.get("port", 8765))
+
+    server = ThreadingHTTPServer((host, port), make_handler(state))
+    print(f"TypeFlow Host Server listening on http://{host}:{port}")
+    print(f"Config loaded from: {args.config} ({len(state.config.get('profiles', []))} profiles)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down TypeFlow Host Server...")
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

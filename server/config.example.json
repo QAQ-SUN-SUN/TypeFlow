@@ -1,0 +1,98 @@
+{
+  "host": "0.0.0.0",
+  "port": 8765,
+  "access_token": "",
+  "active_profile_id": "gemini-flash",
+  "profiles": [
+    {
+      "id": "gemini-flash",
+      "name": "Gemini 2.5 Flash (原生极速)",
+      "provider": "gemini",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "api_key": "",
+      "model": "gemini-2.5-flash",
+      "temperature": 0.1,
+      "disable_thinking": true
+    },
+    {
+      "id": "deepseek-chat",
+      "name": "DeepSeek Chat",
+      "provider": "openai",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "",
+      "model": "deepseek-chat",
+      "temperature": 0.1,
+      "disable_thinking": true
+    },
+    {
+      "id": "groq-llama",
+      "name": "Groq (超低延迟)",
+      "provider": "openai",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key": "",
+      "model": "llama-3.3-70b-versatile",
+      "temperature": 0.1,
+      "disable_thinking": true
+    },
+    {
+      "id": "openai-4o-mini",
+      "name": "OpenAI GPT-4o mini",
+      "provider": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "",
+      "model": "gpt-4o-mini",
+      "temperature": 0.1,
+      "disable_thinking": true
+    },
+    {
+      "id": "claude-haiku",
+      "name": "Claude 3.5 Haiku (Anthropic 原生)",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "api_key": "",
+      "model": "claude-3-5-haiku-latest",
+      "temperature": 0.1,
+      "disable_thinking": true
+    },
+    {
+      "id": "siliconflow-qwen",
+      "name": "硅基流动 SiliconFlow (Qwen2.5)",
+      "provider": "openai",
+      "base_url": "https://api.siliconflow.cn/v1",
+      "api_key": "",
+      "model": "Qwen/Qwen2.5-7B-Instruct",
+      "temperature": 0.1,
+      "disable_thinking": true
+    },
+    {
+      "id": "openrouter-gemini",
+      "name": "OpenRouter",
+      "provider": "openai",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key": "",
+      "model": "google/gemini-2.5-flash",
+      "temperature": 0.1,
+      "disable_thinking": true
+    },
+    {
+      "id": "dashscope-qwen",
+      "name": "阿里百炼 DashScope (Qwen Turbo)",
+      "provider": "openai",
+      "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "api_key": "",
+      "model": "qwen-turbo",
+      "temperature": 0.1,
+      "disable_thinking": true
+    },
+    {
+      "id": "custom-gateway",
+      "name": "自定义中转 / OneAPI / NewAPI",
+      "provider": "openai",
+      "base_url": "https://your-gateway.example.com/v1",
+      "api_key": "",
+      "model": "gpt-4o-mini",
+      "temperature": 0.1,
+      "disable_thinking": true
+    }
+  ]
+}

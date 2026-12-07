@@ -1,0 +1,48 @@
+name: TypeFlow
+options:
+  bundleIdPrefix: com.local.typeflow
+  deploymentTarget:
+    iOS: "16.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+
+targets:
+  TypeFlowApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: TypeFlowApp
+      - path: Shared
+    info:
+      path: TypeFlowApp/Info.plist
+    entitlements:
+      path: TypeFlowApp/TypeFlowApp.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.local.typeflow.app
+        TARGETED_DEVICE_FAMILY: "1,2"
+    dependencies:
+      - target: TypeFlowKeyboard
+        embed: true
+
+  TypeFlowKeyboard:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: TypeFlowKeyboard
+      - path: Shared
+    info:
+      path: TypeFlowKeyboard/Info.plist
+    entitlements:
+      path: TypeFlowKeyboard/TypeFlowKeyboard.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.local.typeflow.app.keyboard
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: "YES"

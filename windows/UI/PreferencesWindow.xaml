@@ -1,0 +1,213 @@
+<Window x:Class="TypeFlow.UI.PreferencesWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="TypeFlow 偏好设置与测试台"
+        Width="700"
+        Height="520"
+        MinWidth="640"
+        MinHeight="460"
+        WindowStartupLocation="CenterScreen"
+        Background="#F6F7F9">
+    <Grid Margin="12">
+        <TabControl>
+            <!-- Tab 1: Host & Models -->
+            <TabItem Header="主机与模型">
+                <Grid Margin="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <Border Grid.Row="0" Background="White" CornerRadius="8" Padding="12" BorderBrush="#E2E6EC" BorderThickness="1">
+                        <StackPanel>
+                            <TextBlock Text="TypeFlow 统一主机服务（所有模型调用由主机处理，客户端不存 API Key）"
+                                       FontWeight="SemiBold" FontSize="13" Margin="0,0,0,10"/>
+
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="95"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="主机地址：" VerticalAlignment="Center"/>
+                                <TextBox x:Name="HostUrlBox" Grid.Column="1" Padding="6,4" FontFamily="Consolas"/>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="95"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="访问令牌：" VerticalAlignment="Center"/>
+                                <TextBox x:Name="AccessTokenBox" Grid.Column="1" Padding="6,4" FontFamily="Consolas"
+                                         ToolTip="若主机未配置 access_token 可留空"/>
+                            </Grid>
+
+                            <StackPanel Orientation="Horizontal">
+                                <Button x:Name="SaveAndSyncBtn" Content="保存并拉取主机模型列表" Padding="12,5" Click="SaveAndSyncBtn_Click"/>
+                                <TextBlock x:Name="SyncStatusText" Margin="12,0,0,0" VerticalAlignment="Center" Foreground="#4E5969" FontSize="12"/>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <TextBlock Grid.Row="1" Text="主机预留模型接口（选择当前激活的模型）" FontWeight="SemiBold" Margin="2,14,0,6"/>
+
+                    <ListBox x:Name="ProfilesListBox"
+                             Grid.Row="2"
+                             BorderBrush="#E2E6EC"
+                             SelectionChanged="ProfilesListBox_SelectionChanged"
+                             Padding="4">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <DockPanel Margin="4,3">
+                                    <TextBlock Text="{Binding Provider}" DockPanel.Dock="Right"
+                                               Foreground="#6B7280" FontFamily="Consolas" FontSize="11"
+                                               VerticalAlignment="Center" Margin="10,0,0,0"/>
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding Name}" FontWeight="Medium" FontSize="13"/>
+                                        <TextBlock Text="{Binding Model}" Foreground="#6B7280" FontFamily="Consolas" FontSize="11"/>
+                                    </StackPanel>
+                                </DockPanel>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+
+                    <TextBlock Grid.Row="3"
+                               Text="提示：在主机端 server/config.json 中管理各模型的 API Key 与接口配置，客户端只需点击「拉取主机模型列表」即可切换。"
+                               Foreground="#6B7280" FontSize="11.5" Margin="2,8,0,0" TextWrapping="Wrap"/>
+                </Grid>
+            </TabItem>
+
+            <!-- Tab 2: Hotkeys & Behavior -->
+            <TabItem Header="热键与行为">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="12">
+                        <Border Background="White" CornerRadius="8" Padding="12" BorderBrush="#E2E6EC" BorderThickness="1" Margin="0,0,0,10">
+                            <StackPanel>
+                                <TextBlock Text="触发快捷键" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="150"/>
+                                        <ColumnDefinition Width="220"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="主转换热键 (Convert)：" VerticalAlignment="Center"/>
+                                    <ComboBox x:Name="HotkeyComboBox" Grid.Column="1" SelectionChanged="BehaviorControl_Changed"/>
+                                </Grid>
+                                <CheckBox x:Name="DoubleRightShiftCheck" Content="双击右侧 Shift 快速触发拼音转换" Margin="0,4,0,0"
+                                          Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="White" CornerRadius="8" Padding="12" BorderBrush="#E2E6EC" BorderThickness="1" Margin="0,0,0,10">
+                            <StackPanel>
+                                <TextBlock Text="输出与标点规则" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                                <CheckBox x:Name="SuppressPeriodCheck" Content="禁止在句尾自动添加句号（。 / .）" Margin="0,3"
+                                          Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                                <CheckBox x:Name="AddCjkSpacingCheck" Content="中英文与数字之间自动添加空格" Margin="0,3"
+                                          Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                                <CheckBox x:Name="MultiCandidatesCheck" Content="存在歧义时显示多候选微调浮窗" Margin="0,3"
+                                          Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+
+                                <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                    <TextBlock x:Name="AutoHideLabel" Text="候选浮窗自动隐藏：4.5 秒" VerticalAlignment="Center" Width="180"/>
+                                    <Slider x:Name="AutoHideSlider" Minimum="1.5" Maximum="10.0" TickFrequency="0.5" IsSnapToTickEnabled="True"
+                                            Width="220" VerticalAlignment="Center" ValueChanged="AutoHideSlider_ValueChanged"/>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="White" CornerRadius="8" Padding="12" BorderBrush="#E2E6EC" BorderThickness="1">
+                            <StackPanel>
+                                <TextBlock Text="内置快捷键速查" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                                <TextBlock Text="• 智能润色 (Polish)：Alt + Shift + Enter" Margin="0,2"/>
+                                <TextBlock Text="• 中英互译 (Translate)：Ctrl + Alt + Enter" Margin="0,2"/>
+                                <TextBlock Text="• 切换备选候选：数字键 1-4 或 ↑ / ↓" Margin="0,2"/>
+                                <TextBlock Text="• 一键还原原始拼音 / 取消请求：Esc" Margin="0,2"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 3: Protected Terms -->
+            <TabItem Header="保护词表">
+                <Grid Margin="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <TextBlock Grid.Row="0"
+                               Text="以下英文单词、技术缩写或自定义名称在拼音转换时会优先原样保留（用逗号或换行分隔）："
+                               Foreground="#4E5969" Margin="0,0,0,8" TextWrapping="Wrap"/>
+
+                    <TextBox x:Name="TermsTextBox"
+                             Grid.Row="1"
+                             AcceptsReturn="True"
+                             TextWrapping="Wrap"
+                             VerticalScrollBarVisibility="Auto"
+                             FontFamily="Consolas"
+                             FontSize="13"
+                             Padding="8"
+                             TextChanged="TermsTextBox_TextChanged"/>
+
+                    <DockPanel Grid.Row="2" Margin="0,10,0,0">
+                        <TextBlock x:Name="TermsCountText" VerticalAlignment="Center" Foreground="#6B7280"/>
+                        <Button Content="恢复默认词表" HorizontalAlignment="Right" Padding="10,4" Click="ResetTermsBtn_Click"/>
+                    </DockPanel>
+                </Grid>
+            </TabItem>
+
+            <!-- Tab 4: Playground -->
+            <TabItem Header="实时测试台">
+                <Grid Margin="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="100"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <DockPanel Grid.Row="0" Margin="0,0,0,8">
+                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Left">
+                            <TextBlock Text="模式：" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                            <ComboBox x:Name="PlayActionCombo" Width="130">
+                                <ComboBoxItem Content="拼音转换" Tag="Convert" IsSelected="True"/>
+                                <ComboBoxItem Content="智能润色" Tag="Polish"/>
+                                <ComboBoxItem Content="中英互译" Tag="Translate"/>
+                            </ComboBox>
+                        </StackPanel>
+                        <TextBlock x:Name="PlayModelLabel" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="#6B7280"/>
+                    </DockPanel>
+
+                    <TextBox x:Name="PlayInputBox"
+                             Grid.Row="1"
+                             AcceptsReturn="True"
+                             TextWrapping="Wrap"
+                             FontFamily="Consolas"
+                             FontSize="13"
+                             Padding="8"
+                             Text="jintian zai Windows shang ceshi yixia TypeFlow, suo you moxing diaoyong dou zou zhuji zhongzhuan"/>
+
+                    <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,10,0,10">
+                        <Button x:Name="PlayRunBtn" Content="运行测试" Padding="14,5" Click="PlayRunBtn_Click"/>
+                        <TextBlock x:Name="PlayMetricsText" Margin="12,0,0,0" VerticalAlignment="Center" FontFamily="Consolas" Foreground="#4E5969"/>
+                    </StackPanel>
+
+                    <Border Grid.Row="3" Background="White" CornerRadius="8" Padding="10" BorderBrush="#E2E6EC" BorderThickness="1">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto">
+                            <TextBox x:Name="PlayOutputBox"
+                                     IsReadOnly="True"
+                                     BorderThickness="0"
+                                     Background="Transparent"
+                                     TextWrapping="Wrap"
+                                     FontSize="14"/>
+                        </ScrollViewer>
+                    </Border>
+                </Grid>
+            </TabItem>
+        </TabControl>
+    </Grid>
+</Window>

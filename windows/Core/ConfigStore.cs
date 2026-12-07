@@ -1,0 +1,229 @@
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace TypeFlow.Core;
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum TransformAction
+{
+    Convert,
+    Polish,
+    Translate
+}
+
+public static class TransformActionExtensions
+{
+    public static string GetTitle(this TransformAction action) => action switch
+    {
+        TransformAction.Convert => "拼音转换",
+        TransformAction.Polish => "智能润色",
+        TransformAction.Translate => "中英互译",
+        _ => "转换"
+    };
+
+    public static string ToApiName(this TransformAction action) => action switch
+    {
+        TransformAction.Convert => "convert",
+        TransformAction.Polish => "polish",
+        TransformAction.Translate => "translate",
+        _ => "convert"
+    };
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum HotkeyOption
+{
+    AltEnter,
+    ShiftEnter,
+    CtrlEnter,
+    AltSpace,
+    CtrlBacktick
+}
+
+public static class HotkeyOptionExtensions
+{
+    public static string GetDisplayName(this HotkeyOption opt) => opt switch
+    {
+        HotkeyOption.AltEnter => "Alt + Enter",
+        HotkeyOption.ShiftEnter => "Shift + Enter",
+        HotkeyOption.CtrlEnter => "Ctrl + Enter",
+        HotkeyOption.AltSpace => "Alt + Space",
+        HotkeyOption.CtrlBacktick => "Ctrl + `",
+        _ => opt.ToString()
+    };
+}
+
+public sealed class RemoteProfileInfo
+{
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = "";
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("provider")]
+    public string Provider { get; set; } = "openai";
+
+    [JsonPropertyName("model")]
+    public string Model { get; set; } = "";
+
+    [JsonPropertyName("configured")]
+    public bool Configured { get; set; }
+
+    public override string ToString() => string.IsNullOrEmpty(Model) ? Name : $"{Name} ({Model})";
+}
+
+public sealed class TypeFlowConfig
+{
+    public string HostUrl { get; set; } = "http://127.0.0.1:8765";
+    public string AccessToken { get; set; } = "";
+    public string SelectedProfileId { get; set; } = "";
+    public List<RemoteProfileInfo> CachedProfiles { get; set; } = [];
+
+    public HotkeyOption ConvertHotkey { get; set; } = HotkeyOption.AltEnter;
+    public bool EnableDoubleTapRightShift { get; set; } = true;
+    public bool SuppressTrailingPeriod { get; set; } = true;
+    public bool AddCjkSpacing { get; set; } = true;
+    public bool EnableMultiCandidates { get; set; } = true;
+    public double CandidateAutoHideSeconds { get; set; } = 4.5;
+    public bool IsEnabled { get; set; } = true;
+    public List<string> ProtectedTerms { get; set; } = [];
+
+    public static List<string> DefaultProtectedTerms() =>
+    [
+        "API", "SDK", "Git", "PR", "Docker", "Kubernetes", "Swift", "Python", "C#",
+        "React", "TypeScript", "JavaScript", "JSON", "YAML", "SQL", "LLM",
+        "Claude", "Gemini", "OpenAI", "macOS", "iOS", "Windows", "Xcode", "HTTP", "URL",
+        "SSH", "CLI", "MCP", "Bug", "Issue", "Commit", "Branch", "Merge"
+    ];
+
+    public static TypeFlowConfig CreateDefault() => new()
+    {
+        HostUrl = "http://127.0.0.1:8765",
+        AccessToken = "",
+        SelectedProfileId = "",
+        CachedProfiles = [],
+        ConvertHotkey = HotkeyOption.AltEnter,
+        EnableDoubleTapRightShift = true,
+        SuppressTrailingPeriod = true,
+        AddCjkSpacing = true,
+        EnableMultiCandidates = true,
+        CandidateAutoHideSeconds = 4.5,
+        IsEnabled = true,
+        ProtectedTerms = DefaultProtectedTerms()
+    };
+
+    public TypeFlowConfig Clone() => new()
+    {
+        HostUrl = HostUrl,
+        AccessToken = AccessToken,
+        SelectedProfileId = SelectedProfileId,
+        CachedProfiles = CachedProfiles.Select(p => new RemoteProfileInfo
+        {
+            Id = p.Id,
+            Name = p.Name,
+            Provider = p.Provider,
+            Model = p.Model,
+            Configured = p.Configured
+        }).ToList(),
+        ConvertHotkey = ConvertHotkey,
+        EnableDoubleTapRightShift = EnableDoubleTapRightShift,
+        SuppressTrailingPeriod = SuppressTrailingPeriod,
+        AddCjkSpacing = AddCjkSpacing,
+        EnableMultiCandidates = EnableMultiCandidates,
+        CandidateAutoHideSeconds = CandidateAutoHideSeconds,
+        IsEnabled = IsEnabled,
+        ProtectedTerms = [.. ProtectedTerms]
+    };
+
+    public string GetActiveProfileDisplayName()
+    {
+        var match = CachedProfiles.FirstOrDefault(p => p.Id == SelectedProfileId);
+        if (match != null) return match.Name;
+        return string.IsNullOrEmpty(SelectedProfileId) ? "主机默认模型" : SelectedProfileId;
+    }
+}
+
+public sealed class ConfigStore
+{
+    public static ConfigStore Shared { get; } = new();
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true
+    };
+
+    private readonly string _configPath;
+    private readonly object _lock = new();
+
+    public TypeFlowConfig Config { get; private set; }
+    public event Action? ConfigChanged;
+
+    private ConfigStore()
+    {
+        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        var dir = Path.Combine(appData, "TypeFlow");
+        Directory.CreateDirectory(dir);
+        _configPath = Path.Combine(dir, "config.json");
+        Config = Load();
+    }
+
+    private TypeFlowConfig Load()
+    {
+        try
+        {
+            if (File.Exists(_configPath))
+            {
+                var json = File.ReadAllText(_configPath);
+                var decoded = JsonSerializer.Deserialize<TypeFlowConfig>(json, JsonOptions);
+                if (decoded != null)
+                {
+                    decoded.ProtectedTerms ??= TypeFlowConfig.DefaultProtectedTerms();
+                    decoded.CachedProfiles ??= [];
+                    return decoded;
+                }
+            }
+        }
+        catch
+        {
+            // Fallback to default config
+        }
+
+        var fallback = TypeFlowConfig.CreateDefault();
+        SaveInternal(fallback);
+        return fallback;
+    }
+
+    public void Update(Action<TypeFlowConfig> mutator)
+    {
+        lock (_lock)
+        {
+            mutator(Config);
+            SaveInternal(Config);
+        }
+        ConfigChanged?.Invoke();
+    }
+
+    public string ExportJson()
+    {
+        lock (_lock)
+        {
+            return JsonSerializer.Serialize(Config, JsonOptions);
+        }
+    }
+
+    private void SaveInternal(TypeFlowConfig cfg)
+    {
+        try
+        {
+            var json = JsonSerializer.Serialize(cfg, JsonOptions);
+            File.WriteAllText(_configPath, json);
+        }
+        catch
+        {
+            // Ignore disk write error
+        }
+    }
+}

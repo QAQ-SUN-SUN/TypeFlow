@@ -1,0 +1,89 @@
+<Window x:Class="TypeFlow.UI.FloatingCandidateWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        SizeToContent="WidthAndHeight"
+        ResizeMode="NoResize">
+    <Border Margin="8"
+            CornerRadius="10"
+            Background="#EE1E1F26"
+            BorderBrush="#33FFFFFF"
+            BorderThickness="1"
+            MinWidth="220"
+            MaxWidth="460"
+            Padding="10,8">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="14" ShadowDepth="4" Opacity="0.4" Color="Black"/>
+        </Border.Effect>
+
+        <Grid>
+            <!-- Loading State -->
+            <StackPanel x:Name="LoadingPanel" Visibility="Collapsed">
+                <DockPanel Margin="0,0,0,4">
+                    <TextBlock x:Name="LoadingTitleText"
+                               Text="拼音转换中…"
+                               Foreground="#B0B8C8"
+                               FontSize="11.5"
+                               FontWeight="SemiBold"
+                               DockPanel.Dock="Left"/>
+                    <TextBlock Text="Esc 取消"
+                               Foreground="#6E7688"
+                               FontSize="10.5"
+                               HorizontalAlignment="Right"/>
+                </DockPanel>
+                <TextBlock x:Name="LoadingPreviewText"
+                           Foreground="#F5F7FA"
+                           FontSize="14"
+                           FontWeight="Medium"
+                           TextWrapping="Wrap"
+                           MaxHeight="70"
+                           Visibility="Collapsed"/>
+            </StackPanel>
+
+            <!-- Ready State -->
+            <StackPanel x:Name="ReadyPanel" Visibility="Collapsed">
+                <StackPanel x:Name="CandidatesHost"/>
+                <Border Height="1" Background="#22FFFFFF" Margin="2,6,2,5"/>
+                <DockPanel Margin="2,0">
+                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Left">
+                        <TextBlock x:Name="SwitchHintText"
+                                   Text="1-4 切换"
+                                   Foreground="#8D95A5"
+                                   FontSize="10.5"
+                                   Margin="0,0,10,0"/>
+                        <TextBlock x:Name="RevertHintText"
+                                   Text="Esc 还原原文"
+                                   Foreground="#8D95A5"
+                                   FontSize="10.5"
+                                   Cursor="Hand"
+                                   MouseLeftButtonUp="RevertHintText_MouseLeftButtonUp"/>
+                    </StackPanel>
+                    <TextBlock x:Name="LatencyText"
+                               Foreground="#6E7688"
+                               FontSize="10.5"
+                               FontFamily="Consolas"
+                               HorizontalAlignment="Right"/>
+                </DockPanel>
+            </StackPanel>
+
+            <!-- Error State -->
+            <StackPanel x:Name="ErrorPanel" Orientation="Horizontal" Visibility="Collapsed">
+                <TextBlock Text="⚠"
+                           Foreground="#FFB020"
+                           FontSize="13"
+                           Margin="0,0,7,0"
+                           VerticalAlignment="Center"/>
+                <TextBlock x:Name="ErrorMessageText"
+                           Foreground="#F5F7FA"
+                           FontSize="12"
+                           TextWrapping="Wrap"
+                           MaxWidth="360"/>
+            </StackPanel>
+        </Grid>
+    </Border>
+</Window>
