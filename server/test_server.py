@@ -12,6 +12,7 @@ from pathlib import Path
 
 import typeflow_server as srv
 import transform_log
+import user_memory
 
 
 class TypeFlowServerTests(unittest.TestCase):
@@ -392,6 +393,184 @@ class TypeFlowServerTests(unittest.TestCase):
                 self.assertEqual(len(done), 1)
                 self.assertEqual(done[0]["candidates"], ["正常输出"])
                 state.logger.flush()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                state.close()
+
+    def test_word_level_diff_extraction_and_anti_poisoning(self):
+        # Single-char homophone inside long sentence -> expands to local 3-char word, NOT whole sentence
+        diffs = user_memory.extract_word_diffs(
+            "今天哈吉米又在摸鱼",
+            "今天哈基米又在摸鱼",
+            original_input="jintianhajimiyouzaimoyu",
+        )
+        self.assertEqual(len(diffs), 1)
+        wrong, term, py = diffs[0]
+        self.assertEqual(wrong, "哈吉米")
+        self.assertEqual(term, "哈基米")
+        self.assertTrue("haji" in py or "hajimi" in py)
+
+        # Whole long sentence rewrite (> 8 chars) should be rejected (never store whole sentence)
+        long_diffs = user_memory.extract_word_diffs(
+            "完全不同的一段很长的测试句子用来验证不会整句入库",
+            "彻底改写的另一段特别长的说明文字确保拒绝保存",
+            original_input="chedigaixie",
+        )
+        self.assertEqual(long_diffs, [])
+
+    def test_memory_corrupted_file_backups_and_falls_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            mem_file = data_dir / "user_memory.json"
+            mem_file.write_text("{broken json!!!", encoding="utf-8")
+            store = user_memory.UserMemoryStore(data_dir, lambda: {})
+            self.assertEqual(store.get_all(), {"pinned": [], "learned": []})
+            bak = data_dir / "user_memory.json.bak"
+            self.assertTrue(bak.exists())
+            self.assertEqual(bak.read_text(encoding="utf-8"), "{broken json!!!")
+
+    def test_memory_crud_feedback_learning_promote_and_topk_injection(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            cfg_path.write_text(json.dumps({
+                "host": "127.0.0.1",
+                "port": 0,
+                "access_token": "memtok",
+                "memory": {
+                    "enabled": True,
+                    "min_hits_to_inject": 2,
+                    "max_inject_items": 8,
+                    "auto_complete_pinyin": True,
+                },
+                "active_profile_id": "p1",
+                "profiles": [
+                    {"id": "p1", "name": "Mock", "provider": "openai", "base_url": "https://x", "api_key": "k", "model": "m"},
+                ],
+            }), encoding="utf-8")
+
+            completed_event = threading.Event()
+
+            def fake_completer(term: str) -> str:
+                completed_event.set()
+                return "bengbuzhu" if term == "绷不住" else ""
+
+            state = srv.ServerState(cfg_path, pinyin_completer=fake_completer)
+            captured_prompts = []
+
+            def fake_streamer(profile, sys_prompt, text):
+                captured_prompts.append(sys_prompt)
+                yield "今天哈基米又在摸鱼"
+
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(state, upstream_streamer=fake_streamer))
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            auth_h = {"Authorization": "Bearer memtok", "Content-Type": "application/json"}
+
+            try:
+                # 1. Auth required on /v1/memory
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/memory")
+                self.assertEqual(ctx.exception.code, 401)
+
+                # 2. Add pinned entry without pinyin -> triggers async pinyin completion
+                req_add = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/memory",
+                    data=json.dumps({"term": "绷不住", "note": "常用口语"}).encode("utf-8"),
+                    headers=auth_h,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_add) as r:
+                    self.assertEqual(r.status, 201)
+                    added = json.loads(r.read().decode("utf-8"))["item"]
+                self.assertTrue(completed_event.wait(timeout=2.0))
+                # Wait briefly for lock save
+                for _ in range(20):
+                    all_mem = state.memory.get_all()
+                    if all_mem["pinned"] and all_mem["pinned"][0].get("pinyin") == "bengbuzhu":
+                        break
+                    threading.Event().wait(0.02)
+                self.assertEqual(state.memory.get_all()["pinned"][0]["pinyin"], "bengbuzhu")
+
+                # 3. Unrelated input -> +0 token zero injection
+                req_t0 = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/transform",
+                    data=json.dumps({"text": "nihaoshijie", "action": "convert"}).encode("utf-8"),
+                    headers=auth_h,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_t0) as r:
+                    r.read()
+                self.assertNotIn("用户个人词库", captured_prompts[-1])
+
+                # 4. Feedback accepted_other learns "哈基米" (hits=1 < min_hits=2 -> not injected yet)
+                for _ in range(2):
+                    req_fb = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/v1/feedback",
+                        data=json.dumps({
+                            "request_id": "tf_test_1",
+                            "outcome": "accepted_other",
+                            "selected_index": 1,
+                            "original": "jintianhajimiyouzaimoyu",
+                            "rejected": "今天哈吉米又在摸鱼",
+                            "accepted": "今天哈基米又在摸鱼",
+                        }).encode("utf-8"),
+                        headers=auth_h,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_fb) as r:
+                        self.assertTrue(json.loads(r.read().decode("utf-8"))["ok"])
+                state.logger.flush()
+
+                req_get = urllib.request.Request(f"http://127.0.0.1:{port}/v1/memory", headers={"Authorization": "Bearer memtok"})
+                with urllib.request.urlopen(req_get) as r:
+                    mem_data = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(len(mem_data["learned"]), 1)
+                learned_item = mem_data["learned"][0]
+                self.assertEqual(learned_item["term"], "哈基米")
+                self.assertEqual(learned_item["wrong"], "哈吉米")
+                self.assertEqual(learned_item["hits"], 2)
+
+                # 5. Matching input injects learned term + logs injected_memory
+                req_t1 = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/transform",
+                    data=json.dumps({"text": "jintianhajimi", "action": "convert"}).encode("utf-8"),
+                    headers=auth_h,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_t1) as r:
+                    r.read()
+                self.assertIn("用户个人词库", captured_prompts[-1])
+                self.assertIn("哈基米", captured_prompts[-1])
+                state.logger.flush()
+                logs = state.logger.get_logs(limit=5)
+                self.assertEqual(logs[0]["injected_memory"], ["哈基米"])
+
+                # 6. Initials (声母简拼) matching: "bbz" matches pinned "绷不住" (bengbuzhu)
+                matched_abbr = state.memory.match_top_k("zhende bbz le")
+                self.assertTrue(any(m["term"] == "绷不住" for m in matched_abbr))
+
+                # 7. Promote learned -> pinned
+                req_prom = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/memory",
+                    data=json.dumps({"promote_id": learned_item["id"]}).encode("utf-8"),
+                    headers=auth_h,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_prom) as r:
+                    promoted = json.loads(r.read().decode("utf-8"))["item"]
+                self.assertEqual(promoted["term"], "哈基米")
+                self.assertEqual(len(state.memory.get_all()["learned"]), 0)
+
+                # 8. Delete pinned entry
+                req_del = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/memory/{added['id']}",
+                    headers={"Authorization": "Bearer memtok"},
+                    method="DELETE",
+                )
+                with urllib.request.urlopen(req_del) as r:
+                    self.assertTrue(json.loads(r.read().decode("utf-8"))["ok"])
             finally:
                 httpd.shutdown()
                 httpd.server_close()

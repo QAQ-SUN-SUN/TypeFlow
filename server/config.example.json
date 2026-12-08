@@ -8,6 +8,12 @@
     "retention_days": 30,
     "max_file_mb": 20
   },
+  "memory": {
+    "enabled": true,
+    "min_hits_to_inject": 1,
+    "max_inject_items": 8,
+    "auto_complete_pinyin": true
+  },
   "active_profile_id": "vertex-3.5-flash-lite",
   "profiles": [
     {

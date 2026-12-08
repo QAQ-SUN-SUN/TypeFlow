@@ -31,6 +31,7 @@ if _SERVER_DIR not in sys.path:
     sys.path.insert(0, _SERVER_DIR)
 
 import transform_log
+import user_memory
 
 LIST_PREFIX_RE = re.compile(r"^(?:[1-4][\.\)、]\s+|-\s+)")
 
@@ -42,7 +43,12 @@ DEFAULT_PROTECTED_TERMS = [
 ]
 
 
-def build_system_prompt(action: str, options: Dict[str, Any], user_text: str = "") -> str:
+def build_system_prompt(
+    action: str,
+    options: Dict[str, Any],
+    user_text: str = "",
+    matched_memory: Optional[List[Dict[str, Any]]] = None,
+) -> str:
     suppress_period = bool(options.get("suppress_trailing_period", True))
     add_cjk_spacing = bool(options.get("add_cjk_spacing", True))
     enable_multi = bool(options.get("enable_multi_candidates", True))
@@ -111,7 +117,7 @@ def build_system_prompt(action: str, options: Dict[str, Any], user_text: str = "
         "红线：只纠正拼音拼写错误与补全简拼，绝不擅自改写用户语气、绝不扩写或删减原意。"
     )
 
-    return (
+    base_prompt = (
         "你是一个极速中英混输拼音转换引擎。将用户盲打的拉丁字母（含全拼、简拼、连打无空格、常见盲打错拼）转换为自然流畅的简体中文。\n"
         "核心规则：\n"
         "1. 严格保留英文单词、代码标识符（camelCase/snake_case/kebab-case）、CLI 命令、URL、文件路径、邮箱、数字与缩写，绝不强行汉化。\n"
@@ -122,6 +128,11 @@ def build_system_prompt(action: str, options: Dict[str, Any], user_text: str = "
         f"6. {spacing_rule}\n"
         f"7. {candidate_rule}"
     )
+    if matched_memory:
+        mem_section = user_memory.format_memory_prompt_section(matched_memory)
+        if mem_section:
+            return f"{base_prompt}\n\n{mem_section}"
+    return base_prompt
 
 
 def clean_candidate(
@@ -341,16 +352,42 @@ def stream_upstream(
 
 
 class ServerState:
-    def __init__(self, config_path: Path):
+    def __init__(
+        self,
+        config_path: Path,
+        pinyin_completer: Optional[Callable[[str], str]] = None,
+    ):
         self.config_path = Path(config_path).resolve()
         self.config: Dict[str, Any] = {}
         self.data_dir: Path = self.config_path.parent
+        self.memory: Optional[user_memory.UserMemoryStore] = None
         self.logger: Optional[transform_log.TransformLogger] = None
         self.reload()
+        self.memory = user_memory.UserMemoryStore(
+            data_dir=self.data_dir,
+            config_getter=lambda: self.config,
+            pinyin_completer=pinyin_completer or self._complete_pinyin_with_active_profile,
+        )
         self.logger = transform_log.TransformLogger(
             data_dir=self.data_dir,
             config_getter=lambda: self.config,
+            on_feedback=self.memory.learn_from_feedback,
         )
+
+    def _complete_pinyin_with_active_profile(self, term: str) -> str:
+        try:
+            profile = self.resolve_profile(None)
+        except Exception:
+            return ""
+        has_key = bool(str(profile.get("api_key", "")).strip())
+        is_local = any(h in str(profile.get("base_url", "")) for h in ("127.0.0.1", "localhost"))
+        if not has_key and not is_local:
+            return ""
+        sys_prompt = "将用户输入的中文词条转换为无声调、无空格的小写全拼拼音。只输出纯小写英文字母，不要任何解释或标点。"
+        chunks = []
+        for delta in stream_upstream(profile, sys_prompt, term, timeout=10):
+            chunks.append(delta)
+        return user_memory.normalize_pinyin("".join(chunks))
 
     def _resolve_data_dir(self) -> Path:
         base_dir = self.config_path.parent
@@ -370,6 +407,8 @@ class ServerState:
         with self.config_path.open("r", encoding="utf-8") as f:
             self.config = json.load(f)
         self.data_dir = self._resolve_data_dir()
+        if self.memory is not None:
+            self.memory.update_data_dir(self.data_dir)
         if self.logger is not None:
             self.logger.update_data_dir(self.data_dir)
 
@@ -484,6 +523,11 @@ def make_handler(
                 self._send_json(200, {"logs": logs, "count": len(logs)})
                 return
 
+            if path == "/v1/memory":
+                data = state.memory.get_all() if state.memory else {"pinned": [], "learned": []}
+                self._send_json(200, data)
+                return
+
             self._send_json(404, {"error": f"未知路径: {path}"})
 
         def do_DELETE(self) -> None:
@@ -495,6 +539,18 @@ def make_handler(
                 if state.logger is not None:
                     state.logger.clear_logs()
                 self._send_json(200, {"ok": True})
+                return
+
+            if path.startswith("/v1/memory/"):
+                entry_id = urllib.parse.unquote(path[len("/v1/memory/"):]).strip()
+                if not entry_id:
+                    self._send_json(400, {"error": "缺少词条 id"})
+                    return
+                deleted = state.memory.delete_entry(entry_id) if state.memory else False
+                if not deleted:
+                    self._send_json(404, {"error": f"未找到词条: {entry_id}"})
+                    return
+                self._send_json(200, {"ok": True, "deleted_id": entry_id})
                 return
 
             self._send_json(404, {"error": f"未知路径: {path}"})
@@ -532,7 +588,47 @@ def make_handler(
                 self._handle_feedback(req_json)
                 return
 
+            if path == "/v1/memory":
+                self._handle_memory_post(req_json)
+                return
+
             self._send_json(404, {"error": f"未知路径: {path}"})
+
+        def _handle_memory_post(self, req_json: Dict[str, Any]) -> None:
+            if state.memory is None:
+                self._send_json(500, {"error": "个人记忆库未初始化"})
+                return
+
+            promote_id = str(req_json.get("promote_id", "") or "").strip()
+            if not promote_id and str(req_json.get("action", "")).lower() == "promote":
+                promote_id = str(req_json.get("id", "") or "").strip()
+
+            if promote_id:
+                item = state.memory.promote_learned(
+                    promote_id,
+                    pinyin=str(req_json.get("pinyin", "") or ""),
+                    note=str(req_json.get("note", "") or ""),
+                )
+                if item is None:
+                    self._send_json(404, {"error": f"未找到可转正的自动学习词条: {promote_id}"})
+                    return
+                self._send_json(200, {"ok": True, "item": item})
+                return
+
+            term = str(req_json.get("term", "") or "").strip()
+            if not term:
+                self._send_json(400, {"error": "缺少 term 字段"})
+                return
+            try:
+                item = state.memory.add_pinned(
+                    term=term,
+                    pinyin=str(req_json.get("pinyin", "") or ""),
+                    note=str(req_json.get("note", "") or ""),
+                )
+            except ValueError as e:
+                self._send_json(400, {"error": str(e)})
+                return
+            self._send_json(201, {"ok": True, "item": item})
 
         def _handle_feedback(self, req_json: Dict[str, Any]) -> None:
             request_id = str(req_json.get("request_id", "")).strip()
@@ -586,7 +682,16 @@ def make_handler(
                 self._send_json(e.status_code, {"error": str(e)})
                 return
 
-            system_prompt = build_system_prompt(action, options, user_text=text)
+            matched_memory: List[Dict[str, Any]] = []
+            if action == "convert" and state.memory is not None:
+                try:
+                    matched_memory = state.memory.match_top_k(text)
+                except Exception as mem_err:
+                    sys.stderr.write(f"[TypeFlowHost] Warning: memory match failed: {mem_err}\n")
+                    matched_memory = []
+
+            injected_terms = [str(m.get("term", "")) for m in matched_memory if m.get("term")]
+            system_prompt = build_system_prompt(action, options, user_text=text, matched_memory=matched_memory)
             request_id = transform_log.generate_request_id()
             client_name = str(req_json.get("client", "") or self.headers.get("X-TypeFlow-Client", "") or "unknown").strip()
 
@@ -637,7 +742,7 @@ def make_handler(
                                 options=options,
                                 first_token_ms=first_ms,
                                 total_ms=total_ms,
-                                injected_memory=[],
+                                injected_memory=injected_terms,
                             )
                         except Exception as log_err:
                             sys.stderr.write(f"[TypeFlowHost] Warning: failed to enqueue transform log: {log_err}\n")
