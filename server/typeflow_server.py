@@ -20,10 +20,17 @@ import shutil
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
+
+_SERVER_DIR = str(Path(__file__).resolve().parent)
+if _SERVER_DIR not in sys.path:
+    sys.path.insert(0, _SERVER_DIR)
+
+import transform_log
 
 LIST_PREFIX_RE = re.compile(r"^(?:[1-4][\.\)、]\s+|-\s+)")
 
@@ -335,9 +342,23 @@ def stream_upstream(
 
 class ServerState:
     def __init__(self, config_path: Path):
-        self.config_path = config_path
+        self.config_path = Path(config_path).resolve()
         self.config: Dict[str, Any] = {}
+        self.data_dir: Path = self.config_path.parent
+        self.logger: Optional[transform_log.TransformLogger] = None
         self.reload()
+        self.logger = transform_log.TransformLogger(
+            data_dir=self.data_dir,
+            config_getter=lambda: self.config,
+        )
+
+    def _resolve_data_dir(self) -> Path:
+        base_dir = self.config_path.parent
+        raw = self.config.get("data_dir")
+        if isinstance(raw, str) and raw.strip():
+            p = Path(raw.strip())
+            return p if p.is_absolute() else (base_dir / p).resolve()
+        return base_dir
 
     def reload(self) -> None:
         if not self.config_path.exists():
@@ -348,6 +369,13 @@ class ServerState:
                 raise FileNotFoundError(f"配置文件不存在: {self.config_path}")
         with self.config_path.open("r", encoding="utf-8") as f:
             self.config = json.load(f)
+        self.data_dir = self._resolve_data_dir()
+        if self.logger is not None:
+            self.logger.update_data_dir(self.data_dir)
+
+    def close(self) -> None:
+        if self.logger is not None:
+            self.logger.close()
 
     def public_profiles(self) -> List[Dict[str, Any]]:
         out = []
@@ -408,12 +436,15 @@ def make_handler(
             self.wfile.flush()
 
         def do_GET(self) -> None:
-            path = self.path.split("?", 1)[0]
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            query = urllib.parse.parse_qs(parsed.query)
+
             if path == "/health":
                 self._send_json(200, {
                     "ok": True,
                     "service": "TypeFlow Host Server",
-                    "version": "0.2.0",
+                    "version": "0.3.0",
                     "active_profile_id": state.config.get("active_profile_id", ""),
                     "profile_count": len(state.config.get("profiles", [])),
                 })
@@ -429,10 +460,47 @@ def make_handler(
                 })
                 return
 
+            if path == "/v1/stats":
+                raw_days = (query.get("days") or ["7"])[0]
+                try:
+                    days = int(raw_days)
+                except ValueError:
+                    self._send_json(400, {"error": "days 必须为整数"})
+                    return
+                stats = state.logger.get_stats(days=days) if state.logger else {}
+                self._send_json(200, stats)
+                return
+
+            if path == "/v1/logs":
+                raw_limit = (query.get("limit") or ["50"])[0]
+                try:
+                    limit = int(raw_limit)
+                except ValueError:
+                    self._send_json(400, {"error": "limit 必须为整数"})
+                    return
+                raw_only_failed = str((query.get("only_failed") or ["false"])[0]).strip().lower()
+                only_failed = raw_only_failed in ("1", "true", "yes")
+                logs = state.logger.get_logs(limit=limit, only_failed=only_failed) if state.logger else []
+                self._send_json(200, {"logs": logs, "count": len(logs)})
+                return
+
+            self._send_json(404, {"error": f"未知路径: {path}"})
+
+        def do_DELETE(self) -> None:
+            path = urllib.parse.urlsplit(self.path).path
+            if not self._check_auth():
+                return
+
+            if path == "/v1/logs":
+                if state.logger is not None:
+                    state.logger.clear_logs()
+                self._send_json(200, {"ok": True})
+                return
+
             self._send_json(404, {"error": f"未知路径: {path}"})
 
         def do_POST(self) -> None:
-            path = self.path.split("?", 1)[0]
+            path = urllib.parse.urlsplit(self.path).path
             if not self._check_auth():
                 return
 
@@ -442,6 +510,10 @@ def make_handler(
                 req_json = json.loads(raw_body.decode("utf-8"))
             except json.JSONDecodeError:
                 self._send_json(400, {"error": "请求体不是有效的 JSON"})
+                return
+
+            if not isinstance(req_json, dict):
+                self._send_json(400, {"error": "请求体必须为 JSON 对象"})
                 return
 
             if path == "/v1/reload":
@@ -456,7 +528,42 @@ def make_handler(
                 self._handle_transform(req_json)
                 return
 
+            if path == "/v1/feedback":
+                self._handle_feedback(req_json)
+                return
+
             self._send_json(404, {"error": f"未知路径: {path}"})
+
+        def _handle_feedback(self, req_json: Dict[str, Any]) -> None:
+            request_id = str(req_json.get("request_id", "")).strip()
+            outcome = str(req_json.get("outcome", "")).strip()
+            if not request_id:
+                self._send_json(400, {"error": "缺少 request_id"})
+                return
+            if outcome not in transform_log.VALID_OUTCOMES:
+                self._send_json(400, {"error": f"不支持的 outcome: {outcome}"})
+                return
+
+            selected_index = req_json.get("selected_index")
+            if selected_index is not None:
+                try:
+                    selected_index = int(selected_index)
+                except (TypeError, ValueError):
+                    self._send_json(400, {"error": "selected_index 必须为整数"})
+                    return
+
+            fb_payload = {
+                "request_id": request_id,
+                "ts": int(time.time()),
+                "outcome": outcome,
+                "selected_index": selected_index,
+                "original": str(req_json.get("original", "") or ""),
+                "rejected": str(req_json.get("rejected", "") or ""),
+                "accepted": str(req_json.get("accepted", "") or ""),
+            }
+            if state.logger is not None:
+                state.logger.enqueue_feedback(fb_payload)
+            self._send_json(200, {"ok": True, "request_id": request_id})
 
         def _handle_transform(self, req_json: Dict[str, Any]) -> None:
             text = str(req_json.get("text", ""))
@@ -480,6 +587,8 @@ def make_handler(
                 return
 
             system_prompt = build_system_prompt(action, options, user_text=text)
+            request_id = transform_log.generate_request_id()
+            client_name = str(req_json.get("client", "") or self.headers.get("X-TypeFlow-Client", "") or "unknown").strip()
 
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -501,17 +610,37 @@ def make_handler(
                         self._send_sse_event({"type": "delta", "candidates": partials})
 
                 total_ms = int((time.perf_counter() - start) * 1000)
+                first_ms = ttft_ms if ttft_ms is not None else total_ms
                 final_candidates = parse_candidates(accumulated, text, action, options)
                 if not final_candidates:
                     self._send_sse_event({"type": "error", "message": "模型未返回有效文本"})
                 else:
                     self._send_sse_event({
                         "type": "done",
+                        "request_id": request_id,
                         "candidates": final_candidates,
-                        "ttft_ms": ttft_ms if ttft_ms is not None else total_ms,
+                        "ttft_ms": first_ms,
                         "total_ms": total_ms,
                         "profile_id": profile.get("id", ""),
                     })
+                    if state.logger is not None:
+                        try:
+                            state.logger.enqueue_transform(
+                                request_id=request_id,
+                                ts=int(time.time()),
+                                client=client_name,
+                                profile_id=str(profile.get("id", "")),
+                                action=action,
+                                original_input=text,
+                                raw_output=accumulated,
+                                candidates=final_candidates,
+                                options=options,
+                                first_token_ms=first_ms,
+                                total_ms=total_ms,
+                                injected_memory=[],
+                            )
+                        except Exception as log_err:
+                            sys.stderr.write(f"[TypeFlowHost] Warning: failed to enqueue transform log: {log_err}\n")
             except UpstreamError as e:
                 self._send_sse_event({"type": "error", "message": str(e)})
             except BrokenPipeError:
@@ -545,6 +674,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\nShutting down TypeFlow Host Server...")
         server.server_close()
+        state.close()
 
 
 if __name__ == "__main__":
