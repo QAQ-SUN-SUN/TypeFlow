@@ -12,6 +12,7 @@ public sealed class ActiveSession
     public required List<string> Candidates { get; init; }
     public int SelectedIndex { get; set; }
     public int CurrentCharCount { get; set; }
+    public bool TrailingEnter { get; init; }
     public required System.Drawing.Rectangle CaretRect { get; init; }
     public int LatencyMs { get; init; }
 }
@@ -33,6 +34,15 @@ public sealed class InputEngine : IDisposable
     private long _lastRightShiftTapTick;
     private const long DoubleTapThresholdMs = 350;
 
+    private bool _capsLockDown;
+    private bool _swallowingCapsLock;
+    private long _lastCapsLockTapTick;
+    private CancellationTokenSource? _capsLockPendingCts;
+    private const long CapsLockDoubleTapThresholdMs = 300;
+
+    private CancellationTokenSource? _autoPauseCts;
+    private long _autoPauseVersion;
+
     public event Action<TransformAction, string, System.Drawing.Rectangle>? ShowLoading;
     public event Action<ActiveSession>? ShowReady;
     public event Action<string, System.Drawing.Rectangle, double>? ShowError;
@@ -53,8 +63,12 @@ public sealed class InputEngine : IDisposable
 
     public void Stop()
     {
+        CancelAutoPauseTimer();
+        CancelCapsLockPendingTimer();
         CancelInFlight();
         _activeSession = null;
+        _capsLockDown = false;
+        _swallowingCapsLock = false;
 
         if (_keyboardHook != IntPtr.Zero)
         {
@@ -93,6 +107,8 @@ public sealed class InputEngine : IDisposable
             if (msg == Win32Api.WM_LBUTTONDOWN || msg == Win32Api.WM_RBUTTONDOWN)
             {
                 _shadowBuffer.Clear();
+                CancelAutoPauseTimer();
+                CancelCapsLockPendingTimer();
             }
         }
         return Win32Api.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
@@ -128,11 +144,70 @@ public sealed class InputEngine : IDisposable
         {
             _lastForegroundWindow = fg;
             _shadowBuffer.Clear();
+            CancelAutoPauseTimer();
+            CancelCapsLockPendingTimer();
             if (_activeSession != null)
             {
                 _activeSession = null;
                 HideHud?.Invoke();
             }
+        }
+
+        if (vk == Win32Api.VK_CAPITAL && (config.EnableCapsLockTrigger || _swallowingCapsLock))
+        {
+            if (isKeyDown)
+            {
+                if (_swallowingCapsLock && _capsLockDown)
+                {
+                    // Swallow key auto-repeat while Caps Lock is held down.
+                    return (IntPtr)1;
+                }
+
+                bool capsCtrl = Win32Api.IsKeyDown(Win32Api.VK_CONTROL);
+                bool capsAlt = Win32Api.IsKeyDown(Win32Api.VK_MENU);
+                bool capsShift = Win32Api.IsKeyDown(Win32Api.VK_SHIFT);
+                bool capsWin = Win32Api.IsKeyDown(Win32Api.VK_LWIN) || Win32Api.IsKeyDown(Win32Api.VK_RWIN);
+
+                // Shift + Caps Lock (or any modifier + Caps Lock) passes through to preserve system Caps Lock toggle.
+                if (config.EnableCapsLockTrigger && !capsShift && !capsCtrl && !capsAlt && !capsWin)
+                {
+                    _capsLockDown = true;
+                    _swallowingCapsLock = true;
+                    _rightShiftDownAlone = false;
+                    CancelAutoPauseTimer();
+
+                    if (!config.EnableCapsLockDoubleTapAction)
+                    {
+                        _ = TriggerTransformAsync(TransformAction.Convert);
+                    }
+                    else
+                    {
+                        long now = Environment.TickCount64;
+                        if (_capsLockPendingCts != null && now - _lastCapsLockTapTick <= CapsLockDoubleTapThresholdMs)
+                        {
+                            CancelCapsLockPendingTimer();
+                            _lastCapsLockTapTick = 0;
+                            _ = TriggerTransformAsync(TransformAction.Polish);
+                        }
+                        else
+                        {
+                            CancelCapsLockPendingTimer();
+                            _lastCapsLockTapTick = now;
+                            ScheduleCapsLockSingleTap();
+                        }
+                    }
+
+                    return (IntPtr)1;
+                }
+            }
+            else if (isKeyUp && _swallowingCapsLock)
+            {
+                _capsLockDown = false;
+                _swallowingCapsLock = false;
+                return (IntPtr)1;
+            }
+
+            return Win32Api.CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
         }
 
         if (config.EnableDoubleTapRightShift && vk == Win32Api.VK_RSHIFT)
@@ -155,6 +230,7 @@ public sealed class InputEngine : IDisposable
                 if (now - _lastRightShiftTapTick <= DoubleTapThresholdMs)
                 {
                     _lastRightShiftTapTick = 0;
+                    CancelAutoPauseTimer();
                     _ = TriggerTransformAsync(TransformAction.Convert);
                 }
                 else
@@ -171,11 +247,13 @@ public sealed class InputEngine : IDisposable
         }
 
         _rightShiftDownAlone = false;
+        CancelAutoPauseTimer();
 
         if (_inFlightCts != null)
         {
             if (vk == Win32Api.VK_ESCAPE)
             {
+                CancelCapsLockPendingTimer();
                 CancelInFlight();
                 return (IntPtr)1;
             }
@@ -221,7 +299,48 @@ public sealed class InputEngine : IDisposable
             }
         }
 
-        UpdateShadowBuffer(vk, kb.scanCode, ctrl, alt, win);
+        string? resolvedChar = null;
+        if (!ctrl && !alt && !win && !IsNonTextKey(vk))
+        {
+            resolvedChar = Win32Api.VirtualKeyToChar((uint)vk, kb.scanCode);
+        }
+
+        if (config.EnableAutoBoundaryTrigger && !ctrl && !alt && !win &&
+            _inFlightCts == null && _activeSession == null && _shadowBuffer.Length > 0)
+        {
+            if (vk == Win32Api.VK_RETURN && !shift)
+            {
+                var bufferText = _shadowBuffer.ToString();
+                if (PinyinDetector.Analyze(bufferText, config.ProtectedTerms).IsHighConfidencePinyin)
+                {
+                    _shadowBuffer.Clear();
+                    _ = TriggerTransformAsync(
+                        TransformAction.Convert,
+                        fromAutoTrigger: true,
+                        overrideBufferText: bufferText,
+                        trailingBoundaryChar: null,
+                        trailingEnter: true);
+                    return (IntPtr)1;
+                }
+            }
+            else if (resolvedChar is { Length: 1 } && IsBoundaryPunctuation(resolvedChar[0]))
+            {
+                var bufferText = _shadowBuffer.ToString();
+                if (PinyinDetector.Analyze(bufferText, config.ProtectedTerms).IsHighConfidencePinyin)
+                {
+                    _shadowBuffer.Clear();
+                    _ = TriggerTransformAsync(
+                        TransformAction.Convert,
+                        fromAutoTrigger: true,
+                        overrideBufferText: bufferText,
+                        trailingBoundaryChar: resolvedChar[0],
+                        trailingEnter: false);
+                    return (IntPtr)1;
+                }
+            }
+        }
+
+        UpdateShadowBuffer(vk, ctrl, alt, win, resolvedChar, config);
         return Win32Api.CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
     }
 
@@ -288,12 +407,26 @@ public sealed class InputEngine : IDisposable
         return false;
     }
 
-    private void UpdateShadowBuffer(int vk, uint scanCode, bool ctrl, bool alt, bool win)
+    private static bool IsBoundaryPunctuation(char c) => c is ',' or '.' or '?' or '!';
+
+    private static bool IsNonTextKey(int vk) => vk is
+        Win32Api.VK_SHIFT or Win32Api.VK_LSHIFT or Win32Api.VK_RSHIFT
+        or Win32Api.VK_CONTROL or Win32Api.VK_LCONTROL or Win32Api.VK_RCONTROL
+        or Win32Api.VK_MENU or Win32Api.VK_LMENU or Win32Api.VK_RMENU
+        or Win32Api.VK_LWIN or Win32Api.VK_RWIN
+        or Win32Api.VK_CAPITAL
+        or Win32Api.VK_BACK or Win32Api.VK_RETURN or Win32Api.VK_TAB or Win32Api.VK_ESCAPE
+        or Win32Api.VK_LEFT or Win32Api.VK_RIGHT or Win32Api.VK_UP or Win32Api.VK_DOWN
+        or Win32Api.VK_HOME or Win32Api.VK_END or Win32Api.VK_PRIOR or Win32Api.VK_NEXT
+        or Win32Api.VK_DELETE;
+
+    private void UpdateShadowBuffer(int vk, bool ctrl, bool alt, bool win, string? resolvedChar, TypeFlowConfig config)
     {
         if (vk is Win32Api.VK_SHIFT or Win32Api.VK_LSHIFT or Win32Api.VK_RSHIFT
             or Win32Api.VK_CONTROL or Win32Api.VK_LCONTROL or Win32Api.VK_RCONTROL
             or Win32Api.VK_MENU or Win32Api.VK_LMENU or Win32Api.VK_RMENU
-            or Win32Api.VK_LWIN or Win32Api.VK_RWIN)
+            or Win32Api.VK_LWIN or Win32Api.VK_RWIN
+            or Win32Api.VK_CAPITAL)
         {
             return;
         }
@@ -338,25 +471,156 @@ public sealed class InputEngine : IDisposable
                 return;
         }
 
-        var ch = Win32Api.VirtualKeyToChar((uint)vk, scanCode);
-        if (!string.IsNullOrEmpty(ch))
+        if (!string.IsNullOrEmpty(resolvedChar))
         {
-            foreach (var c in ch)
+            bool appended = false;
+            foreach (var c in resolvedChar)
             {
                 if (c >= 0x20 && c != 0x7F)
                 {
                     _shadowBuffer.Append(c);
+                    appended = true;
                 }
             }
             if (_shadowBuffer.Length > 300)
             {
                 _shadowBuffer.Remove(0, _shadowBuffer.Length - 300);
             }
+
+            if (appended && config.EnableAutoPauseTrigger && _inFlightCts == null && _activeSession == null)
+            {
+                var snapshot = _shadowBuffer.ToString();
+                if (PinyinDetector.Analyze(snapshot, config.ProtectedTerms).IsHighConfidencePinyin)
+                {
+                    ScheduleAutoPauseTrigger(config.AutoPauseDelayMs, snapshot);
+                }
+            }
         }
     }
 
-    private async Task TriggerTransformAsync(TransformAction action)
+    private void ScheduleCapsLockSingleTap()
     {
+        var cts = new CancellationTokenSource();
+        _capsLockPendingCts = cts;
+        var token = cts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay((int)CapsLockDoubleTapThresholdMs, token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            var dispatcher = System.Windows.Application.Current?.Dispatcher;
+            if (dispatcher == null) return;
+
+            _ = dispatcher.InvokeAsync(() =>
+            {
+                if (token.IsCancellationRequested || _capsLockPendingCts != cts) return;
+                _capsLockPendingCts = null;
+                _lastCapsLockTapTick = 0;
+                cts.Dispose();
+                _ = TriggerTransformAsync(TransformAction.Convert);
+            });
+        });
+    }
+
+    private void CancelCapsLockPendingTimer()
+    {
+        if (_capsLockPendingCts != null)
+        {
+            _capsLockPendingCts.Cancel();
+            _capsLockPendingCts.Dispose();
+            _capsLockPendingCts = null;
+        }
+    }
+
+    private void ScheduleAutoPauseTrigger(int delayMs, string expectedBuffer)
+    {
+        CancelAutoPauseTimer();
+
+        var clampedDelay = Math.Clamp(delayMs, 250, 1500);
+        var expectedVersion = ++_autoPauseVersion;
+        var expectedWindow = _lastForegroundWindow;
+        var cts = new CancellationTokenSource();
+        _autoPauseCts = cts;
+        var token = cts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(clampedDelay, token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            var dispatcher = System.Windows.Application.Current?.Dispatcher;
+            if (dispatcher == null) return;
+
+            _ = dispatcher.InvokeAsync(() =>
+            {
+                if (token.IsCancellationRequested || _autoPauseCts != cts || _autoPauseVersion != expectedVersion)
+                {
+                    return;
+                }
+
+                _autoPauseCts = null;
+                cts.Dispose();
+
+                var cfg = ConfigStore.Shared.Config;
+                if (!cfg.IsEnabled || !cfg.EnableAutoPauseTrigger) return;
+                if (_inFlightCts != null || _activeSession != null) return;
+                if (Win32Api.GetForegroundWindow() != expectedWindow) return;
+                if (!string.Equals(_shadowBuffer.ToString(), expectedBuffer, StringComparison.Ordinal)) return;
+
+                _ = TriggerTransformAsync(TransformAction.Convert, fromAutoTrigger: true);
+            });
+        });
+    }
+
+    private void CancelAutoPauseTimer()
+    {
+        _autoPauseVersion++;
+        if (_autoPauseCts != null)
+        {
+            _autoPauseCts.Cancel();
+            _autoPauseCts.Dispose();
+            _autoPauseCts = null;
+        }
+    }
+
+    private static string AppendBoundaryPunctuationIfNeeded(string candidate, char boundaryChar)
+    {
+        if (string.IsNullOrEmpty(candidate)) return boundaryChar.ToString();
+
+        char last = candidate[^1];
+        bool alreadyEnded = boundaryChar switch
+        {
+            ',' => last is ',' or '，',
+            '.' => last is '.' or '。',
+            '?' => last is '?' or '？',
+            '!' => last is '!' or '！',
+            _ => last == boundaryChar
+        };
+
+        return alreadyEnded ? candidate : candidate + boundaryChar;
+    }
+
+    private async Task TriggerTransformAsync(
+        TransformAction action,
+        bool fromAutoTrigger = false,
+        string? overrideBufferText = null,
+        char? trailingBoundaryChar = null,
+        bool trailingEnter = false)
+    {
+        CancelAutoPauseTimer();
         CancelInFlight();
         _activeSession = null;
 
@@ -367,13 +631,12 @@ public sealed class InputEngine : IDisposable
         string? grabbedText = null;
         bool fromSelection = false;
 
-        string? selected = await TextInjector.TryGrabSelectedTextAsync();
-        if (!string.IsNullOrWhiteSpace(selected))
+        if (overrideBufferText != null)
         {
-            grabbedText = selected;
-            fromSelection = true;
+            grabbedText = overrideBufferText;
+            fromSelection = false;
         }
-        else
+        else if (fromAutoTrigger)
         {
             var rawBuffer = _shadowBuffer.ToString();
             if (!string.IsNullOrWhiteSpace(rawBuffer))
@@ -382,10 +645,31 @@ public sealed class InputEngine : IDisposable
                 fromSelection = false;
             }
         }
+        else
+        {
+            string? selected = await TextInjector.TryGrabSelectedTextAsync();
+            if (!string.IsNullOrWhiteSpace(selected))
+            {
+                grabbedText = selected;
+                fromSelection = true;
+            }
+            else
+            {
+                var rawBuffer = _shadowBuffer.ToString();
+                if (!string.IsNullOrWhiteSpace(rawBuffer))
+                {
+                    grabbedText = rawBuffer;
+                    fromSelection = false;
+                }
+            }
+        }
 
         if (string.IsNullOrWhiteSpace(grabbedText))
         {
-            ShowError?.Invoke("未检测到可转换的文本，请先输入拼音或选中内容", caretRect, 2.2);
+            if (!fromAutoTrigger)
+            {
+                ShowError?.Invoke("未检测到可转换的文本，请先输入拼音或选中内容", caretRect, 2.2);
+            }
             return;
         }
 
@@ -419,22 +703,37 @@ public sealed class InputEngine : IDisposable
             }
 
             _inFlightCts = null;
-            var primaryResult = result.Candidates[0];
+
+            var finalCandidates = trailingBoundaryChar.HasValue
+                ? result.Candidates.Select(c => AppendBoundaryPunctuationIfNeeded(c, trailingBoundaryChar.Value)).ToList()
+                : result.Candidates;
+
+            var primaryResult = finalCandidates[0];
 
             await TextInjector.ReplaceTextAsync(
                 backspacesToDelete: fromSelection ? 0 : grabbedText.Length,
                 newText: primaryResult,
                 replaceSelection: fromSelection);
 
+            if (trailingEnter)
+            {
+                TextInjector.SendVirtualKey(Win32Api.VK_RETURN);
+            }
+
             _shadowBuffer.Clear();
+
+            var originalForRevert = trailingBoundaryChar.HasValue
+                ? grabbedText + trailingBoundaryChar.Value
+                : grabbedText;
 
             var session = new ActiveSession
             {
                 Action = action,
-                OriginalText = grabbedText,
-                Candidates = result.Candidates,
+                OriginalText = originalForRevert,
+                Candidates = finalCandidates,
                 SelectedIndex = 0,
-                CurrentCharCount = primaryResult.Length,
+                CurrentCharCount = primaryResult.Length + (trailingEnter ? 1 : 0),
+                TrailingEnter = trailingEnter,
                 CaretRect = caretRect,
                 LatencyMs = result.TotalMs
             };
@@ -463,9 +762,13 @@ public sealed class InputEngine : IDisposable
 
         var chosen = session.Candidates[index];
         await TextInjector.ReplaceTextAsync(session.CurrentCharCount, chosen, replaceSelection: false);
+        if (session.TrailingEnter)
+        {
+            TextInjector.SendVirtualKey(Win32Api.VK_RETURN);
+        }
 
         session.SelectedIndex = index;
-        session.CurrentCharCount = chosen.Length;
+        session.CurrentCharCount = chosen.Length + (session.TrailingEnter ? 1 : 0);
         ShowReady?.Invoke(session);
     }
 
