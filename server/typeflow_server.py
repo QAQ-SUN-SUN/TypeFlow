@@ -35,10 +35,11 @@ DEFAULT_PROTECTED_TERMS = [
 ]
 
 
-def build_system_prompt(action: str, options: Dict[str, Any]) -> str:
+def build_system_prompt(action: str, options: Dict[str, Any], user_text: str = "") -> str:
     suppress_period = bool(options.get("suppress_trailing_period", True))
     add_cjk_spacing = bool(options.get("add_cjk_spacing", True))
     enable_multi = bool(options.get("enable_multi_candidates", True))
+    preserve_colloquial = bool(options.get("preserve_colloquial", True))
     raw_terms = options.get("protected_terms")
     terms_list = raw_terms if isinstance(raw_terms, list) and raw_terms else DEFAULT_PROTECTED_TERMS
     terms = ", ".join(str(t).strip() for t in terms_list if str(t).strip())
@@ -53,25 +54,38 @@ def build_system_prompt(action: str, options: Dict[str, Any]) -> str:
         if add_cjk_spacing
         else "不要刻意在中英文之间插入额外空格。"
     )
+    colloquial_rule = (
+        "保留用户的日常口语、语气词（如嘛/呗/哈/绝了/绷不住）与常见网络表达，只做拼音转写与错拼纠正，绝不强行改写成书面语。"
+        if preserve_colloquial
+        else "允许适度润色为更规整的书面中文表达。"
+    )
 
     if enable_multi and action == "convert":
+        ascii_letter_count = sum(1 for ch in user_text if "a" <= ch.lower() <= "z")
+        max_alt = 1 if ascii_letter_count > 20 else 2
         candidate_rule = (
             "输出格式：\n"
             "- 第 1 行直接输出最自然、最准确的主结果。\n"
-            "- 仅当输入存在真实的同音词或断句歧义时，才在后续最多 2 行各输出 1 个备选结果；若无明显歧义，只输出 1 行。\n"
+            f"- 仅当输入存在真实的同音词或断句歧义时，才在后续最多 {max_alt} 行各输出 1 个备选结果；若无明显歧义，只输出 1 行。\n"
             "- 严禁输出序号、解释、引号或 Markdown 标记。"
         )
     else:
         candidate_rule = "只输出最终结果文本本身，严禁输出任何解释、序号、引号或 Markdown 标记。"
 
     if action == "polish":
+        tone_rule = (
+            "尽量保留用户原有的口语风格、语气词与网络表达，不强行改为生硬书面语。"
+            if preserve_colloquial
+            else "可按需润色为更正式的书面表达。"
+        )
         return (
             "你是一个文字润色助手。在不改变原意和专业术语的前提下，将用户输入润色得更自然、清晰、地道（保持原语言与原有换行结构）。\n"
             "规则：\n"
             f"1. 严格保留代码、URL、路径、英文技术词与以下保护词：{terms}\n"
-            f"2. {period_rule}\n"
-            f"3. {spacing_rule}\n"
-            f"4. {candidate_rule}"
+            f"2. {tone_rule}\n"
+            f"3. {period_rule}\n"
+            f"4. {spacing_rule}\n"
+            f"5. {candidate_rule}"
         )
 
     if action == "translate":
@@ -84,14 +98,22 @@ def build_system_prompt(action: str, options: Dict[str, Any]) -> str:
             f"4. {candidate_rule}"
         )
 
+    typo_rule = (
+        "盲打容错与简拼补全：结合语境自动纠正连击重键（shurrufa→输入法）、漏键/邻键误触、相邻字母颠倒（tiqnqi→天气）、"
+        "模糊音（in/ing、en/eng、an/ang、z/zh、c/ch、s/sh、n/l）及全拼简拼混打（womxianzai→我们现在）。"
+        "红线：只纠正拼音拼写错误与补全简拼，绝不擅自改写用户语气、绝不扩写或删减原意。"
+    )
+
     return (
-        "你是一个极速中英混输拼音转换引擎。将用户盲打的拉丁字母（含全拼、简拼、连打无空格、轻微拼写错误）转换为自然流畅的简体中文。\n"
+        "你是一个极速中英混输拼音转换引擎。将用户盲打的拉丁字母（含全拼、简拼、连打无空格、常见盲打错拼）转换为自然流畅的简体中文。\n"
         "核心规则：\n"
         "1. 严格保留英文单词、代码标识符（camelCase/snake_case/kebab-case）、CLI 命令、URL、文件路径、邮箱、数字与缩写，绝不强行汉化。\n"
         f"2. 优先保留以下保护词表的原样拼写：{terms}\n"
-        f"3. {period_rule}\n"
-        f"4. {spacing_rule}\n"
-        f"5. {candidate_rule}"
+        f"3. {typo_rule}\n"
+        f"4. {colloquial_rule}\n"
+        f"5. {period_rule}\n"
+        f"6. {spacing_rule}\n"
+        f"7. {candidate_rule}"
     )
 
 
@@ -446,7 +468,10 @@ def make_handler(
                 self._send_json(400, {"error": "输入文本不能为空"})
                 return
 
-            options = req_json.get("options") if isinstance(req_json.get("options"), dict) else {}
+            raw_options = req_json.get("options") if isinstance(req_json.get("options"), dict) else {}
+            options = dict(raw_options)
+            if "preserve_colloquial" not in options:
+                options["preserve_colloquial"] = bool(state.config.get("preserve_colloquial", True))
             profile_id = req_json.get("profile_id")
             try:
                 profile = state.resolve_profile(profile_id)
@@ -454,7 +479,7 @@ def make_handler(
                 self._send_json(e.status_code, {"error": str(e)})
                 return
 
-            system_prompt = build_system_prompt(action, options)
+            system_prompt = build_system_prompt(action, options, user_text=text)
 
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")

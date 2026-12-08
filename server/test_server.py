@@ -125,5 +125,83 @@ class TypeFlowServerTests(unittest.TestCase):
                 httpd.server_close()
 
 
+    def test_build_system_prompt_typo_colloquial_and_long_sentence(self):
+        prompt_default = srv.build_system_prompt("convert", {})
+        self.assertIn("连击重键", prompt_default)
+        self.assertIn("漏键/邻键误触", prompt_default)
+        self.assertIn("相邻字母颠倒", prompt_default)
+        self.assertIn("模糊音", prompt_default)
+        self.assertIn("全拼简拼混打", prompt_default)
+        self.assertIn("绝不擅自改写用户语气", prompt_default)
+        self.assertIn("绝不强行改写成书面语", prompt_default)
+        self.assertIn("后续最多 2 行", prompt_default)
+
+        prompt_formal = srv.build_system_prompt("convert", {"preserve_colloquial": False})
+        self.assertNotIn("绝不强行改写成书面语", prompt_formal)
+        self.assertIn("规整的书面中文表达", prompt_formal)
+
+        long_input = "jintianwomxianzaiquchifanranhoukandianying"
+        prompt_long = srv.build_system_prompt("convert", {"enable_multi_candidates": True}, user_text=long_input)
+        self.assertIn("后续最多 1 行", prompt_long)
+
+        prompt_polish_colloq = srv.build_system_prompt("polish", {"preserve_colloquial": True})
+        self.assertIn("口语风格", prompt_polish_colloq)
+
+    def test_config_preserve_colloquial_default_and_request_override(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            # Legacy config without preserve_colloquial should default to True
+            cfg_path.write_text(json.dumps({
+                "host": "127.0.0.1",
+                "port": 0,
+                "access_token": "",
+                "active_profile_id": "p1",
+                "profiles": [
+                    {"id": "p1", "name": "Mock", "provider": "openai", "base_url": "https://x", "api_key": "k", "model": "m"},
+                ],
+            }), encoding="utf-8")
+
+            state = srv.ServerState(cfg_path)
+            captured_prompts = []
+
+            def fake_streamer(profile, sys_prompt, text):
+                captured_prompts.append(sys_prompt)
+                yield "绝了"
+
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(state, upstream_streamer=fake_streamer))
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                # 1. Legacy config default -> preserve_colloquial=True
+                req1 = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/transform",
+                    data=json.dumps({"text": "juele", "action": "convert"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req1) as r:
+                    r.read()
+                self.assertIn("绝不强行改写成书面语", captured_prompts[-1])
+
+                # 2. Request option overrides config -> preserve_colloquial=False
+                req2 = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/transform",
+                    data=json.dumps({
+                        "text": "juele",
+                        "action": "convert",
+                        "options": {"preserve_colloquial": False},
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req2) as r:
+                    r.read()
+                self.assertNotIn("绝不强行改写成书面语", captured_prompts[-1])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
