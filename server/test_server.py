@@ -40,6 +40,12 @@ class TypeFlowServerTests(unittest.TestCase):
         body_g = json.loads(req_g.data.decode("utf-8"))
         self.assertEqual(body_g["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0)
 
+        p_vertex3 = {"id": "v3", "provider": "gemini", "base_url": "https://aiplatform.googleapis.com/v1/publishers/google", "api_key": "vk", "model": "gemini-3.5-flash-lite", "disable_thinking": True}
+        req_v3 = srv.build_upstream_request(p_vertex3, "sys", "nihao")
+        self.assertEqual(req_v3.full_url, "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse")
+        body_v3 = json.loads(req_v3.data.decode("utf-8"))
+        self.assertEqual(body_v3["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0)
+
         p_anth = {"id": "a", "provider": "anthropic", "base_url": "https://api.anthropic.com/v1", "api_key": "ak", "model": "claude-3-5-haiku-latest"}
         req_a = srv.build_upstream_request(p_anth, "sys", "nihao")
         self.assertEqual(req_a.full_url, "https://api.anthropic.com/v1/messages")

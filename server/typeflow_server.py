@@ -238,7 +238,7 @@ def build_upstream_request(
                 {"role": "user", "content": user_text},
             ],
         }
-        if disable_thinking and "gemini-2.5" in model.lower():
+        if disable_thinking and any(v in model.lower() for v in ("gemini-2.5", "gemini-3.")):
             body["reasoning_effort"] = "none"
 
     elif provider == "gemini":
@@ -248,7 +248,7 @@ def build_upstream_request(
         if api_key:
             headers["x-goog-api-key"] = api_key
         gen_cfg: Dict[str, Any] = {"temperature": temperature}
-        if disable_thinking and "2.5" in model.lower():
+        if disable_thinking and any(v in model.lower() for v in ("2.5", "3.")):
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
         body = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
