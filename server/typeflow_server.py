@@ -13,13 +13,17 @@ TypeFlow Host Server — 统一主机模型中转服务（零第三方依赖，P
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
 import shutil
+import socket
 import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -44,54 +48,35 @@ def build_system_prompt(action: str, options: Dict[str, Any]) -> str:
     terms = ", ".join(str(t).strip() for t in terms_list if str(t).strip())
 
     period_rule = (
-        "绝对禁止在输出末尾添加句号（。或 .），除非原文本身末尾明确带有句号；句中按需使用逗号、顿号、问号或感叹号即可。"
+        "句尾禁加句号（。/.），除非原文末尾自带。"
         if suppress_period
-        else "按自然语境合理使用标点符号。"
+        else "自然使用标点。"
     )
     spacing_rule = (
-        "中文与英文/数字之间加一个半角空格。"
+        "中英/数字间加半角空格。"
         if add_cjk_spacing
-        else "不要刻意在中英文之间插入额外空格。"
+        else "不额外插空格。"
     )
 
     if enable_multi and action == "convert":
         candidate_rule = (
-            "输出格式：\n"
-            "- 第 1 行直接输出最自然、最准确的主结果。\n"
-            "- 仅当输入存在真实的同音词或断句歧义时，才在后续最多 2 行各输出 1 个备选结果；若无明显歧义，只输出 1 行。\n"
-            "- 严禁输出序号、解释、引号或 Markdown 标记。"
+            "第1行主结果；仅有同音/断句歧义时后续最多2行备选，无歧义只输出1行。禁序号、解释、引号、Markdown。"
         )
     else:
-        candidate_rule = "只输出最终结果文本本身，严禁输出任何解释、序号、引号或 Markdown 标记。"
+        candidate_rule = "只输出结果本身，禁解释、序号、引号、Markdown。"
 
     if action == "polish":
         return (
-            "你是一个文字润色助手。在不改变原意和专业术语的前提下，将用户输入润色得更自然、清晰、地道（保持原语言与原有换行结构）。\n"
-            "规则：\n"
-            f"1. 严格保留代码、URL、路径、英文技术词与以下保护词：{terms}\n"
-            f"2. {period_rule}\n"
-            f"3. {spacing_rule}\n"
-            f"4. {candidate_rule}"
+            f"文字润色（保持原语言与换行）。保留代码/URL/路径/技术词({terms})。{period_rule}{spacing_rule}{candidate_rule}"
         )
 
     if action == "translate":
         return (
-            "你是一个精准的中英互译引擎：若输入主要是中文（或中文拼音），翻译为地道自然的英文；若输入主要是英文，翻译为地道自然的简体中文。\n"
-            "规则：\n"
-            f"1. 保留代码、URL、文件路径、原有换行结构与专有技术名词（如 {terms}）。\n"
-            f"2. {period_rule}\n"
-            f"3. {spacing_rule}\n"
-            f"4. {candidate_rule}"
+            f"中英互译（中文/拼音译英文，英文译简体中文，保持换行）。保留代码/URL/路径/技术词({terms})。{period_rule}{spacing_rule}{candidate_rule}"
         )
 
     return (
-        "你是一个极速中英混输拼音转换引擎。将用户盲打的拉丁字母（含全拼、简拼、连打无空格、轻微拼写错误）转换为自然流畅的简体中文。\n"
-        "核心规则：\n"
-        "1. 严格保留英文单词、代码标识符（camelCase/snake_case/kebab-case）、CLI 命令、URL、文件路径、邮箱、数字与缩写，绝不强行汉化。\n"
-        f"2. 优先保留以下保护词表的原样拼写：{terms}\n"
-        f"3. {period_rule}\n"
-        f"4. {spacing_rule}\n"
-        f"5. {candidate_rule}"
+        f"中英混输拼音转简体中文（支持全拼/简拼/连打/轻错拼）。严格保留英文/代码/命令/URL/路径/数字与保护词({terms})。{period_rule}{spacing_rule}{candidate_rule}"
     )
 
 
@@ -282,6 +267,64 @@ def build_upstream_request(
     return urllib.request.Request(endpoint, data=data, headers=headers, method="POST")
 
 
+class UpstreamConnectionPool:
+    """Thread-safe HTTP/HTTPS keep-alive pool to eliminate repeated TCP+TLS handshakes."""
+
+    def __init__(self, max_idle_seconds: float = 55.0, max_per_host: int = 4):
+        self._lock = threading.Lock()
+        self._pools: Dict[Tuple[str, str, int], List[Tuple[http.client.HTTPConnection, float]]] = {}
+        self._max_idle = max_idle_seconds
+        self._max_per_host = max_per_host
+
+    def acquire(self, scheme: str, host: str, port: int, timeout: int) -> Tuple[http.client.HTTPConnection, bool]:
+        key = (scheme, host, port)
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._pools.get(key)
+            while bucket:
+                conn, last_used = bucket.pop()
+                if now - last_used <= self._max_idle and conn.sock is not None:
+                    conn.timeout = timeout
+                    return conn, True
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return self._create(scheme, host, port, timeout), False
+
+    def release(self, scheme: str, host: str, port: int, conn: http.client.HTTPConnection) -> None:
+        if conn.sock is None:
+            return
+        key = (scheme, host, port)
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._pools.setdefault(key, [])
+            if len(bucket) < self._max_per_host:
+                bucket.append((conn, now))
+                return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _create(scheme: str, host: str, port: int, timeout: int) -> http.client.HTTPConnection:
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout)
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+
+_UPSTREAM_POOL = UpstreamConnectionPool()
+
+
+def _enable_nodelay(conn: http.client.HTTPConnection) -> None:
+    try:
+        if conn.sock is not None:
+            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
 def stream_upstream(
     profile: Dict[str, Any],
     system_prompt: str,
@@ -290,25 +333,75 @@ def stream_upstream(
 ) -> Generator[str, None, None]:
     provider = str(profile.get("provider", "openai")).lower()
     req = build_upstream_request(profile, system_prompt, user_text)
+    parsed = urllib.parse.urlsplit(req.full_url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    headers = {k: v for k, v in req.header_items()}
+    headers["Connection"] = "keep-alive"
+    body = req.data or b""
+
+    # Retry once if a pooled keep-alive connection was closed by remote peer
+    conn: Optional[http.client.HTTPConnection] = None
+    resp: Optional[http.client.HTTPResponse] = None
+    for attempt in range(2):
+        conn, reused = _UPSTREAM_POOL.acquire(scheme, host, port, timeout)
+        try:
+            conn.request("POST", path, body=body, headers=headers)
+            _enable_nodelay(conn)
+            resp = conn.getresponse()
+            break
+        except (http.client.HTTPException, OSError) as e:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = None
+            if reused and attempt == 0:
+                continue
+            raise UpstreamError(502, f"无法连接上游模型: {e}") from e
+
+    assert conn is not None and resp is not None
+    reusable = False
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            for raw_line in resp:
-                line = raw_line.decode("utf-8", errors="ignore").strip()
-                if not line.startswith("data:"):
-                    continue
-                payload = line[5:].strip()
-                if not payload or payload == "[DONE]":
-                    if payload == "[DONE]":
-                        break
-                    continue
-                delta = _extract_delta(payload, provider)
-                if delta:
-                    yield delta
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="ignore")[:240]
-        raise UpstreamError(e.code, f"上游模型错误 (HTTP {e.code}): {err_body}") from e
-    except urllib.error.URLError as e:
-        raise UpstreamError(502, f"无法连接上游模型: {e.reason}") from e
+        if not (200 <= resp.status < 300):
+            err_body = resp.read().decode("utf-8", errors="ignore")[:240]
+            reusable = not resp.will_close
+            raise UpstreamError(resp.status, f"上游模型错误 (HTTP {resp.status}): {err_body}")
+
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload:
+                continue
+            if payload == "[DONE]":
+                break
+            delta = _extract_delta(payload, provider)
+            if delta:
+                yield delta
+
+        # Drain any trailing bytes so the connection stays clean for keep-alive reuse
+        if not resp.isclosed():
+            resp.read()
+        reusable = not resp.will_close
+    except UpstreamError:
+        raise
+    except (http.client.HTTPException, OSError) as e:
+        raise UpstreamError(502, f"上游流式连接中断: {e}") from e
+    finally:
+        if reusable:
+            _UPSTREAM_POOL.release(scheme, host, port, conn)
+        else:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 class ServerState:
@@ -357,6 +450,7 @@ def make_handler(
 ):
     class TypeFlowRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
 
         def log_message(self, format: str, *args: Any) -> None:
             sys.stderr.write(f"[TypeFlowHost] {self.address_string()} - {format % args}\n")
