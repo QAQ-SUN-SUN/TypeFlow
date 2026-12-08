@@ -82,7 +82,12 @@ public sealed class TypeFlowConfig
     public List<RemoteProfileInfo> CachedProfiles { get; set; } = [];
 
     public HotkeyOption ConvertHotkey { get; set; } = HotkeyOption.AltEnter;
+    public bool EnableCapsLockTrigger { get; set; } = true;
+    public bool EnableCapsLockDoubleTapAction { get; set; } = false;
     public bool EnableDoubleTapRightShift { get; set; } = true;
+    public bool EnableAutoPauseTrigger { get; set; } = false;
+    public int AutoPauseDelayMs { get; set; } = 500;
+    public bool EnableAutoBoundaryTrigger { get; set; } = false;
     public bool SuppressTrailingPeriod { get; set; } = true;
     public bool AddCjkSpacing { get; set; } = true;
     public bool EnableMultiCandidates { get; set; } = true;
@@ -105,7 +110,12 @@ public sealed class TypeFlowConfig
         SelectedProfileId = "",
         CachedProfiles = [],
         ConvertHotkey = HotkeyOption.AltEnter,
+        EnableCapsLockTrigger = true,
+        EnableCapsLockDoubleTapAction = false,
         EnableDoubleTapRightShift = true,
+        EnableAutoPauseTrigger = false,
+        AutoPauseDelayMs = 500,
+        EnableAutoBoundaryTrigger = false,
         SuppressTrailingPeriod = true,
         AddCjkSpacing = true,
         EnableMultiCandidates = true,
@@ -128,7 +138,12 @@ public sealed class TypeFlowConfig
             Configured = p.Configured
         }).ToList(),
         ConvertHotkey = ConvertHotkey,
+        EnableCapsLockTrigger = EnableCapsLockTrigger,
+        EnableCapsLockDoubleTapAction = EnableCapsLockDoubleTapAction,
         EnableDoubleTapRightShift = EnableDoubleTapRightShift,
+        EnableAutoPauseTrigger = EnableAutoPauseTrigger,
+        AutoPauseDelayMs = Math.Clamp(AutoPauseDelayMs, 250, 1500),
+        EnableAutoBoundaryTrigger = EnableAutoBoundaryTrigger,
         SuppressTrailingPeriod = SuppressTrailingPeriod,
         AddCjkSpacing = AddCjkSpacing,
         EnableMultiCandidates = EnableMultiCandidates,
@@ -182,6 +197,7 @@ public sealed class ConfigStore
                 {
                     decoded.ProtectedTerms ??= TypeFlowConfig.DefaultProtectedTerms();
                     decoded.CachedProfiles ??= [];
+                    decoded.AutoPauseDelayMs = Math.Clamp(decoded.AutoPauseDelayMs, 250, 1500);
                     return decoded;
                 }
             }

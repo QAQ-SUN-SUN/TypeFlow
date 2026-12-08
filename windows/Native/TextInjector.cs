@@ -86,6 +86,16 @@ internal static class TextInjector
         }
     }
 
+    public static void SendVirtualKey(ushort vk)
+    {
+        var inputs = new[]
+        {
+            CreateKeyInput(vk, 0, 0),
+            CreateKeyInput(vk, 0, Win32Api.KEYEVENTF_KEYUP)
+        };
+        SendInputs(inputs);
+    }
+
     public static void ReleaseAllModifiers()
     {
         int[] modifiers =

@@ -23,6 +23,7 @@ internal static class Win32Api
     public const int VK_SHIFT = 0x10;
     public const int VK_CONTROL = 0x11;
     public const int VK_MENU = 0x12; // Alt
+    public const int VK_CAPITAL = 0x14; // Caps Lock
     public const int VK_ESCAPE = 0x1B;
     public const int VK_SPACE = 0x20;
     public const int VK_PRIOR = 0x21; // PageUp

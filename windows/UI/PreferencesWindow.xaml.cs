@@ -42,6 +42,17 @@ public partial class PreferencesWindow : Window
 
             HotkeyComboBox.SelectedValue = cfg.ConvertHotkey;
             DoubleRightShiftCheck.IsChecked = cfg.EnableDoubleTapRightShift;
+            CapsLockTriggerCheck.IsChecked = cfg.EnableCapsLockTrigger;
+            CapsLockDoubleTapCheck.IsChecked = cfg.EnableCapsLockDoubleTapAction;
+            CapsLockDoubleTapCheck.IsEnabled = cfg.EnableCapsLockTrigger;
+
+            int autoPauseMs = Math.Clamp(cfg.AutoPauseDelayMs, 250, 1500);
+            AutoPauseTriggerCheck.IsChecked = cfg.EnableAutoPauseTrigger;
+            AutoPauseDelaySlider.Value = autoPauseMs;
+            AutoPauseDelaySlider.IsEnabled = cfg.EnableAutoPauseTrigger;
+            AutoPauseDelayLabel.Text = $"停顿延迟：{autoPauseMs} ms";
+            AutoBoundaryTriggerCheck.IsChecked = cfg.EnableAutoBoundaryTrigger;
+
             SuppressPeriodCheck.IsChecked = cfg.SuppressTrailingPeriod;
             AddCjkSpacingCheck.IsChecked = cfg.AddCjkSpacing;
             MultiCandidatesCheck.IsChecked = cfg.EnableMultiCandidates;
@@ -108,15 +119,34 @@ public partial class PreferencesWindow : Window
     private void BehaviorControl_Changed(object sender, RoutedEventArgs e)
     {
         if (_loadingUi) return;
+
+        bool capsEnabled = CapsLockTriggerCheck.IsChecked == true;
+        CapsLockDoubleTapCheck.IsEnabled = capsEnabled;
+
+        bool autoPauseEnabled = AutoPauseTriggerCheck.IsChecked == true;
+        AutoPauseDelaySlider.IsEnabled = autoPauseEnabled;
+
         ConfigStore.Shared.Update(cfg =>
         {
             if (HotkeyComboBox.SelectedValue is HotkeyOption opt)
                 cfg.ConvertHotkey = opt;
             cfg.EnableDoubleTapRightShift = DoubleRightShiftCheck.IsChecked == true;
+            cfg.EnableCapsLockTrigger = capsEnabled;
+            cfg.EnableCapsLockDoubleTapAction = CapsLockDoubleTapCheck.IsChecked == true;
+            cfg.EnableAutoPauseTrigger = autoPauseEnabled;
+            cfg.EnableAutoBoundaryTrigger = AutoBoundaryTriggerCheck.IsChecked == true;
             cfg.SuppressTrailingPeriod = SuppressPeriodCheck.IsChecked == true;
             cfg.AddCjkSpacing = AddCjkSpacingCheck.IsChecked == true;
             cfg.EnableMultiCandidates = MultiCandidatesCheck.IsChecked == true;
         });
+    }
+
+    private void AutoPauseDelaySlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_loadingUi) return;
+        int ms = Math.Clamp((int)Math.Round(e.NewValue), 250, 1500);
+        AutoPauseDelayLabel.Text = $"停顿延迟：{ms} ms";
+        ConfigStore.Shared.Update(cfg => cfg.AutoPauseDelayMs = ms);
     }
 
     private void AutoHideSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
