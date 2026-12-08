@@ -3,8 +3,17 @@
 #include <windows.h>
 
 #include <string>
+#include <vector>
 
 namespace typeflow::tsf {
+
+struct TransformResponse {
+    bool ok = false;
+    std::wstring text;
+    std::vector<std::wstring> candidates;
+    std::string requestId;
+    int latencyMs = 0;
+};
 
 class PipeBridge final {
 public:
@@ -25,13 +34,34 @@ public:
     ) noexcept;
 
     // Connects to the Named Pipe on a background worker thread, sends a transform
-    // request JSON line, and reads a single-line JSON response {"ok":true,"text":"..."}.
-    // Returns empty string on timeout (default 8s), error, or daemon offline.
-    static std::wstring RequestTransform(
+    // request JSON line, and reads a single-line JSON response:
+    // {"ok":true,"text":"...","candidates":[...],"requestId":"...","latencyMs":123}.
+    // Returns TransformResponse with ok=false on timeout (default 8s), error, or daemon offline.
+    static TransformResponse RequestTransform(
         const std::wstring& text,
         const std::string& action,
         HWND focusHwnd,
+        bool hasCaretRect = false,
+        RECT caretRect = {},
         DWORD timeoutMs = 8000
+    ) noexcept;
+
+    // Sends a one-way candidate feedback JSON line to TypeFlow.exe with short timeout.
+    // Intended to be called from a background thread; failures are silently ignored.
+    static void SendFeedback(
+        const std::string& requestId,
+        const std::string& outcome,
+        int selectedIndex,
+        const std::wstring& original,
+        const std::wstring& rejected,
+        const std::wstring& accepted
+    ) noexcept;
+
+    // Sends a one-way HUD state synchronization JSON line ("select" or "hide").
+    // Intended to be called from a background thread; failures are silently ignored.
+    static void NotifyHudState(
+        const std::string& action,
+        int selectedIndex = -1
     ) noexcept;
 };
 

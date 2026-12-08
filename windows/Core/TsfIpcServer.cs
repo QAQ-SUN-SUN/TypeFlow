@@ -42,6 +42,13 @@ public sealed class TsfIpcServer : IDisposable
     private IntPtr _activeTsfMsgHwnd;
     private uint _activePid;
     private DateTime _lastFocusUtc = DateTime.MinValue;
+    private ActiveSession? _activeTsfSession;
+    private long _transformSeq;
+
+    public event Action<TransformAction, string, System.Drawing.Rectangle>? ShowLoading;
+    public event Action<ActiveSession>? ShowReady;
+    public event Action<string, System.Drawing.Rectangle, double>? ShowError;
+    public event Action? HideHud;
 
     public TsfIpcServer(string pipeName = DefaultPipeName)
     {
@@ -242,6 +249,7 @@ public sealed class TsfIpcServer : IDisposable
 
     private void ClearFocusState()
     {
+        bool hadSession;
         lock (_stateLock)
         {
             _isTsfActive = false;
@@ -249,6 +257,13 @@ public sealed class TsfIpcServer : IDisposable
             _activeTsfMsgHwnd = IntPtr.Zero;
             _activePid = 0;
             _lastFocusUtc = DateTime.MinValue;
+            hadSession = _activeTsfSession != null;
+            _activeTsfSession = null;
+        }
+
+        if (hadSession)
+        {
+            HideHud?.Invoke();
         }
     }
 
@@ -433,6 +448,16 @@ public sealed class TsfIpcServer : IDisposable
                 return await HandleTransformMessageAsync(root, ct).ConfigureAwait(false);
             }
 
+            if (string.Equals(type, "feedback", StringComparison.OrdinalIgnoreCase))
+            {
+                return HandleFeedbackMessage(root);
+            }
+
+            if (string.Equals(type, "hud", StringComparison.OrdinalIgnoreCase))
+            {
+                return HandleHudMessage(root);
+            }
+
             return SerializeError($"Unsupported message type: {type ?? "(null)"}");
         }
         catch (JsonException ex)
@@ -453,6 +478,7 @@ public sealed class TsfIpcServer : IDisposable
         uint pid = GetUInt32Property(root, "pid");
         var nowUtc = DateTime.UtcNow;
 
+        bool shouldHideHud = false;
         lock (_stateLock)
         {
             if (active)
@@ -478,8 +504,18 @@ public sealed class TsfIpcServer : IDisposable
                     _activeTsfMsgHwnd = IntPtr.Zero;
                     _activePid = 0;
                     _lastFocusUtc = nowUtc;
+                    if (_activeTsfSession != null)
+                    {
+                        _activeTsfSession = null;
+                        shouldHideHud = true;
+                    }
                 }
             }
+        }
+
+        if (shouldHideHud)
+        {
+            HideHud?.Invoke();
         }
 
         return "{\"ok\":true}";
@@ -495,7 +531,16 @@ public sealed class TsfIpcServer : IDisposable
 
         var actionName = GetStringProperty(root, "action");
         var action = ParseAction(actionName);
+        var caretRect = ParseCaretRect(root);
         var config = ConfigStore.Shared.Config.Clone();
+        var mySeq = Interlocked.Increment(ref _transformSeq);
+
+        lock (_stateLock)
+        {
+            _activeTsfSession = null;
+        }
+
+        ShowLoading?.Invoke(action, text, caretRect);
 
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         linkedCts.CancelAfter(TransformTimeout);
@@ -506,27 +551,169 @@ public sealed class TsfIpcServer : IDisposable
                 text,
                 action,
                 config,
-                onPartial: null,
-                linkedCts.Token).ConfigureAwait(false);
+                onPartial: partials =>
+                {
+                    if (Volatile.Read(ref _transformSeq) != mySeq) return;
+                    var primary = partials.Count > 0 ? partials[0] : null;
+                    if (!string.IsNullOrEmpty(primary))
+                    {
+                        ShowLoading?.Invoke(action, $"{text} → {primary}", caretRect);
+                    }
+                },
+                linkedCts.Token,
+                clientTag: "win-tsf").ConfigureAwait(false);
 
             var primaryText = result.Candidates.Count > 0 ? result.Candidates[0] : "";
+            var session = new ActiveSession
+            {
+                Action = action,
+                OriginalText = text,
+                Candidates = result.Candidates,
+                SelectedIndex = 0,
+                CurrentCharCount = primaryText.Length,
+                TrailingEnter = false,
+                CaretRect = caretRect,
+                LatencyMs = result.TotalMs
+            };
+
+            if (Volatile.Read(ref _transformSeq) == mySeq)
+            {
+                lock (_stateLock)
+                {
+                    _activeTsfSession = session;
+                }
+                ShowReady?.Invoke(CloneSession(session));
+            }
+
             var payload = new Dictionary<string, object?>
             {
                 ["ok"] = true,
                 ["text"] = primaryText,
                 ["candidates"] = result.Candidates,
-                ["latencyMs"] = result.TotalMs
+                ["latencyMs"] = result.TotalMs,
+                ["requestId"] = result.RequestId
             };
             return JsonSerializer.Serialize(payload, ResponseJsonOptions);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            return SerializeError("转换请求超时");
+            const string timeoutMsg = "转换请求超时";
+            if (Volatile.Read(ref _transformSeq) == mySeq)
+            {
+                ShowError?.Invoke(timeoutMsg, caretRect, 3.0);
+            }
+            return SerializeError(timeoutMsg);
         }
         catch (Exception ex)
         {
+            if (Volatile.Read(ref _transformSeq) == mySeq)
+            {
+                ShowError?.Invoke(ex.Message, caretRect, 3.0);
+            }
             return SerializeError(ex.Message);
         }
+    }
+
+    private string HandleFeedbackMessage(JsonElement root)
+    {
+        var requestId = GetStringProperty(root, "requestId") ?? "";
+        var outcome = GetStringProperty(root, "outcome") ?? "";
+        var selectedIndex = GetInt32Property(root, "selectedIndex", defaultValue: 0);
+        var original = GetStringProperty(root, "original") ?? "";
+        var rejected = GetStringProperty(root, "rejected") ?? "";
+        var accepted = GetStringProperty(root, "accepted") ?? "";
+
+        if (!string.IsNullOrWhiteSpace(outcome))
+        {
+            var config = ConfigStore.Shared.Config.Clone();
+            _ = HostClient.Shared.SendFeedbackAsync(
+                config,
+                requestId,
+                outcome,
+                selectedIndex,
+                original,
+                rejected,
+                accepted);
+
+            if (string.Equals(outcome, "accepted_first", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(outcome, "accepted_other", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(outcome, "reverted", StringComparison.OrdinalIgnoreCase))
+            {
+                lock (_stateLock)
+                {
+                    _activeTsfSession = null;
+                }
+                HideHud?.Invoke();
+            }
+        }
+
+        return "{\"ok\":true}";
+    }
+
+    private string HandleHudMessage(JsonElement root)
+    {
+        var action = GetStringProperty(root, "action");
+        if (string.Equals(action, "hide", StringComparison.OrdinalIgnoreCase))
+        {
+            lock (_stateLock)
+            {
+                _activeTsfSession = null;
+            }
+            HideHud?.Invoke();
+            return "{\"ok\":true}";
+        }
+
+        if (string.Equals(action, "select", StringComparison.OrdinalIgnoreCase))
+        {
+            int index = GetInt32Property(root, "index", defaultValue: -1);
+            ActiveSession? snapshot = null;
+            lock (_stateLock)
+            {
+                if (_activeTsfSession != null && index >= 0 && index < _activeTsfSession.Candidates.Count)
+                {
+                    _activeTsfSession.SelectedIndex = index;
+                    snapshot = CloneSession(_activeTsfSession);
+                }
+            }
+
+            if (snapshot != null)
+            {
+                ShowReady?.Invoke(snapshot);
+            }
+            return "{\"ok\":true}";
+        }
+
+        return "{\"ok\":true}";
+    }
+
+    private static ActiveSession CloneSession(ActiveSession source) => new()
+    {
+        Action = source.Action,
+        OriginalText = source.OriginalText,
+        Candidates = [.. source.Candidates],
+        SelectedIndex = source.SelectedIndex,
+        CurrentCharCount = source.CurrentCharCount,
+        TrailingEnter = source.TrailingEnter,
+        CaretRect = source.CaretRect,
+        LatencyMs = source.LatencyMs
+    };
+
+    private static System.Drawing.Rectangle ParseCaretRect(JsonElement root)
+    {
+        if (TryGetPropertyIgnoreCase(root, "caretRect", out var rectObj) && rectObj.ValueKind == JsonValueKind.Object)
+        {
+            int x = GetInt32Property(rectObj, "x", defaultValue: 0);
+            int y = GetInt32Property(rectObj, "y", defaultValue: 0);
+            int w = GetInt32Property(rectObj, "w", defaultValue: 0);
+            int h = GetInt32Property(rectObj, "h", defaultValue: 0);
+
+            if (w > 0 || h > 0 || x != 0 || y != 0)
+            {
+                return new System.Drawing.Rectangle(x, y, Math.Max(2, w), Math.Max(18, h));
+            }
+        }
+
+        return Win32Api.GetCaretScreenRect();
     }
 
     private static TransformAction ParseAction(string? raw)
@@ -608,6 +795,22 @@ public sealed class TsfIpcServer : IDisposable
             }
         }
         return 0;
+    }
+
+    private static int GetInt32Property(JsonElement obj, string name, int defaultValue)
+    {
+        if (TryGetPropertyIgnoreCase(obj, name, out var prop) && prop.ValueKind == JsonValueKind.Number)
+        {
+            if (prop.TryGetInt32(out var val))
+            {
+                return val;
+            }
+            if (prop.TryGetDouble(out var dbl) && !double.IsNaN(dbl) && !double.IsInfinity(dbl))
+            {
+                return (int)Math.Round(dbl);
+            }
+        }
+        return defaultValue;
     }
 
     private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)

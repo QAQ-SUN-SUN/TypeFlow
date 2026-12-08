@@ -86,8 +86,10 @@ TextService::TextService() noexcept
       m_dwThreadMgrEventSinkCookie(TF_INVALID_COOKIE),
       m_msgHwnd(nullptr),
       m_requestSeq(0),
+      m_selectedIndex(0),
       m_lastReplacedLen(0),
-      m_canUndo(false) {
+      m_canUndo(false),
+      m_feedbackSent(false) {
     DllAddRef();
 }
 
@@ -253,6 +255,12 @@ STDMETHODIMP TextService::OnTestKeyDown(
         return S_OK;
     }
 
+    size_t targetIndex = 0;
+    if (TryGetCandidateSwitchIndex(wParam, targetIndex)) {
+        *pfEaten = TRUE;
+        return S_OK;
+    }
+
     *pfEaten = FALSE;
     return S_OK;
 }
@@ -302,6 +310,15 @@ STDMETHODIMP TextService::OnKeyDown(
         *pfEaten = TRUE;
         if (pic != nullptr) {
             PerformUndo(pic);
+        }
+        return S_OK;
+    }
+
+    size_t targetIndex = 0;
+    if (TryGetCandidateSwitchIndex(wParam, targetIndex)) {
+        *pfEaten = TRUE;
+        if (pic != nullptr) {
+            SwitchCandidate(pic, targetIndex);
         }
         return S_OK;
     }
@@ -444,6 +461,59 @@ void TextService::NotifyFocusAsync(bool active, HWND focusHwnd, HWND msgHwnd) no
     }
 }
 
+void TextService::SendFeedbackAsync(
+    std::string requestId,
+    std::string outcome,
+    int selectedIndex,
+    std::wstring original,
+    std::wstring rejected,
+    std::wstring accepted
+) noexcept {
+    if (outcome.empty() || !PipeBridge::IsDaemonAlive()) {
+        return;
+    }
+
+    DllAddRef();
+    try {
+        std::thread([
+            requestId = std::move(requestId),
+            outcome = std::move(outcome),
+            selectedIndex,
+            original = std::move(original),
+            rejected = std::move(rejected),
+            accepted = std::move(accepted)
+        ]() noexcept {
+            DllRefGuard dllGuard;
+            PipeBridge::SendFeedback(
+                requestId,
+                outcome,
+                selectedIndex,
+                original,
+                rejected,
+                accepted
+            );
+        }).detach();
+    } catch (...) {
+        DllRelease();
+    }
+}
+
+void TextService::NotifyHudStateAsync(std::string action, int selectedIndex) noexcept {
+    if (action.empty() || !PipeBridge::IsDaemonAlive()) {
+        return;
+    }
+
+    DllAddRef();
+    try {
+        std::thread([action = std::move(action), selectedIndex]() noexcept {
+            DllRefGuard dllGuard;
+            PipeBridge::NotifyHudState(action, selectedIndex);
+        }).detach();
+    } catch (...) {
+        DllRelease();
+    }
+}
+
 HWND TextService::GetCurrentFocusHwnd() noexcept {
     HWND hwnd = GetFocus();
     if (hwnd == nullptr) {
@@ -533,11 +603,42 @@ void TextService::UninitKeyEventSink() noexcept {
 // ---------------------------------------------------------------------------
 
 void TextService::ResetState() noexcept {
+    FinalizePendingCandidateSession(true);
     ++m_requestSeq;
     m_buffer.clear();
+}
+
+void TextService::FinalizePendingCandidateSession(bool hideHud) noexcept {
+    if (m_canUndo && !m_candidates.empty()) {
+        bool sentFeedback = false;
+        if (!m_feedbackSent) {
+            m_feedbackSent = true;
+            sentFeedback = true;
+            const std::string outcome = (m_selectedIndex == 0) ? "accepted_first" : "accepted_other";
+            const std::wstring rejected = m_candidates[0];
+            const std::wstring accepted =
+                (m_selectedIndex < m_candidates.size()) ? m_candidates[m_selectedIndex] : m_candidates[0];
+            SendFeedbackAsync(
+                m_requestId,
+                outcome,
+                static_cast<int>(m_selectedIndex),
+                m_lastOriginal,
+                rejected,
+                accepted
+            );
+        }
+        if (hideHud && !sentFeedback) {
+            NotifyHudStateAsync("hide");
+        }
+    }
+
     m_lastOriginal.clear();
+    m_candidates.clear();
+    m_selectedIndex = 0;
+    m_requestId.clear();
     m_lastReplacedLen = 0;
     m_canUndo = false;
+    m_feedbackSent = false;
 }
 
 bool TextService::IsAltEnter(WPARAM wParam) const noexcept {
@@ -552,7 +653,92 @@ bool TextService::IsUndoEsc(WPARAM wParam) const noexcept {
            m_canUndo &&
            m_lastReplacedLen > 0 &&
            !IsKeyDown(VK_CONTROL) &&
-           !IsKeyDown(VK_MENU);
+           !IsKeyDown(VK_MENU) &&
+           !IsKeyDown(VK_SHIFT);
+}
+
+bool TextService::TryGetCandidateSwitchIndex(WPARAM wParam, size_t& outIndex) const noexcept {
+    if (!m_canUndo || m_lastReplacedLen <= 0 || m_candidates.empty()) {
+        return false;
+    }
+
+    if (IsKeyDown(VK_CONTROL) || IsKeyDown(VK_MENU) || IsKeyDown(VK_SHIFT) ||
+        IsKeyDown(VK_LWIN) || IsKeyDown(VK_RWIN)) {
+        return false;
+    }
+
+    if (wParam >= static_cast<WPARAM>('1') && wParam <= static_cast<WPARAM>('3')) {
+        const size_t idx = static_cast<size_t>(wParam - static_cast<WPARAM>('1'));
+        if (idx < m_candidates.size()) {
+            outIndex = idx;
+            return true;
+        }
+        return false;
+    }
+
+    if (m_candidates.size() > 1) {
+        if (wParam == VK_DOWN) {
+            outIndex = (m_selectedIndex + 1) % m_candidates.size();
+            return true;
+        }
+        if (wParam == VK_UP) {
+            outIndex = (m_selectedIndex + m_candidates.size() - 1) % m_candidates.size();
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool TextService::TryGetCaretRect(RECT& outRect) noexcept {
+    outRect = RECT{};
+    if (m_pThreadMgr == nullptr || m_tfClientId == TF_CLIENTID_NULL) {
+        return false;
+    }
+
+    ITfDocumentMgr* pDocMgr = nullptr;
+    HRESULT hr = m_pThreadMgr->GetFocus(&pDocMgr);
+    if (FAILED(hr) || pDocMgr == nullptr) {
+        return false;
+    }
+
+    ITfContext* pContext = nullptr;
+    hr = pDocMgr->GetTop(&pContext);
+    pDocMgr->Release();
+    if (FAILED(hr) || pContext == nullptr) {
+        return false;
+    }
+
+    RECT rc{};
+    bool succeeded = false;
+    auto* session = new (std::nothrow) GetCaretRectEditSession(pContext, &rc, &succeeded);
+    if (session == nullptr) {
+        pContext->Release();
+        return false;
+    }
+
+    HRESULT hrSession = E_FAIL;
+    hr = pContext->RequestEditSession(
+        m_tfClientId,
+        session,
+        TF_ES_SYNC | TF_ES_READ,
+        &hrSession
+    );
+    session->Release();
+    pContext->Release();
+
+    if (FAILED(hr) || FAILED(hrSession) || !succeeded) {
+        return false;
+    }
+
+    const LONG width = rc.right - rc.left;
+    const LONG height = rc.bottom - rc.top;
+    if (width <= 0 && height <= 0 && rc.left == 0 && rc.top == 0) {
+        return false;
+    }
+
+    outRect = rc;
+    return true;
 }
 
 void TextService::TrackPassthroughKeyDown(WPARAM wParam, LPARAM lParam) {
@@ -561,7 +747,7 @@ void TextService::TrackPassthroughKeyDown(WPARAM wParam, LPARAM lParam) {
     }
 
     if (wParam == VK_BACK) {
-        m_canUndo = false;
+        FinalizePendingCandidateSession(true);
         if (!m_buffer.empty()) {
             ++m_requestSeq;
             const wchar_t last = m_buffer.back();
@@ -603,8 +789,9 @@ void TextService::TrackPassthroughKeyDown(WPARAM wParam, LPARAM lParam) {
         return;
     }
 
+    FinalizePendingCandidateSession(true);
+
     bool appended = false;
-    m_canUndo = false;
     for (int i = 0; i < count; ++i) {
         const wchar_t ch = chars[i];
         if (ch >= 0x20 && ch != 0x7F) {
@@ -634,28 +821,50 @@ void TextService::StartAsyncTransform(const std::string& action) {
         return;
     }
 
+    FinalizePendingCandidateSession(false);
+
     const uint64_t seq = ++m_requestSeq;
     std::wstring original = m_buffer;
     const HWND msgHwnd = m_msgHwnd;
     const HWND focusHwnd = GetCurrentFocusHwnd();
+    RECT caretRect{};
+    const bool hasCaretRect = TryGetCaretRect(caretRect);
     std::string actionCopy = action.empty() ? "convert" : action;
 
     // Never touch `this` from the worker thread; post the result back to m_msgHwnd.
     // Hold a DLL ref count so COM cannot unload the DLL while the worker is in flight.
     DllAddRef();
     try {
-        std::thread([seq, msgHwnd, focusHwnd, original = std::move(original), actionCopy = std::move(actionCopy)]() mutable noexcept {
+        std::thread([
+            seq,
+            msgHwnd,
+            focusHwnd,
+            hasCaretRect,
+            caretRect,
+            original = std::move(original),
+            actionCopy = std::move(actionCopy)
+        ]() mutable noexcept {
             DllRefGuard dllGuard;
-            std::wstring converted = PipeBridge::RequestTransform(original, actionCopy, focusHwnd);
-            if (converted.empty()) {
+            TransformResponse resp = PipeBridge::RequestTransform(
+                original,
+                actionCopy,
+                focusHwnd,
+                hasCaretRect,
+                caretRect
+            );
+            if (!resp.ok || resp.candidates.empty()) {
                 return;
             }
 
+            std::wstring primaryText = !resp.text.empty() ? std::move(resp.text) : resp.candidates[0];
             auto* payload = new (std::nothrow) TransformResultPayload{
                 seq,
                 focusHwnd,
                 std::move(original),
-                std::move(converted)
+                std::move(primaryText),
+                std::move(resp.candidates),
+                std::move(resp.requestId),
+                resp.latencyMs
             };
             if (payload == nullptr) {
                 return;
@@ -681,12 +890,14 @@ void TextService::OnApplyTransformResult(TransformResultPayload* rawPayload) {
     }
 
     if (m_buffer != payload->originalText) {
+        NotifyHudStateAsync("hide");
         return;
     }
 
     if (payload->focusHwnd != nullptr) {
         const HWND currentFocus = GetCurrentFocusHwnd();
         if (currentFocus != nullptr && currentFocus != payload->focusHwnd) {
+            NotifyHudStateAsync("hide");
             return;
         }
     }
@@ -694,6 +905,7 @@ void TextService::OnApplyTransformResult(TransformResultPayload* rawPayload) {
     ITfDocumentMgr* pDocMgr = nullptr;
     HRESULT hr = m_pThreadMgr->GetFocus(&pDocMgr);
     if (FAILED(hr) || pDocMgr == nullptr) {
+        NotifyHudStateAsync("hide");
         return;
     }
 
@@ -701,6 +913,7 @@ void TextService::OnApplyTransformResult(TransformResultPayload* rawPayload) {
     hr = pDocMgr->GetTop(&pContext);
     pDocMgr->Release();
     if (FAILED(hr) || pContext == nullptr) {
+        NotifyHudStateAsync("hide");
         return;
     }
 
@@ -708,11 +921,38 @@ void TextService::OnApplyTransformResult(TransformResultPayload* rawPayload) {
     if (RequestReplaceTextAsync(pContext, charsToReplace, payload->convertedText)) {
         m_lastOriginal = std::move(payload->originalText);
         m_lastReplacedLen = static_cast<LONG>(payload->convertedText.size());
+        m_candidates = std::move(payload->candidates);
+        if (m_candidates.empty()) {
+            m_candidates.push_back(payload->convertedText);
+        }
+        m_selectedIndex = 0;
+        m_requestId = std::move(payload->requestId);
         m_canUndo = true;
+        m_feedbackSent = false;
         m_buffer.clear();
+    } else {
+        NotifyHudStateAsync("hide");
     }
 
     pContext->Release();
+}
+
+void TextService::SwitchCandidate(ITfContext* pic, size_t targetIndex) {
+    if (pic == nullptr || !m_canUndo || m_lastReplacedLen <= 0 || targetIndex >= m_candidates.size()) {
+        return;
+    }
+
+    if (targetIndex == m_selectedIndex) {
+        NotifyHudStateAsync("select", static_cast<int>(m_selectedIndex));
+        return;
+    }
+
+    const std::wstring& chosen = m_candidates[targetIndex];
+    if (RequestReplaceTextAsync(pic, m_lastReplacedLen, chosen)) {
+        m_lastReplacedLen = static_cast<LONG>(chosen.size());
+        m_selectedIndex = targetIndex;
+        NotifyHudStateAsync("select", static_cast<int>(m_selectedIndex));
+    }
 }
 
 void TextService::PerformUndo(ITfContext* pic) {
@@ -723,11 +963,33 @@ void TextService::PerformUndo(ITfContext* pic) {
     ++m_requestSeq;
     const std::wstring original = m_lastOriginal;
     const LONG replacedLen = m_lastReplacedLen;
+    const std::string requestId = m_requestId;
+    const std::wstring rejected = !m_candidates.empty() ? m_candidates[0] : std::wstring{};
+    const int selectedIndex = static_cast<int>(m_selectedIndex);
+    const bool needFeedback = !m_feedbackSent;
+
     if (RequestReplaceTextAsync(pic, replacedLen, original)) {
         m_buffer = original;
         m_lastOriginal.clear();
+        m_candidates.clear();
+        m_selectedIndex = 0;
+        m_requestId.clear();
         m_lastReplacedLen = 0;
         m_canUndo = false;
+        m_feedbackSent = true;
+
+        if (needFeedback) {
+            SendFeedbackAsync(
+                requestId,
+                "reverted",
+                selectedIndex,
+                original,
+                rejected,
+                original
+            );
+        } else {
+            NotifyHudStateAsync("hide");
+        }
     }
 }
 

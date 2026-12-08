@@ -12,7 +12,8 @@ public sealed record HostStreamResult(
     List<string> Candidates,
     int TtftMs,
     int TotalMs,
-    string ProfileId
+    string ProfileId,
+    string RequestId = ""
 );
 
 public sealed record HostProfilesResponse(
@@ -100,7 +101,8 @@ public sealed class HostClient
         TransformAction action,
         TypeFlowConfig config,
         Action<List<string>>? onPartial,
-        CancellationToken ct)
+        CancellationToken ct,
+        string clientTag = "win-hook")
     {
         var baseUrl = NormalizeBaseUrl(config.HostUrl);
         var sw = Stopwatch.StartNew();
@@ -114,6 +116,7 @@ public sealed class HostClient
             ["text"] = input,
             ["action"] = action.ToApiName(),
             ["profile_id"] = string.IsNullOrWhiteSpace(config.SelectedProfileId) ? null : config.SelectedProfileId,
+            ["client"] = string.IsNullOrWhiteSpace(clientTag) ? "win-hook" : clientTag,
             ["options"] = new Dictionary<string, object>
             {
                 ["suppress_trailing_period"] = config.SuppressTrailingPeriod,
@@ -139,6 +142,7 @@ public sealed class HostClient
         int serverTtft = 0;
         int serverTotal = 0;
         string usedProfileId = config.SelectedProfileId;
+        string requestId = "";
 
         while (!reader.EndOfStream)
         {
@@ -191,6 +195,10 @@ public sealed class HostClient
                 {
                     usedProfileId = pProp.GetString() ?? usedProfileId;
                 }
+                if (root.TryGetProperty("request_id", out var rProp) && rProp.ValueKind == JsonValueKind.String)
+                {
+                    requestId = rProp.GetString() ?? "";
+                }
                 break;
             }
         }
@@ -206,8 +214,51 @@ public sealed class HostClient
             finalCandidates,
             ttftMs ?? (serverTtft > 0 ? serverTtft : localTotal),
             serverTotal > 0 ? serverTotal : localTotal,
-            usedProfileId
+            usedProfileId,
+            requestId
         );
+    }
+
+    public async Task SendFeedbackAsync(
+        TypeFlowConfig config,
+        string requestId,
+        string outcome,
+        int selectedIndex,
+        string original,
+        string rejected,
+        string accepted,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(config.HostUrl) || string.IsNullOrWhiteSpace(outcome))
+            {
+                return;
+            }
+
+            var baseUrl = NormalizeBaseUrl(config.HostUrl);
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/v1/feedback");
+            ApplyAuth(req, config.AccessToken);
+
+            var payload = new Dictionary<string, object?>
+            {
+                ["request_id"] = requestId ?? "",
+                ["outcome"] = outcome,
+                ["selected_index"] = selectedIndex,
+                ["original"] = original ?? "",
+                ["rejected"] = rejected ?? "",
+                ["accepted"] = accepted ?? ""
+            };
+
+            req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+            using var resp = await _http.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Best-effort feedback reporting; never surface errors or block typing.
+        }
     }
 
     private static List<string> ParseCandidateArray(JsonElement root)
