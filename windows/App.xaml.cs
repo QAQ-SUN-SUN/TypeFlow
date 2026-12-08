@@ -49,6 +49,7 @@ public partial class App : System.Windows.Application
         SetupTrayIcon();
         ConfigStore.Shared.ConfigChanged += () => Dispatcher.Invoke(RebuildTrayMenu);
 
+        TsfIpcServer.Shared.Start();
         _engine.Start();
         ShowPreferences();
         _ = SyncProfilesQuietlyAsync();
@@ -202,6 +203,7 @@ public partial class App : System.Windows.Application
     private void ExitApp()
     {
         _engine?.Dispose();
+        TsfIpcServer.Shared.Dispose();
         if (_trayIcon != null)
         {
             _trayIcon.Visible = false;
@@ -215,6 +217,7 @@ public partial class App : System.Windows.Application
     protected override void OnExit(ExitEventArgs e)
     {
         _engine?.Dispose();
+        TsfIpcServer.Shared.Dispose();
         if (_trayIcon != null)
         {
             _trayIcon.Visible = false;

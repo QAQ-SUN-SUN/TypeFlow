@@ -153,6 +153,8 @@ public sealed class InputEngine : IDisposable
             }
         }
 
+        bool isTsfActive = TsfIpcServer.Shared.TryGetActiveTsfMsgHwnd(out IntPtr tsfMsgHwnd);
+
         if (vk == Win32Api.VK_CAPITAL && (config.EnableCapsLockTrigger || _swallowingCapsLock))
         {
             if (isKeyDown)
@@ -178,7 +180,14 @@ public sealed class InputEngine : IDisposable
 
                     if (!config.EnableCapsLockDoubleTapAction)
                     {
-                        _ = TriggerTransformAsync(TransformAction.Convert);
+                        if (isTsfActive)
+                        {
+                            DispatchTsfTrigger(tsfMsgHwnd, TransformAction.Convert);
+                        }
+                        else
+                        {
+                            _ = TriggerTransformAsync(TransformAction.Convert);
+                        }
                     }
                     else
                     {
@@ -187,13 +196,20 @@ public sealed class InputEngine : IDisposable
                         {
                             CancelCapsLockPendingTimer();
                             _lastCapsLockTapTick = 0;
-                            _ = TriggerTransformAsync(TransformAction.Polish);
+                            if (isTsfActive)
+                            {
+                                DispatchTsfTrigger(tsfMsgHwnd, TransformAction.Polish);
+                            }
+                            else
+                            {
+                                _ = TriggerTransformAsync(TransformAction.Polish);
+                            }
                         }
                         else
                         {
                             CancelCapsLockPendingTimer();
                             _lastCapsLockTapTick = now;
-                            ScheduleCapsLockSingleTap();
+                            ScheduleCapsLockSingleTap(isTsfActive);
                         }
                     }
 
@@ -207,6 +223,22 @@ public sealed class InputEngine : IDisposable
                 return (IntPtr)1;
             }
 
+            return Win32Api.CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+        }
+
+        if (isTsfActive)
+        {
+            // When TypeFlow TSF IME is active, delegate in-place replacement to TSF and avoid
+            // competing WPF shadow-buffer / TextInjector backspace edits.
+            _rightShiftDownAlone = false;
+            _shadowBuffer.Clear();
+            CancelAutoPauseTimer();
+            if (_activeSession != null || _inFlightCts != null)
+            {
+                CancelInFlight();
+                _activeSession = null;
+                HideHud?.Invoke();
+            }
             return Win32Api.CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
         }
 
@@ -498,7 +530,26 @@ public sealed class InputEngine : IDisposable
         }
     }
 
-    private void ScheduleCapsLockSingleTap()
+    private static int ToTsfActionCode(TransformAction action) => action switch
+    {
+        TransformAction.Convert => 0,
+        TransformAction.Polish => 1,
+        TransformAction.Translate => 2,
+        _ => 0
+    };
+
+    private static void DispatchTsfTrigger(IntPtr tsfMsgHwnd, TransformAction action)
+    {
+        if (tsfMsgHwnd == IntPtr.Zero || !Win32Api.IsWindow(tsfMsgHwnd))
+        {
+            return;
+        }
+
+        int actionCode = ToTsfActionCode(action);
+        Win32Api.PostMessage(tsfMsgHwnd, Win32Api.WM_TYPEFLOW_TRIGGER, (IntPtr)actionCode, IntPtr.Zero);
+    }
+
+    private void ScheduleCapsLockSingleTap(bool tsfMode)
     {
         var cts = new CancellationTokenSource();
         _capsLockPendingCts = cts;
@@ -524,7 +575,15 @@ public sealed class InputEngine : IDisposable
                 _capsLockPendingCts = null;
                 _lastCapsLockTapTick = 0;
                 cts.Dispose();
-                _ = TriggerTransformAsync(TransformAction.Convert);
+
+                if (TsfIpcServer.Shared.TryGetActiveTsfMsgHwnd(out IntPtr currentTsfMsgHwnd))
+                {
+                    DispatchTsfTrigger(currentTsfMsgHwnd, TransformAction.Convert);
+                }
+                else if (!tsfMode)
+                {
+                    _ = TriggerTransformAsync(TransformAction.Convert);
+                }
             });
         });
     }
@@ -576,6 +635,7 @@ public sealed class InputEngine : IDisposable
 
                 var cfg = ConfigStore.Shared.Config;
                 if (!cfg.IsEnabled || !cfg.EnableAutoPauseTrigger) return;
+                if (TsfIpcServer.Shared.TryGetActiveTsfMsgHwnd(out _)) return;
                 if (_inFlightCts != null || _activeSession != null) return;
                 if (Win32Api.GetForegroundWindow() != expectedWindow) return;
                 if (!string.Equals(_shadowBuffer.ToString(), expectedBuffer, StringComparison.Ordinal)) return;
