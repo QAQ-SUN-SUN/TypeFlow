@@ -21,8 +21,8 @@ add_library(TypeFlowTSF SHARED
     TextService.cpp
     EditSession.h
     EditSession.cpp
-    HostBridge.h
-    HostBridge.cpp
+    PipeBridge.h
+    PipeBridge.cpp
     TypeFlowTSF.def
 )
 
@@ -53,7 +53,6 @@ target_link_libraries(TypeFlowTSF PRIVATE
     oleaut32.lib
     advapi32.lib
     user32.lib
-    winhttp.lib
     uuid.lib
 )
 

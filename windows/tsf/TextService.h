@@ -3,9 +3,20 @@
 #include <windows.h>
 #include <msctf.h>
 
+#include <cstdint>
 #include <string>
 
 namespace typeflow::tsf {
+
+inline constexpr UINT WM_TYPEFLOW_TRIGGER = WM_APP + 0x101;
+inline constexpr UINT WM_TYPEFLOW_APPLY_RESULT = WM_APP + 0x102;
+
+struct TransformResultPayload {
+    uint64_t seq = 0;
+    HWND focusHwnd = nullptr;
+    std::wstring originalText;
+    std::wstring convertedText;
+};
 
 class TextService final
     : public ITfTextInputProcessorEx,
@@ -44,6 +55,14 @@ public:
 
 private:
     static constexpr size_t kMaxBufferChars = 512;
+    static constexpr wchar_t kMsgWndClassName[] = L"TypeFlowTsfMsgWnd";
+
+    static LRESULT CALLBACK MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    static void NotifyFocusAsync(bool active, HWND focusHwnd, HWND msgHwnd) noexcept;
+    static HWND GetCurrentFocusHwnd() noexcept;
+
+    bool CreateMessageWindow() noexcept;
+    void DestroyMessageWindow() noexcept;
 
     bool InitThreadMgrEventSink() noexcept;
     void UninitThreadMgrEventSink() noexcept;
@@ -51,26 +70,27 @@ private:
     void UninitKeyEventSink() noexcept;
 
     void ResetState() noexcept;
-    bool IsPlainCapsLock(WPARAM wParam) const noexcept;
     bool IsAltEnter(WPARAM wParam) const noexcept;
     bool IsUndoEsc(WPARAM wParam) const noexcept;
 
     void TrackPassthroughKeyDown(WPARAM wParam, LPARAM lParam);
-    void PerformConvert(ITfContext* pic);
+    void StartAsyncTransform(const std::string& action);
+    void OnTriggerTransform(WPARAM actionCode);
+    void OnApplyTransformResult(TransformResultPayload* rawPayload);
     void PerformUndo(ITfContext* pic);
-    bool RequestReplaceText(ITfContext* pic, LONG charsToReplace, const std::wstring& replacement);
+    bool RequestReplaceTextAsync(ITfContext* pic, LONG charsToReplace, const std::wstring& replacement);
 
     LONG m_cRef;
     ITfThreadMgr* m_pThreadMgr;
     TfClientId m_tfClientId;
     DWORD m_dwThreadMgrEventSinkCookie;
+    HWND m_msgHwnd;
 
+    uint64_t m_requestSeq;
     std::wstring m_buffer;
     std::wstring m_lastOriginal;
     LONG m_lastReplacedLen;
     bool m_canUndo;
-    bool m_ateCapsLockDown;
-    bool m_isConverting;
 };
 
 } // namespace typeflow::tsf

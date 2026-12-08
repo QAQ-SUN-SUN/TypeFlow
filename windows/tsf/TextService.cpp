@@ -2,10 +2,13 @@
 
 #include "ClassFactory.h"
 #include "EditSession.h"
-#include "HostBridge.h"
+#include "PipeBridge.h"
 
 #include <iterator>
+#include <memory>
 #include <new>
+#include <thread>
+#include <utility>
 
 namespace typeflow::tsf {
 namespace {
@@ -55,6 +58,25 @@ bool IsBoundaryKey(WPARAM vk) noexcept {
     }
 }
 
+const char* ActionCodeToName(WPARAM actionCode) noexcept {
+    switch (actionCode) {
+        case 1:
+            return "polish";
+        case 2:
+            return "translate";
+        case 0:
+        default:
+            return "convert";
+    }
+}
+
+struct DllRefGuard final {
+    DllRefGuard() noexcept = default;
+    ~DllRefGuard() noexcept { DllRelease(); }
+    DllRefGuard(const DllRefGuard&) = delete;
+    DllRefGuard& operator=(const DllRefGuard&) = delete;
+};
+
 } // namespace
 
 TextService::TextService() noexcept
@@ -62,10 +84,10 @@ TextService::TextService() noexcept
       m_pThreadMgr(nullptr),
       m_tfClientId(TF_CLIENTID_NULL),
       m_dwThreadMgrEventSinkCookie(TF_INVALID_COOKIE),
+      m_msgHwnd(nullptr),
+      m_requestSeq(0),
       m_lastReplacedLen(0),
-      m_canUndo(false),
-      m_ateCapsLockDown(false),
-      m_isConverting(false) {
+      m_canUndo(false) {
     DllAddRef();
 }
 
@@ -135,24 +157,33 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD /
     m_tfClientId = tid;
     ResetState();
 
-    if (!InitThreadMgrEventSink() || !InitKeyEventSink()) {
+    if (!CreateMessageWindow() || !InitThreadMgrEventSink() || !InitKeyEventSink()) {
         Deactivate();
         return E_FAIL;
     }
 
+    NotifyFocusAsync(true, GetCurrentFocusHwnd(), m_msgHwnd);
     return S_OK;
 }
 
 STDMETHODIMP TextService::Deactivate() {
+    const HWND oldMsgHwnd = m_msgHwnd;
+    const bool wasActive = (m_pThreadMgr != nullptr || oldMsgHwnd != nullptr);
+
     UninitKeyEventSink();
     UninitThreadMgrEventSink();
     ResetState();
+    DestroyMessageWindow();
 
     if (m_pThreadMgr != nullptr) {
         m_pThreadMgr->Release();
         m_pThreadMgr = nullptr;
     }
     m_tfClientId = TF_CLIENTID_NULL;
+
+    if (wasActive) {
+        NotifyFocusAsync(false, nullptr, oldMsgHwnd);
+    }
     return S_OK;
 }
 
@@ -168,8 +199,10 @@ STDMETHODIMP TextService::OnUninitDocumentMgr(ITfDocumentMgr* /*pdim*/) {
     return S_OK;
 }
 
-STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* /*pdimFocus*/, ITfDocumentMgr* /*pdimPrevFocus*/) {
+STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* /*pdimPrevFocus*/) {
     ResetState();
+    const bool active = (pdimFocus != nullptr);
+    NotifyFocusAsync(active, active ? GetCurrentFocusHwnd() : nullptr, m_msgHwnd);
     return S_OK;
 }
 
@@ -190,6 +223,7 @@ STDMETHODIMP TextService::OnSetFocus(BOOL fForeground) {
     if (!fForeground) {
         ResetState();
     }
+    NotifyFocusAsync(fForeground != FALSE, fForeground ? GetCurrentFocusHwnd() : nullptr, m_msgHwnd);
     return S_OK;
 }
 
@@ -203,13 +237,9 @@ STDMETHODIMP TextService::OnTestKeyDown(
         return E_INVALIDARG;
     }
 
-    if (m_isConverting) {
-        *pfEaten = TRUE;
-        return S_OK;
-    }
-
-    if (IsPlainCapsLock(wParam)) {
-        *pfEaten = TRUE;
+    // Built-in fuse: degrade immediately to 100% pass-through when daemon is offline.
+    if (!PipeBridge::IsDaemonAlive()) {
+        *pfEaten = FALSE;
         return S_OK;
     }
 
@@ -229,7 +259,7 @@ STDMETHODIMP TextService::OnTestKeyDown(
 
 STDMETHODIMP TextService::OnTestKeyUp(
     ITfContext* /*pic*/,
-    WPARAM wParam,
+    WPARAM /*wParam*/,
     LPARAM /*lParam*/,
     BOOL* pfEaten
 ) {
@@ -237,8 +267,8 @@ STDMETHODIMP TextService::OnTestKeyUp(
         return E_INVALIDARG;
     }
 
-    if (wParam == VK_CAPITAL && m_ateCapsLockDown) {
-        *pfEaten = TRUE;
+    if (!PipeBridge::IsDaemonAlive()) {
+        *pfEaten = FALSE;
         return S_OK;
     }
 
@@ -257,25 +287,14 @@ STDMETHODIMP TextService::OnKeyDown(
     }
     *pfEaten = FALSE;
 
-    if (m_isConverting) {
-        *pfEaten = TRUE;
-        return S_OK;
-    }
-
-    if (IsPlainCapsLock(wParam)) {
-        *pfEaten = TRUE;
-        m_ateCapsLockDown = true;
-        if (!m_buffer.empty() && pic != nullptr) {
-            PerformConvert(pic);
-        }
+    // Built-in fuse: degrade immediately to 100% pass-through when daemon is offline.
+    if (!PipeBridge::IsDaemonAlive()) {
         return S_OK;
     }
 
     if (IsAltEnter(wParam) && !m_buffer.empty()) {
         *pfEaten = TRUE;
-        if (pic != nullptr) {
-            PerformConvert(pic);
-        }
+        StartAsyncTransform("convert");
         return S_OK;
     }
 
@@ -288,14 +307,14 @@ STDMETHODIMP TextService::OnKeyDown(
     }
 
     // Normal keys pass straight through to the host application while we track
-    // the pre-caret buffer for instant conversion.
+    // the pre-caret buffer in microseconds for async conversion.
     TrackPassthroughKeyDown(wParam, lParam);
     return S_OK;
 }
 
 STDMETHODIMP TextService::OnKeyUp(
     ITfContext* /*pic*/,
-    WPARAM wParam,
+    WPARAM /*wParam*/,
     LPARAM /*lParam*/,
     BOOL* pfEaten
 ) {
@@ -303,9 +322,8 @@ STDMETHODIMP TextService::OnKeyUp(
         return E_INVALIDARG;
     }
 
-    if (wParam == VK_CAPITAL && m_ateCapsLockDown) {
-        m_ateCapsLockDown = false;
-        *pfEaten = TRUE;
+    if (!PipeBridge::IsDaemonAlive()) {
+        *pfEaten = FALSE;
         return S_OK;
     }
 
@@ -326,7 +344,116 @@ STDMETHODIMP TextService::OnPreservedKey(
 }
 
 // ---------------------------------------------------------------------------
-// Internal helpers
+// Thread-local hidden message window
+// ---------------------------------------------------------------------------
+
+LRESULT CALLBACK TextService::MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_NCCREATE) {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        if (cs != nullptr) {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    auto* self = reinterpret_cast<TextService*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_TYPEFLOW_APPLY_RESULT) {
+        auto* payload = reinterpret_cast<TransformResultPayload*>(lParam);
+        if (self != nullptr) {
+            self->OnApplyTransformResult(payload);
+        } else {
+            delete payload;
+        }
+        return 0;
+    }
+
+    if (msg == WM_TYPEFLOW_TRIGGER) {
+        if (self != nullptr) {
+            self->OnTriggerTransform(wParam);
+        }
+        return 0;
+    }
+
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+bool TextService::CreateMessageWindow() noexcept {
+    if (m_msgHwnd != nullptr) {
+        return true;
+    }
+
+    HINSTANCE hInst = GetModuleInstance();
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &TextService::MessageWndProc;
+    wc.hInstance = hInst;
+    wc.lpszClassName = kMsgWndClassName;
+
+    if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return false;
+    }
+
+    m_msgHwnd = CreateWindowExW(
+        0,
+        kMsgWndClassName,
+        L"",
+        0,
+        0,
+        0,
+        0,
+        0,
+        HWND_MESSAGE,
+        nullptr,
+        hInst,
+        this
+    );
+    return m_msgHwnd != nullptr;
+}
+
+void TextService::DestroyMessageWindow() noexcept {
+    if (m_msgHwnd == nullptr) {
+        return;
+    }
+
+    // Drain any queued apply-result payloads so nothing leaks on window teardown.
+    MSG msg{};
+    while (PeekMessageW(&msg, m_msgHwnd, WM_TYPEFLOW_APPLY_RESULT, WM_TYPEFLOW_APPLY_RESULT, PM_REMOVE)) {
+        auto* payload = reinterpret_cast<TransformResultPayload*>(msg.lParam);
+        delete payload;
+    }
+
+    SetWindowLongPtrW(m_msgHwnd, GWLP_USERDATA, 0);
+    DestroyWindow(m_msgHwnd);
+    m_msgHwnd = nullptr;
+}
+
+void TextService::NotifyFocusAsync(bool active, HWND focusHwnd, HWND msgHwnd) noexcept {
+    if (!PipeBridge::IsDaemonAlive()) {
+        return;
+    }
+
+    const DWORD pid = GetCurrentProcessId();
+    DllAddRef();
+    try {
+        std::thread([active, focusHwnd, msgHwnd, pid]() noexcept {
+            DllRefGuard dllGuard;
+            PipeBridge::NotifyFocus(active, focusHwnd, msgHwnd, pid);
+        }).detach();
+    } catch (...) {
+        DllRelease();
+    }
+}
+
+HWND TextService::GetCurrentFocusHwnd() noexcept {
+    HWND hwnd = GetFocus();
+    if (hwnd == nullptr) {
+        hwnd = GetForegroundWindow();
+    }
+    return hwnd;
+}
+
+// ---------------------------------------------------------------------------
+// TSF sink helpers
 // ---------------------------------------------------------------------------
 
 bool TextService::InitThreadMgrEventSink() noexcept {
@@ -401,20 +528,16 @@ void TextService::UninitKeyEventSink() noexcept {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Input buffer & async transform helpers
+// ---------------------------------------------------------------------------
+
 void TextService::ResetState() noexcept {
+    ++m_requestSeq;
     m_buffer.clear();
     m_lastOriginal.clear();
     m_lastReplacedLen = 0;
     m_canUndo = false;
-    m_ateCapsLockDown = false;
-}
-
-bool TextService::IsPlainCapsLock(WPARAM wParam) const noexcept {
-    if (wParam != VK_CAPITAL) {
-        return false;
-    }
-    // Shift + Caps Lock (or Ctrl/Alt + Caps Lock) passes through for normal case toggling.
-    return !IsKeyDown(VK_SHIFT) && !IsKeyDown(VK_CONTROL) && !IsKeyDown(VK_MENU);
 }
 
 bool TextService::IsAltEnter(WPARAM wParam) const noexcept {
@@ -440,6 +563,7 @@ void TextService::TrackPassthroughKeyDown(WPARAM wParam, LPARAM lParam) {
     if (wParam == VK_BACK) {
         m_canUndo = false;
         if (!m_buffer.empty()) {
+            ++m_requestSeq;
             const wchar_t last = m_buffer.back();
             m_buffer.pop_back();
             // Pop paired high surrogate if the removed code unit was a low surrogate.
@@ -479,12 +603,18 @@ void TextService::TrackPassthroughKeyDown(WPARAM wParam, LPARAM lParam) {
         return;
     }
 
+    bool appended = false;
     m_canUndo = false;
     for (int i = 0; i < count; ++i) {
         const wchar_t ch = chars[i];
         if (ch >= 0x20 && ch != 0x7F) {
             m_buffer.push_back(ch);
+            appended = true;
         }
+    }
+
+    if (appended) {
+        ++m_requestSeq;
     }
 
     if (m_buffer.size() > kMaxBufferChars) {
@@ -492,38 +622,108 @@ void TextService::TrackPassthroughKeyDown(WPARAM wParam, LPARAM lParam) {
     }
 }
 
-void TextService::PerformConvert(ITfContext* pic) {
-    if (pic == nullptr || m_buffer.empty() || m_isConverting) {
+void TextService::OnTriggerTransform(WPARAM actionCode) {
+    if (m_buffer.empty() || !PipeBridge::IsDaemonAlive()) {
+        return;
+    }
+    StartAsyncTransform(ActionCodeToName(actionCode));
+}
+
+void TextService::StartAsyncTransform(const std::string& action) {
+    if (m_buffer.empty() || m_msgHwnd == nullptr || !PipeBridge::IsDaemonAlive()) {
         return;
     }
 
-    m_isConverting = true;
-    const std::wstring original = m_buffer;
-    std::wstring converted;
-    const bool ok = HostBridge::TransformSync(original, "convert", converted);
-    m_isConverting = false;
+    const uint64_t seq = ++m_requestSeq;
+    std::wstring original = m_buffer;
+    const HWND msgHwnd = m_msgHwnd;
+    const HWND focusHwnd = GetCurrentFocusHwnd();
+    std::string actionCopy = action.empty() ? "convert" : action;
 
-    if (!ok || converted.empty()) {
-        return;
-    }
+    // Never touch `this` from the worker thread; post the result back to m_msgHwnd.
+    // Hold a DLL ref count so COM cannot unload the DLL while the worker is in flight.
+    DllAddRef();
+    try {
+        std::thread([seq, msgHwnd, focusHwnd, original = std::move(original), actionCopy = std::move(actionCopy)]() mutable noexcept {
+            DllRefGuard dllGuard;
+            std::wstring converted = PipeBridge::RequestTransform(original, actionCopy, focusHwnd);
+            if (converted.empty()) {
+                return;
+            }
 
-    const LONG charsToReplace = static_cast<LONG>(original.size());
-    if (RequestReplaceText(pic, charsToReplace, converted)) {
-        m_lastOriginal = original;
-        m_lastReplacedLen = static_cast<LONG>(converted.size());
-        m_canUndo = true;
-        m_buffer.clear();
+            auto* payload = new (std::nothrow) TransformResultPayload{
+                seq,
+                focusHwnd,
+                std::move(original),
+                std::move(converted)
+            };
+            if (payload == nullptr) {
+                return;
+            }
+
+            if (!PostMessageW(msgHwnd, WM_TYPEFLOW_APPLY_RESULT, 0, reinterpret_cast<LPARAM>(payload))) {
+                delete payload;
+            }
+        }).detach();
+    } catch (...) {
+        DllRelease();
     }
 }
 
-void TextService::PerformUndo(ITfContext* pic) {
-    if (pic == nullptr || !m_canUndo || m_lastReplacedLen <= 0 || m_isConverting) {
+void TextService::OnApplyTransformResult(TransformResultPayload* rawPayload) {
+    std::unique_ptr<TransformResultPayload> payload(rawPayload);
+    if (payload == nullptr || m_pThreadMgr == nullptr) {
         return;
     }
 
+    if (payload->seq != m_requestSeq || payload->convertedText.empty()) {
+        return;
+    }
+
+    if (m_buffer != payload->originalText) {
+        return;
+    }
+
+    if (payload->focusHwnd != nullptr) {
+        const HWND currentFocus = GetCurrentFocusHwnd();
+        if (currentFocus != nullptr && currentFocus != payload->focusHwnd) {
+            return;
+        }
+    }
+
+    ITfDocumentMgr* pDocMgr = nullptr;
+    HRESULT hr = m_pThreadMgr->GetFocus(&pDocMgr);
+    if (FAILED(hr) || pDocMgr == nullptr) {
+        return;
+    }
+
+    ITfContext* pContext = nullptr;
+    hr = pDocMgr->GetTop(&pContext);
+    pDocMgr->Release();
+    if (FAILED(hr) || pContext == nullptr) {
+        return;
+    }
+
+    const LONG charsToReplace = static_cast<LONG>(payload->originalText.size());
+    if (RequestReplaceTextAsync(pContext, charsToReplace, payload->convertedText)) {
+        m_lastOriginal = std::move(payload->originalText);
+        m_lastReplacedLen = static_cast<LONG>(payload->convertedText.size());
+        m_canUndo = true;
+        m_buffer.clear();
+    }
+
+    pContext->Release();
+}
+
+void TextService::PerformUndo(ITfContext* pic) {
+    if (pic == nullptr || !m_canUndo || m_lastReplacedLen <= 0) {
+        return;
+    }
+
+    ++m_requestSeq;
     const std::wstring original = m_lastOriginal;
     const LONG replacedLen = m_lastReplacedLen;
-    if (RequestReplaceText(pic, replacedLen, original)) {
+    if (RequestReplaceTextAsync(pic, replacedLen, original)) {
         m_buffer = original;
         m_lastOriginal.clear();
         m_lastReplacedLen = 0;
@@ -531,7 +731,7 @@ void TextService::PerformUndo(ITfContext* pic) {
     }
 }
 
-bool TextService::RequestReplaceText(
+bool TextService::RequestReplaceTextAsync(
     ITfContext* pic,
     LONG charsToReplace,
     const std::wstring& replacement
@@ -540,54 +740,27 @@ bool TextService::RequestReplaceText(
         return false;
     }
 
-    bool succeeded = false;
+    // Pass nullptr for pSucceeded so an asynchronous edit session never touches stack memory.
     auto* session = new (std::nothrow) ReplaceTextEditSession(
         pic,
         charsToReplace,
         replacement,
-        &succeeded
+        nullptr
     );
     if (session == nullptr) {
         return false;
     }
 
     HRESULT hrSession = E_FAIL;
-    HRESULT hr = pic->RequestEditSession(
+    const HRESULT hr = pic->RequestEditSession(
         m_tfClientId,
         session,
-        TF_ES_SYNC | TF_ES_READWRITE,
+        TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
         &hrSession
     );
     session->Release();
 
-    if (SUCCEEDED(hr) && SUCCEEDED(hrSession) && succeeded) {
-        return true;
-    }
-
-    // Fallback to async edit session if the host rejects synchronous locks.
-    // Pass nullptr for pSucceeded so the async session never touches stack memory.
-    if (hr == TF_E_SYNCHRONOUS) {
-        auto* asyncSession = new (std::nothrow) ReplaceTextEditSession(
-            pic,
-            charsToReplace,
-            replacement,
-            nullptr
-        );
-        if (asyncSession == nullptr) {
-            return false;
-        }
-        HRESULT hrAsyncSession = E_FAIL;
-        hr = pic->RequestEditSession(
-            m_tfClientId,
-            asyncSession,
-            TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
-            &hrAsyncSession
-        );
-        asyncSession->Release();
-        return SUCCEEDED(hr);
-    }
-
-    return false;
+    return SUCCEEDED(hr) && (hr == TF_S_ASYNC || SUCCEEDED(hrSession));
 }
 
 } // namespace typeflow::tsf
