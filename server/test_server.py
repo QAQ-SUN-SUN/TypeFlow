@@ -2,13 +2,15 @@
 """Unit and end-to-end tests for TypeFlow Host Server."""
 
 import json
+import os
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 import typeflow_server as srv
 
@@ -60,8 +62,8 @@ class TypeFlowServerTests(unittest.TestCase):
                 "access_token": "secret-token",
                 "active_profile_id": "p1",
                 "profiles": [
-                    {"id": "p1", "name": "Mock Gemini", "provider": "gemini", "base_url": "https://x", "api_key": "secret-key", "model": "gemini-2.5-flash"},
-                    {"id": "p2", "name": "Mock DeepSeek", "provider": "openai", "base_url": "https://y", "api_key": "", "model": "deepseek-chat"},
+                    {"id": "p1", "name": "Mock Gemini", "provider": "gemini", "base_url": "https://x", "api_key": "secret-key", "model": "gemini-2.5-flash", "proxy": "direct"},
+                    {"id": "p2", "name": "Mock DeepSeek", "provider": "openai", "base_url": "https://y", "api_key": "", "model": "deepseek-chat", "proxy": "http://user:pass@127.0.0.1:7890"},
                 ],
             }), encoding="utf-8")
 
@@ -97,6 +99,9 @@ class TypeFlowServerTests(unittest.TestCase):
                     data = json.loads(r.read().decode("utf-8"))
                     self.assertEqual(len(data["profiles"]), 2)
                     self.assertNotIn("api_key", data["profiles"][0])
+                    self.assertNotIn("proxy", data["profiles"][1])
+                    self.assertEqual(data["profiles"][0]["proxy_mode"], "direct")
+                    self.assertEqual(data["profiles"][1]["proxy_mode"], "custom")
                     self.assertTrue(data["profiles"][0]["configured"])
                     self.assertFalse(data["profiles"][1]["configured"])
 
@@ -123,6 +128,86 @@ class TypeFlowServerTests(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+    def test_build_upstream_opener_proxy_modes(self):
+        def get_proxy_handler(opener):
+            for h in opener.handlers:
+                if isinstance(h, urllib.request.ProxyHandler):
+                    return h
+            return None
+
+        # direct / none / False -> no active ProxyHandler (bypasses system/env proxies)
+        for val in ("direct", "DIRECT", "none", "off", False):
+            opener = srv.build_upstream_opener({"id": "g", "proxy": val})
+            ph = get_proxy_handler(opener)
+            self.assertTrue(ph is None or ph.proxies == {})
+            self.assertEqual(srv.normalize_proxy_mode({"proxy": val}), "direct")
+
+        # custom HTTP proxy URL
+        opener = srv.build_upstream_opener({"id": "o", "proxy": "http://127.0.0.1:7890"})
+        ph = get_proxy_handler(opener)
+        self.assertEqual(ph.proxies, {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"})
+        self.assertEqual(srv.normalize_proxy_mode({"proxy": "http://127.0.0.1:7890"}), "custom")
+
+        # dict proxy config
+        opener = srv.build_upstream_opener({"id": "d", "proxy": {"https": "http://127.0.0.1:8080"}})
+        ph = get_proxy_handler(opener)
+        self.assertEqual(ph.proxies, {"https": "http://127.0.0.1:8080"})
+
+        # system / omitted
+        self.assertEqual(srv.normalize_proxy_mode({}), "system")
+        self.assertEqual(srv.normalize_proxy_mode({"proxy": "system"}), "system")
+
+        # unsupported scheme raises UpstreamError(400)
+        with self.assertRaises(srv.UpstreamError) as ctx:
+            srv.build_upstream_opener({"id": "bad", "proxy": "socks5://127.0.0.1:1080"})
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_stream_upstream_direct_bypasses_env_proxy(self):
+        class MockGeminiHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.end_headers()
+                payload = json.dumps({
+                    "candidates": [{"content": {"parts": [{"text": "直连成功"}]}}]
+                }, ensure_ascii=False)
+                self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), MockGeminiHandler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            profile = {
+                "id": "gemini-vps-direct",
+                "provider": "gemini",
+                "base_url": f"http://127.0.0.1:{port}/v1beta",
+                "api_key": "test-key",
+                "model": "gemini-2.5-flash",
+                "proxy": "direct",
+            }
+            # Even with broken HTTP_PROXY / HTTPS_PROXY env vars, direct mode must bypass them.
+            with mock.patch.dict(os.environ, {
+                "HTTP_PROXY": "http://127.0.0.1:1",
+                "HTTPS_PROXY": "http://127.0.0.1:1",
+                "http_proxy": "http://127.0.0.1:1",
+                "https_proxy": "http://127.0.0.1:1",
+                "NO_PROXY": "",
+                "no_proxy": "",
+            }):
+                chunks = list(srv.stream_upstream(profile, "sys", "zhilian chenggong", timeout=5))
+            self.assertEqual(chunks, ["直连成功"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":

@@ -282,6 +282,64 @@ def build_upstream_request(
     return urllib.request.Request(endpoint, data=data, headers=headers, method="POST")
 
 
+def normalize_proxy_mode(profile: Dict[str, Any]) -> str:
+    raw = profile.get("proxy")
+    if raw is False:
+        return "direct"
+    if isinstance(raw, dict):
+        return "custom" if any(str(v).strip() for v in raw.values()) else "direct"
+    if raw is None:
+        return "system"
+    val = str(raw).strip()
+    if not val or val.lower() == "system":
+        return "system"
+    if val.lower() in ("direct", "none", "off"):
+        return "direct"
+    return "custom"
+
+
+def build_upstream_opener(profile: Dict[str, Any]) -> urllib.request.OpenerDirector:
+    """Build a per-profile URL opener supporting direct bypass, system proxy, or custom HTTP(S) proxy."""
+    raw = profile.get("proxy")
+
+    if raw is False:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    if isinstance(raw, dict):
+        proxies: Dict[str, str] = {}
+        for k, v in raw.items():
+            scheme = str(k).strip().lower()
+            target = str(v).strip()
+            if not target:
+                continue
+            if not (target.startswith("http://") or target.startswith("https://")):
+                raise UpstreamError(
+                    400,
+                    f"模型配置 {profile.get('id')} 的代理地址不受支持（仅支持 http:// 或 https://）",
+                )
+            proxies[scheme] = target
+        return urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
+
+    if raw is None:
+        return urllib.request.build_opener()
+
+    val = str(raw).strip()
+    lower = val.lower()
+    if not val or lower == "system":
+        return urllib.request.build_opener()
+    if lower in ("direct", "none", "off"):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    if lower.startswith("http://") or lower.startswith("https://"):
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": val, "https": val})
+        )
+
+    raise UpstreamError(
+        400,
+        f"模型配置 {profile.get('id')} 的 proxy 配置无效: 仅支持 direct / system / http(s)://...",
+    )
+
+
 def stream_upstream(
     profile: Dict[str, Any],
     system_prompt: str,
@@ -290,8 +348,9 @@ def stream_upstream(
 ) -> Generator[str, None, None]:
     provider = str(profile.get("provider", "openai")).lower()
     req = build_upstream_request(profile, system_prompt, user_text)
+    opener = build_upstream_opener(profile)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             for raw_line in resp:
                 line = raw_line.decode("utf-8", errors="ignore").strip()
                 if not line.startswith("data:"):
@@ -337,6 +396,7 @@ class ServerState:
                 "model": p.get("model", ""),
                 "configured": bool(str(p.get("api_key", "")).strip())
                 or any(h in str(p.get("base_url", "")) for h in ("127.0.0.1", "localhost")),
+                "proxy_mode": normalize_proxy_mode(p),
             })
         return out
 
