@@ -54,6 +54,8 @@ private:
     bool IsPlainCapsLock(WPARAM wParam) const noexcept;
     bool IsAltEnter(WPARAM wParam) const noexcept;
     bool IsUndoEsc(WPARAM wParam) const noexcept;
+    bool ConsumeSyntheticCapsLock(bool isKeyUp) noexcept;
+    void RestoreCapsLockToggle() noexcept;
 
     void TrackPassthroughKeyDown(WPARAM wParam, LPARAM lParam);
     void PerformConvert(ITfContext* pic);
@@ -71,6 +73,9 @@ private:
     bool m_canUndo;
     bool m_ateCapsLockDown;
     bool m_isConverting;
+    int m_syntheticCapsDownRemaining;
+    int m_syntheticCapsUpRemaining;
+    ULONGLONG m_syntheticCapsDeadline;
 };
 
 } // namespace typeflow::tsf

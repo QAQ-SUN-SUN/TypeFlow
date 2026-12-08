@@ -10,6 +10,9 @@
 namespace typeflow::tsf {
 namespace {
 
+constexpr ULONG_PTR kTypeFlowSyntheticExtraInfo = 0x54464C57; // 'TFLW'
+constexpr ULONGLONG kSyntheticCapsWindowMs = 500;
+
 bool IsKeyDown(int vk) noexcept {
     return (GetKeyState(vk) & 0x8000) != 0;
 }
@@ -65,7 +68,10 @@ TextService::TextService() noexcept
       m_lastReplacedLen(0),
       m_canUndo(false),
       m_ateCapsLockDown(false),
-      m_isConverting(false) {
+      m_isConverting(false),
+      m_syntheticCapsDownRemaining(0),
+      m_syntheticCapsUpRemaining(0),
+      m_syntheticCapsDeadline(0) {
     DllAddRef();
 }
 
@@ -203,6 +209,11 @@ STDMETHODIMP TextService::OnTestKeyDown(
         return E_INVALIDARG;
     }
 
+    if (wParam == VK_CAPITAL && ConsumeSyntheticCapsLock(false)) {
+        *pfEaten = FALSE;
+        return S_OK;
+    }
+
     if (m_isConverting) {
         *pfEaten = TRUE;
         return S_OK;
@@ -237,6 +248,11 @@ STDMETHODIMP TextService::OnTestKeyUp(
         return E_INVALIDARG;
     }
 
+    if (wParam == VK_CAPITAL && ConsumeSyntheticCapsLock(true)) {
+        *pfEaten = FALSE;
+        return S_OK;
+    }
+
     if (wParam == VK_CAPITAL && m_ateCapsLockDown) {
         *pfEaten = TRUE;
         return S_OK;
@@ -264,9 +280,12 @@ STDMETHODIMP TextService::OnKeyDown(
 
     if (IsPlainCapsLock(wParam)) {
         *pfEaten = TRUE;
-        m_ateCapsLockDown = true;
-        if (!m_buffer.empty() && pic != nullptr) {
-            PerformConvert(pic);
+        const bool isRepeat = (lParam & (static_cast<LPARAM>(1) << 30)) != 0;
+        if (!isRepeat) {
+            m_ateCapsLockDown = true;
+            if (!m_buffer.empty() && pic != nullptr) {
+                PerformConvert(pic);
+            }
         }
         return S_OK;
     }
@@ -306,6 +325,7 @@ STDMETHODIMP TextService::OnKeyUp(
     if (wParam == VK_CAPITAL && m_ateCapsLockDown) {
         m_ateCapsLockDown = false;
         *pfEaten = TRUE;
+        RestoreCapsLockToggle();
         return S_OK;
     }
 
@@ -407,6 +427,46 @@ void TextService::ResetState() noexcept {
     m_lastReplacedLen = 0;
     m_canUndo = false;
     m_ateCapsLockDown = false;
+}
+
+bool TextService::ConsumeSyntheticCapsLock(bool isKeyUp) noexcept {
+    const ULONGLONG now = GetTickCount64();
+    if (now > m_syntheticCapsDeadline) {
+        m_syntheticCapsDownRemaining = 0;
+        m_syntheticCapsUpRemaining = 0;
+    }
+
+    int& counter = isKeyUp ? m_syntheticCapsUpRemaining : m_syntheticCapsDownRemaining;
+    if (counter > 0) {
+        --counter;
+        return true;
+    }
+
+    if (static_cast<ULONG_PTR>(GetMessageExtraInfo()) == kTypeFlowSyntheticExtraInfo) {
+        return true;
+    }
+    return false;
+}
+
+void TextService::RestoreCapsLockToggle() noexcept {
+    // TSF key sinks run after win32k has already toggled the hardware Caps Lock state.
+    // Inject a synthetic VK_CAPITAL press+release (marked so we pass it through) to
+    // immediately restore the original Caps Lock state and LED.
+    m_syntheticCapsDownRemaining = 1;
+    m_syntheticCapsUpRemaining = 1;
+    m_syntheticCapsDeadline = GetTickCount64() + kSyntheticCapsWindowMs;
+
+    INPUT inputs[2] = {};
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = VK_CAPITAL;
+    inputs[0].ki.dwExtraInfo = kTypeFlowSyntheticExtraInfo;
+
+    inputs[1].type = INPUT_KEYBOARD;
+    inputs[1].ki.wVk = VK_CAPITAL;
+    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    inputs[1].ki.dwExtraInfo = kTypeFlowSyntheticExtraInfo;
+
+    SendInput(2, inputs, sizeof(INPUT));
 }
 
 bool TextService::IsPlainCapsLock(WPARAM wParam) const noexcept {

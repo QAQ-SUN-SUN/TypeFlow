@@ -45,13 +45,27 @@ if (-not (Test-Path -LiteralPath $installDir)) {
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 }
 
+# Best-effort cleanup of stale hot-replaced DLL backups from earlier upgrades.
+Get-ChildItem -LiteralPath $installDir -Filter "TypeFlowTSF.dll.old.*" -ErrorAction SilentlyContinue | ForEach-Object {
+    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+}
+
 if (Test-Path -LiteralPath $targetDll) {
     Write-Host "Unregistering existing TypeFlowTSF.dll..."
     & regsvr32.exe /u /s $targetDll
 }
 
 Write-Host "Copying $sourceDll -> $targetDll"
-Copy-Item -LiteralPath $sourceDll -Destination $targetDll -Force
+try {
+    Copy-Item -LiteralPath $sourceDll -Destination $targetDll -Force
+} catch {
+    # Windows allows renaming a loaded DLL even when processes hold a file lock on it.
+    $backupName = "TypeFlowTSF.dll.old.$(Get-Date -Format 'yyyyMMddHHmmss')"
+    $backupPath = Join-Path $installDir $backupName
+    Write-Host "Existing DLL is loaded by active apps; hot-replacing via rename -> $backupName" -ForegroundColor Yellow
+    Move-Item -LiteralPath $targetDll -Destination $backupPath -Force
+    Copy-Item -LiteralPath $sourceDll -Destination $targetDll -Force
+}
 
 # Grant ALL APPLICATION PACKAGES (S-1-15-2-1) Read & Execute permission so UWP,
 # Edge, and Windows 11 Notepad can load the TSF COM DLL inside AppContainer.
