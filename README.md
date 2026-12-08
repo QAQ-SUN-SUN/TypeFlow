@@ -66,6 +66,12 @@ python3 -m unittest discover -s server -p "test_*.py" -v
 | 确认候选并关闭浮窗 | `Enter` 或直接继续打字 |
 | 一键还原原始拼音 / 取消请求 | `Esc` |
 
+### 独立系统输入法（TSF，`windows/tsf/`）
+除了绿色单文件 `TypeFlow.exe` 之外，TypeFlow 还提供基于 Windows Text Services Framework (TSF) 的原生 C++20 COM DLL（`TypeFlowTSF.dll`）：
+- 支持注册到 Windows 系统语言栏，通过 **`Win + Space`** 随时切入/切出 TypeFlow，并在文档上下文中通过 `ITfEditSession` 原生原地替换拼音（兼容 UWP / Edge / 新版记事本）。
+- 共享 `%APPDATA%\TypeFlow\config.json` 配置；支持单按 **`Caps Lock`**（`Shift + Caps Lock` 保留大小写切换）与 **`Alt + Enter`** 转换、**`Esc`** 还原。
+- 可从 GitHub Actions 下载 `TypeFlow-Windows-TSF-x64` 产物，或参考 [windows/tsf/README.md](windows/tsf/README.md) 本地编译与管理员安装。
+
 ---
 
 ## 第三步：iOS 端自签与使用 (`ios/`)
