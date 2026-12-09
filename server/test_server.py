@@ -1371,6 +1371,9 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
                             # 3. Retype typo: zhujidizhu -> zhujidizhi (主机地址, twice)
                             {"type": "retype", "abandoned_code": "zhujidizhu", "final_code": "zhujidizhi", "final_text": "主机地址"},
                             {"type": "retype", "abandoned_code": "zhujidizhu", "final_code": "zhujidizhi", "final_text": "主机地址"},
+                            # 3b. Trim-commit ("以词定字"): ciyu (词语) -> backspace 语 -> 词 (twice)
+                            {"type": "trim_commit", "original_code": "ciyu", "original_text": "词语", "kept_text": "词", "deleted_count": 1},
+                            {"type": "trim_commit", "original_code": "ciyu", "original_text": "词语", "kept_text": "词", "deleted_count": 1},
                             # 4. Sensitive events (must be dropped!)
                             {"type": "commit", "code": "123456", "text": "123456", "rank": 1, "prev_text": "验证码"},
                             {"type": "commit", "code": "key", "text": "sk-1234567890abcdefghijklmnop", "rank": 1},
@@ -1379,7 +1382,7 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
                     },
                 )
                 self.assertEqual(status, 200)
-                self.assertEqual(res["accepted"], 6)
+                self.assertEqual(res["accepted"], 8)
                 self.assertEqual(res["dropped_sensitive"], 3)
                 ver = res["bundle_version"]
                 self.assertGreater(ver, 0)
@@ -1390,6 +1393,9 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
                 self.assertEqual(bundle["version"], ver)
                 self.assertIn("da", bundle["unigram_boost"])
                 self.assertEqual(bundle["unigram_boost"]["da"][0][0], "打")
+                self.assertIn("ci", bundle["unigram_boost"])
+                self.assertEqual(bundle["unigram_boost"]["ci"][0][0], "词")
+                self.assertIn("词\tci\t", bundle["rime_user_dict_yaml"])
                 self.assertIn("主机", bundle["context_bigrams"])
                 self.assertEqual(bundle["context_bigrams"]["主机"][0][0], "地址")
                 self.assertIn("主机地址\tzhujidizhu", bundle["rime_user_dict_yaml"])
