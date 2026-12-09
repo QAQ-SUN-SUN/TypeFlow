@@ -34,7 +34,9 @@ _SERVER_DIR = str(Path(__file__).resolve().parent)
 if _SERVER_DIR not in sys.path:
     sys.path.insert(0, _SERVER_DIR)
 
+import learning_engine
 import lexicon_sync
+import privacy_redactor
 import transform_log
 import update_manager
 import user_memory
@@ -605,9 +607,16 @@ class ServerState:
         self.data_dir: Path = self.config_path.parent
         self.memory: Optional[user_memory.UserMemoryStore] = None
         self.lexicon: Optional[lexicon_sync.LexiconSyncStore] = None
+        self.learning: Optional[learning_engine.ContinuousLearningStore] = None
         self.logger: Optional[transform_log.TransformLogger] = None
         self.reload()
         self.lexicon = lexicon_sync.LexiconSyncStore(data_dir=self.data_dir)
+        self.learning = learning_engine.ContinuousLearningStore(
+            data_dir=self.data_dir,
+            config_getter=lambda: self.config,
+            on_lexicon_upsert=self.lexicon.upsert_entry,
+            lexicon_exporter=self.lexicon.export_rime_dict,
+        )
         self.memory = user_memory.UserMemoryStore(
             data_dir=self.data_dir,
             config_getter=lambda: self.config,
@@ -854,6 +863,26 @@ def make_handler(
                 self._send_json(200, state.lexicon.list_entries(include_deleted=include_deleted))
                 return
 
+            if path == "/v1/learning/bundle":
+                if state.learning is None:
+                    self._send_json(500, {"error": "持续学习引擎未初始化"})
+                    return
+                raw_since = (query.get("since") or ["0"])[0]
+                try:
+                    since = int(raw_since)
+                except ValueError:
+                    self._send_json(400, {"error": "since 必须为整数"})
+                    return
+                bundle = state.learning.export_bundle(since=since)
+                if bundle.get("not_modified"):
+                    self.send_response(304)
+                    self.send_header("X-TypeFlow-Learning-Version", str(bundle.get("version", 0)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    return
+                self._send_json(200, bundle)
+                return
+
             if path == "/v1/updates/check":
                 platform = (query.get("platform") or ["server"])[0]
                 current_version = (query.get("current_version") or [""])[0]
@@ -960,6 +989,22 @@ def make_handler(
                 self._send_json(200, {"ok": True, "deleted": deleted})
                 return
 
+            if path == "/v1/learning/item":
+                if state.learning is None:
+                    self._send_json(500, {"error": "持续学习引擎未初始化"})
+                    return
+                query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                code = str((query.get("code") or [""])[0]).strip()
+                text = str((query.get("text") or [""])[0]).strip()
+                if not text:
+                    self._send_json(400, {"error": "缺少 text 参数"})
+                    return
+                state.learning.block_item(code=code, text=text)
+                if state.lexicon is not None:
+                    state.lexicon.delete_entry(text, device_id="learning-block")
+                self._send_json(200, {"ok": True, "blocked": text})
+                return
+
             self._send_json(404, {"error": f"未知路径: {path}"})
 
         def do_POST(self) -> None:
@@ -1014,7 +1059,24 @@ def make_handler(
                 self._handle_lexicon_sync_post(req_json)
                 return
 
+            if path == "/v1/learning/events":
+                self._handle_learning_events_post(req_json)
+                return
+
             self._send_json(404, {"error": f"未知路径: {path}"})
+
+        def _handle_learning_events_post(self, req_json: Dict[str, Any]) -> None:
+            if state.learning is None:
+                self._send_json(500, {"error": "持续学习引擎未初始化"})
+                return
+            events = req_json.get("events", [])
+            device_id = str(req_json.get("device_id", "") or self.headers.get("X-TypeFlow-Client", "") or "unknown").strip()
+            try:
+                res = state.learning.ingest_events(events=events, device_id=device_id)
+            except ValueError as e:
+                self._send_json(400, {"error": str(e)})
+                return
+            self._send_json(200, res)
 
         def _handle_lexicon_sync_post(self, req_json: Dict[str, Any]) -> None:
             if state.lexicon is None:

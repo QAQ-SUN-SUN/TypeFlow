@@ -1276,5 +1276,153 @@ class TypeFlowServerTests(unittest.TestCase):
             upstream_srv.server_close()
 
 
+class TestPrivacyRedactorAndLearning(unittest.TestCase):
+    def test_privacy_redactor_blocks_sensitive_and_allows_normal(self):
+        import privacy_redactor
+
+        sensitive_cases = [
+            ("482910", "", "otp"),
+            ("A9F2K8", "您的验证码是", "otp"),
+            ("6222021001112223338", "", "bank_card"),
+            ("11010519491231002X", "", "cn_id_card"),
+            ("13800138000", "", "phone"),
+            ("user@example.com", "", "email"),
+            ("sk-1234567890abcdefghijklmnop", "", "api_key"),
+            ("AQ.Ab8RN6LDfe2O4kI3tddvsdWeboQB8Bjq", "", "api_key"),
+            ("tf_ad02b1f0daa1d682de16e12dba798728", "", "api_key"),
+            ("Tr0ub4dor&3!xYz", "", "secret"),
+            ("北京市朝阳区望京街道12号楼3单元501室", "", "address"),
+        ]
+        for text, ctx, expected_cat in sensitive_cases:
+            flagged, cat = privacy_redactor.is_sensitive(text, context_hint=ctx)
+            self.assertTrue(flagged, f"Expected sensitive for {text!r}")
+            self.assertEqual(cat, expected_cat, f"Unexpected category for {text!r}: {cat}")
+
+        normal_cases = [
+            ("打", "准备"),
+            ("主机地址", "配置"),
+            ("哈基米", ""),
+            ("TypeFlow", ""),
+            ("zhujidizhu", ""),
+        ]
+        for text, ctx in normal_cases:
+            flagged, cat = privacy_redactor.is_sensitive(text, context_hint=ctx)
+            self.assertFalse(flagged, f"False positive for {text!r}: {cat}")
+
+    def test_learning_events_http_bundle_and_tombstone(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "host": "127.0.0.1",
+                        "port": 0,
+                        "access_token": "tok_learn",
+                        "active_profile_id": "p1",
+                        "profiles": [
+                            {
+                                "id": "p1",
+                                "name": "Test",
+                                "provider": "openai",
+                                "base_url": "http://127.0.0.1:9/v1",
+                                "model": "m",
+                                "api_key": "",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state = srv.ServerState(cfg_path)
+            handler_cls = srv.make_handler(state)
+            httpd = srv.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+            port = httpd.server_address[1]
+            th = threading.Thread(target=httpd.serve_forever, daemon=True)
+            th.start()
+
+            def req(method: str, path: str, body=None):
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                headers = {"Authorization": "Bearer tok_learn"}
+                if data is not None:
+                    headers["Content-Type"] = "application/json"
+                r = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method
+                )
+                try:
+                    with urllib.request.urlopen(r, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as e:
+                    raw = e.read().decode("utf-8")
+                    return e.code, (json.loads(raw) if raw else {})
+
+            try:
+                status, res = req(
+                    "POST",
+                    "/v1/learning/events",
+                    {
+                        "device_id": "mac-test",
+                        "events": [
+                            # 1. Selection preference: da -> 打 (rank=2 twice)
+                            {"type": "commit", "code": "da", "text": "打", "rank": 2, "top1": "大", "prev_text": "准备"},
+                            {"type": "commit", "code": "da", "text": "打", "rank": 2, "top1": "大", "prev_text": "准备"},
+                            # 2. Context bigram: 主机 -> 地址 (twice)
+                            {"type": "commit", "code": "dizhi", "text": "地址", "rank": 1, "prev_text": "主机"},
+                            {"type": "commit", "code": "dizhi", "text": "地址", "rank": 1, "prev_text": "主机"},
+                            # 3. Retype typo: zhujidizhu -> zhujidizhi (主机地址, twice)
+                            {"type": "retype", "abandoned_code": "zhujidizhu", "final_code": "zhujidizhi", "final_text": "主机地址"},
+                            {"type": "retype", "abandoned_code": "zhujidizhu", "final_code": "zhujidizhi", "final_text": "主机地址"},
+                            # 4. Sensitive events (must be dropped!)
+                            {"type": "commit", "code": "123456", "text": "123456", "rank": 1, "prev_text": "验证码"},
+                            {"type": "commit", "code": "key", "text": "sk-1234567890abcdefghijklmnop", "rank": 1},
+                            {"type": "commit", "code": "addr", "text": "北京市朝阳区望京路8号楼2单元301室", "rank": 1},
+                        ],
+                    },
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(res["accepted"], 6)
+                self.assertEqual(res["dropped_sensitive"], 3)
+                ver = res["bundle_version"]
+                self.assertGreater(ver, 0)
+
+                # Pull bundle
+                status, bundle = req("GET", "/v1/learning/bundle?since=0")
+                self.assertEqual(status, 200)
+                self.assertEqual(bundle["version"], ver)
+                self.assertIn("da", bundle["unigram_boost"])
+                self.assertEqual(bundle["unigram_boost"]["da"][0][0], "打")
+                self.assertIn("主机", bundle["context_bigrams"])
+                self.assertEqual(bundle["context_bigrams"]["主机"][0][0], "地址")
+                self.assertIn("主机地址\tzhujidizhu", bundle["rime_user_dict_yaml"])
+                self.assertNotIn("123456", bundle["rime_user_dict_yaml"])
+                self.assertNotIn("望京路", bundle["rime_user_dict_yaml"])
+
+                # Pull with same version -> 304 Not Modified
+                status304, _ = req("GET", f"/v1/learning/bundle?since={ver}")
+                self.assertEqual(status304, 304)
+
+                # Block item -> tombstone prevents re-learning
+                q = urllib.parse.urlencode({"code": "da", "text": "打"})
+                status_del, _ = req("DELETE", f"/v1/learning/item?{q}")
+                self.assertEqual(status_del, 200)
+
+                req(
+                    "POST",
+                    "/v1/learning/events",
+                    {
+                        "device_id": "mac-test",
+                        "events": [
+                            {"type": "commit", "code": "da", "text": "打", "rank": 2, "top1": "大"},
+                            {"type": "commit", "code": "da", "text": "打", "rank": 2, "top1": "大"},
+                        ],
+                    },
+                )
+                _, bundle2 = req("GET", "/v1/learning/bundle?since=0")
+                self.assertNotIn("da", bundle2["unigram_boost"])
+                self.assertIn("da\t打", bundle2["deleted_ids"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -25,6 +25,8 @@ DEPLOY_FILES=(
   "transform_log.py"
   "user_memory.py"
   "lexicon_sync.py"
+  "privacy_redactor.py"
+  "learning_engine.py"
   "update_manager.py"
 )
 TEST_FILES=(
