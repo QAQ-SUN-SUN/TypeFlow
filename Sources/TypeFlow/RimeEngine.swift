@@ -267,6 +267,19 @@ public final class RimeEngine {
         return RimeKeyResult(handled: handled, committedText: committed, snapshot: snapshot)
     }
 
+    public func turnPage(next: Bool, sessionID: TFRimeSessionId) -> RimeKeyResult {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable, sessionID != 0 else {
+            return RimeKeyResult(handled: false, committedText: nil, snapshot: .empty)
+        }
+        let keycode: Int32 = next ? 0xff56 : 0xff55 // Page_Down / Page_Up
+        let handled = tf_rime_process_key(sessionID, keycode, 0)
+        let committed = takeCommitLocked(sessionID: sessionID)
+        let snapshot = getSnapshotLocked(sessionID: sessionID)
+        return RimeKeyResult(handled: handled, committedText: committed, snapshot: snapshot)
+    }
+
     public func snapshot(sessionID: TFRimeSessionId) -> RimeSnapshot {
         lock.lock()
         defer { lock.unlock() }

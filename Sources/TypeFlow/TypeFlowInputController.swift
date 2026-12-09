@@ -40,6 +40,8 @@ public final class TypeFlowInputController: IMKInputController {
     private var activeOriginalTop1: String = ""
     private var currentRerankedIndexMap: [Int] = []
     private var currentDisplayedCandidates: [RimeCandidateItem] = []
+    private var currentHighlightedDisplayIndex: Int = 0
+    private var lastRimeSnapshot: RimeSnapshot = .empty
     private var abandonedPreeditCode: String = ""
     private var abandonedPreeditTime: TimeInterval = 0
     private var pendingSelectedRank: Int = 1
@@ -241,11 +243,44 @@ public final class TypeFlowInputController: IMKInputController {
                     }
                 }
 
-                // Honor reranked candidate order when user selects via 1..5 or Space
+                // Honor arrow keys & reranked candidate order when composing
                 if wasComposingInRime && flags.isEmpty && !currentRerankedIndexMap.isEmpty {
+                    // Right (124) or Down (125): move highlight forward (or turn to next page)
+                    if event.keyCode == 124 || event.keyCode == 125 {
+                        if currentHighlightedDisplayIndex + 1 < currentDisplayedCandidates.count {
+                            currentHighlightedDisplayIndex += 1
+                            refreshComposingHUD(client: client)
+                            return true
+                        } else if !lastRimeSnapshot.isLastPage {
+                            let pageRes = RimeEngine.shared.turnPage(next: true, sessionID: rimeSessionID)
+                            currentHighlightedDisplayIndex = 0
+                            _ = applyRimeKeyResult(pageRes, client: client)
+                            return true
+                        }
+                        return true
+                    }
+
+                    // Left (123) or Up (126): move highlight backward (or turn to previous page)
+                    if event.keyCode == 123 || event.keyCode == 126 {
+                        if currentHighlightedDisplayIndex > 0 {
+                            currentHighlightedDisplayIndex -= 1
+                            refreshComposingHUD(client: client)
+                            return true
+                        } else if lastRimeSnapshot.pageNo > 0 {
+                            let pageRes = RimeEngine.shared.turnPage(next: false, sessionID: rimeSessionID)
+                            _ = applyRimeKeyResult(pageRes, client: client)
+                            if !currentDisplayedCandidates.isEmpty {
+                                currentHighlightedDisplayIndex = currentDisplayedCandidates.count - 1
+                                refreshComposingHUD(client: client)
+                            }
+                            return true
+                        }
+                        return true
+                    }
+
                     var displayChoice: Int? = nil
-                    if event.keyCode == 49 { // Space -> pick displayed #1
-                        displayChoice = 0
+                    if event.keyCode == 49 { // Space -> pick currently highlighted candidate
+                        displayChoice = min(max(0, currentHighlightedDisplayIndex), currentRerankedIndexMap.count - 1)
                     } else if let chars = event.charactersIgnoringModifiers,
                               let digit = Int(chars),
                               digit >= 1 && digit <= currentRerankedIndexMap.count {
@@ -334,10 +369,12 @@ public final class TypeFlowInputController: IMKInputController {
             InputModeStatusBar.shared.update(isAsciiMode: asciiNow)
         }
         if snap.isComposing {
+            let preeditOrPageChanged = (snap.preedit != activePreeditCode) || (snap.pageNo != lastRimeSnapshot.pageNo) || !wasComposingInRime
             wasComposingInRime = true
             let displayPreedit = snap.preedit.isEmpty ? snap.commitTextPreview : snap.preedit
             activePreeditCode = snap.preedit
             activeOriginalTop1 = snap.candidates.first?.text ?? ""
+            lastRimeSnapshot = snap
 
             let reranked = LocalCandidateReranker.shared.rerank(
                 candidates: snap.candidates,
@@ -346,7 +383,9 @@ public final class TypeFlowInputController: IMKInputController {
             )
             currentDisplayedCandidates = reranked.items
             currentRerankedIndexMap = reranked.indexMap
-            let displayedHighlight = reranked.indexMap.firstIndex(of: snap.highlightedIndex) ?? 0
+            if preeditOrPageChanged || currentHighlightedDisplayIndex >= reranked.items.count {
+                currentHighlightedDisplayIndex = 0
+            }
 
             let utf16Len = (displayPreedit as NSString).length
             client.setMarkedText(
@@ -354,31 +393,7 @@ public final class TypeFlowInputController: IMKInputController {
                 selectionRange: NSRange(location: utf16Len, length: 0),
                 replacementRange: NSRange(location: NSNotFound, length: 0)
             )
-            let rect = caretRect(for: client)
-            let displayItems = reranked.items
-            let idxMap = reranked.indexMap
-            Task { @MainActor [weak self, weak client] in
-                let hud = FloatingCandidatePanel.shared
-                hud.model.onSelectCandidate = { displayIdx in
-                    guard let self, let client, self.rimeSessionID != 0 else { return }
-                    let origIdx = (displayIdx >= 0 && displayIdx < idxMap.count) ? idxMap[displayIdx] : displayIdx
-                    self.pendingSelectedRank = origIdx + 1
-                    let selRes = RimeEngine.shared.selectCandidate(index: origIdx, sessionID: self.rimeSessionID)
-                    _ = self.applyRimeKeyResult(selRes, client: client)
-                }
-                hud.show(
-                    state: .composing(
-                        preedit: displayPreedit,
-                        candidates: displayItems,
-                        highlightedIndex: displayedHighlight,
-                        pageNo: snap.pageNo,
-                        isLastPage: snap.isLastPage,
-                        isAsciiMode: snap.isAsciiMode
-                    ),
-                    near: rect,
-                    autoHideAfter: nil
-                )
-            }
+            refreshComposingHUD(client: client)
             return true
         }
 
@@ -388,6 +403,8 @@ public final class TypeFlowInputController: IMKInputController {
             activeOriginalTop1 = ""
             currentRerankedIndexMap = []
             currentDisplayedCandidates = []
+            currentHighlightedDisplayIndex = 0
+            lastRimeSnapshot = .empty
             if result.committedText == nil {
                 client.setMarkedText(
                     "",
@@ -401,6 +418,37 @@ public final class TypeFlowInputController: IMKInputController {
         }
 
         return result.handled
+    }
+
+    private func refreshComposingHUD(client: IMKTextInput & NSObjectProtocol) {
+        let snap = lastRimeSnapshot
+        let displayPreedit = snap.preedit.isEmpty ? snap.commitTextPreview : snap.preedit
+        let rect = caretRect(for: client)
+        let displayItems = currentDisplayedCandidates
+        let idxMap = currentRerankedIndexMap
+        let highlighted = min(max(0, currentHighlightedDisplayIndex), max(0, displayItems.count - 1))
+        Task { @MainActor [weak self, weak client] in
+            let hud = FloatingCandidatePanel.shared
+            hud.model.onSelectCandidate = { displayIdx in
+                guard let self, let client, self.rimeSessionID != 0 else { return }
+                let origIdx = (displayIdx >= 0 && displayIdx < idxMap.count) ? idxMap[displayIdx] : displayIdx
+                self.pendingSelectedRank = origIdx + 1
+                let selRes = RimeEngine.shared.selectCandidate(index: origIdx, sessionID: self.rimeSessionID)
+                _ = self.applyRimeKeyResult(selRes, client: client)
+            }
+            hud.show(
+                state: .composing(
+                    preedit: displayPreedit,
+                    candidates: displayItems,
+                    highlightedIndex: highlighted,
+                    pageNo: snap.pageNo,
+                    isLastPage: snap.isLastPage,
+                    isAsciiMode: snap.isAsciiMode
+                ),
+                near: rect,
+                autoHideAfter: nil
+            )
+        }
     }
 
     private func handleFlagsChanged(_ event: NSEvent, client: IMKTextInput & NSObjectProtocol) -> Bool {
