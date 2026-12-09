@@ -4,6 +4,7 @@
 #include <msctf.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,7 @@ struct TransformResultPayload {
     std::vector<std::wstring> candidates;
     std::string requestId;
     int latencyMs = 0;
+    bool timingTracked = false;
 };
 
 class TextService final
@@ -83,6 +85,7 @@ private:
     void UninitKeyEventSink() noexcept;
 
     void ResetState() noexcept;
+    uint64_t AdvanceRequestSequence() noexcept;
     void FinalizePendingCandidateSession(bool hideHud) noexcept;
     bool IsAltEnter(WPARAM wParam) const noexcept;
     bool IsUndoEsc(WPARAM wParam) const noexcept;
@@ -90,12 +93,17 @@ private:
     bool TryGetCaretRect(RECT& outRect) noexcept;
 
     void TrackPassthroughKeyDown(WPARAM wParam, LPARAM lParam);
-    void StartAsyncTransform(const std::string& action);
-    void OnTriggerTransform(WPARAM actionCode);
+    void StartAsyncTransform(const std::string& action, int64_t triggerTimestamp);
+    void OnTriggerTransform(WPARAM actionCode, LPARAM triggerTimestamp);
     void OnApplyTransformResult(TransformResultPayload* rawPayload);
     void SwitchCandidate(ITfContext* pic, size_t targetIndex);
     void PerformUndo(ITfContext* pic);
-    bool RequestReplaceTextAsync(ITfContext* pic, LONG charsToReplace, const std::wstring& replacement);
+    bool RequestReplaceTextAsync(
+        ITfContext* pic,
+        LONG charsToReplace,
+        const std::wstring& replacement,
+        std::weak_ptr<const std::string> timingRequest = {}
+    );
 
     LONG m_cRef;
     ITfThreadMgr* m_pThreadMgr;
@@ -104,6 +112,7 @@ private:
     HWND m_msgHwnd;
 
     uint64_t m_requestSeq;
+    std::shared_ptr<const std::string> m_pendingTimingRequest;
     std::wstring m_buffer;
     std::wstring m_lastOriginal;
     std::vector<std::wstring> m_candidates;

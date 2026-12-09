@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace TypeFlow.Native;
@@ -65,25 +66,22 @@ internal static class TextInjector
         }).Task.Unwrap();
     }
 
-    public static async Task ReplaceTextAsync(int backspacesToDelete, string newText, bool replaceSelection)
+    public static async Task<long?> ReplaceTextAsync(int backspacesToDelete, string newText, bool replaceSelection)
     {
         ReleaseAllModifiers();
 
+        bool deletionSent = true;
         if (!replaceSelection && backspacesToDelete > 0)
         {
-            SendBackspaces(backspacesToDelete);
+            deletionSent = SendBackspaces(backspacesToDelete);
             var settleMs = Math.Clamp(20 + backspacesToDelete / 4, 25, 120);
             await Task.Delay(settleMs);
         }
 
-        if (newText.Length <= 40 && !newText.Contains('\n'))
-        {
-            SendUnicodeString(newText);
-        }
-        else
-        {
-            await PasteViaClipboardAsync(newText);
-        }
+        var insertionTimestamp = newText.Length <= 40 && !newText.Contains('\n')
+            ? SendUnicodeString(newText)
+            : await PasteViaClipboardAsync(newText);
+        return deletionSent ? insertionTimestamp : null;
     }
 
     public static void SendVirtualKey(ushort vk)
@@ -120,12 +118,11 @@ internal static class TextInjector
         }
     }
 
-    private static void SendBackspaces(int count)
+    private static bool SendBackspaces(int count)
     {
-        if (count <= 0) return;
-
         const int chunkSize = 20;
         int remaining = count;
+        bool allSent = true;
         while (remaining > 0)
         {
             int batch = Math.Min(remaining, chunkSize);
@@ -135,14 +132,15 @@ internal static class TextInjector
                 inputs[i * 2] = CreateKeyInput(Win32Api.VK_BACK, 0, 0);
                 inputs[i * 2 + 1] = CreateKeyInput(Win32Api.VK_BACK, 0, Win32Api.KEYEVENTF_KEYUP);
             }
-            SendInputs(inputs);
+            allSent &= SendInputs(inputs);
             remaining -= batch;
         }
+        return allSent;
     }
 
-    private static void SendUnicodeString(string text)
+    private static long? SendUnicodeString(string text)
     {
-        if (string.IsNullOrEmpty(text)) return;
+        if (string.IsNullOrEmpty(text)) return null;
 
         var inputs = new List<Win32Api.INPUT>(text.Length * 2);
         foreach (var ch in text)
@@ -150,12 +148,12 @@ internal static class TextInjector
             inputs.Add(CreateKeyInput(0, ch, Win32Api.KEYEVENTF_UNICODE));
             inputs.Add(CreateKeyInput(0, ch, Win32Api.KEYEVENTF_UNICODE | Win32Api.KEYEVENTF_KEYUP));
         }
-        SendInputs(inputs.ToArray());
+        return SendInputs(inputs.ToArray()) ? Stopwatch.GetTimestamp() : null;
     }
 
-    private static async Task PasteViaClipboardAsync(string text)
+    private static async Task<long?> PasteViaClipboardAsync(string text)
     {
-        await System.Windows.Application.Current.Dispatcher.InvokeAsync(async () =>
+        return await System.Windows.Application.Current.Dispatcher.InvokeAsync(async () =>
         {
             string? backupText = null;
             bool hadText = false;
@@ -170,11 +168,10 @@ internal static class TextInjector
             }
             catch
             {
-                SendUnicodeString(text);
-                return;
+                return SendUnicodeString(text);
             }
 
-            SendCtrlKey(0x56); // Ctrl+V
+            long? insertionTimestamp = SendCtrlKey(0x56) ? Stopwatch.GetTimestamp() : null; // Ctrl+V
 
             await Task.Delay(120);
             if (hadText && backupText != null)
@@ -188,10 +185,11 @@ internal static class TextInjector
                     // Ignore
                 }
             }
+            return insertionTimestamp;
         }).Task.Unwrap();
     }
 
-    private static void SendCtrlKey(ushort vk)
+    private static bool SendCtrlKey(ushort vk)
     {
         var inputs = new[]
         {
@@ -200,7 +198,7 @@ internal static class TextInjector
             CreateKeyInput(vk, 0, Win32Api.KEYEVENTF_KEYUP),
             CreateKeyInput(Win32Api.VK_CONTROL, 0, Win32Api.KEYEVENTF_KEYUP)
         };
-        SendInputs(inputs);
+        return SendInputs(inputs);
     }
 
     private static Win32Api.INPUT CreateKeyInput(ushort vk, ushort scan, uint flags) => new()
@@ -219,9 +217,9 @@ internal static class TextInjector
         }
     };
 
-    private static void SendInputs(Win32Api.INPUT[] inputs)
+    private static bool SendInputs(Win32Api.INPUT[] inputs)
     {
-        if (inputs.Length == 0) return;
-        Win32Api.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Win32Api.INPUT>());
+        return inputs.Length == 0 ||
+            Win32Api.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Win32Api.INPUT>()) == (uint)inputs.Length;
     }
 }

@@ -1,4 +1,5 @@
 #include "EditSession.h"
+#include "PipeBridge.h"
 
 #include <utility>
 
@@ -8,13 +9,13 @@ ReplaceTextEditSession::ReplaceTextEditSession(
     ITfContext* pContext,
     LONG charsToReplace,
     std::wstring replacementText,
-    bool* pSucceeded
+    std::weak_ptr<const std::string> timingRequest
 ) noexcept
     : m_cRef(1),
       m_pContext(pContext),
       m_charsToReplace(charsToReplace),
       m_replacementText(std::move(replacementText)),
-      m_pSucceeded(pSucceeded) {
+      m_timingRequest(std::move(timingRequest)) {
     if (m_pContext != nullptr) {
         m_pContext->AddRef();
     }
@@ -55,9 +56,6 @@ STDMETHODIMP_(ULONG) ReplaceTextEditSession::Release() {
 }
 
 STDMETHODIMP ReplaceTextEditSession::DoEditSession(TfEditCookie ec) {
-    if (m_pSucceeded != nullptr) {
-        *m_pSucceeded = false;
-    }
     if (m_pContext == nullptr) {
         return E_FAIL;
     }
@@ -87,17 +85,23 @@ STDMETHODIMP ReplaceTextEditSession::DoEditSession(TfEditCookie ec) {
         );
     }
 
+    LARGE_INTEGER committedTimestamp{};
     if (SUCCEEDED(hr)) {
+        if (!m_timingRequest.expired()) {
+            QueryPerformanceCounter(&committedTimestamp);
+        }
         pRange->Collapse(ec, TF_ANCHOR_END);
         selection.style.ase = TF_AE_NONE;
         selection.style.fInterimChar = FALSE;
         m_pContext->SetSelection(ec, 1, &selection);
-        if (m_pSucceeded != nullptr) {
-            *m_pSucceeded = true;
-        }
     }
 
     pRange->Release();
+    if (committedTimestamp.QuadPart > 0) {
+        if (const auto requestId = m_timingRequest.lock()) {
+            PipeBridge::SendTransformCommitAsync(*requestId, committedTimestamp.QuadPart);
+        }
+    }
     return hr;
 }
 

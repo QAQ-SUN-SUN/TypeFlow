@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -13,6 +14,7 @@ struct TransformResponse {
     std::vector<std::wstring> candidates;
     std::string requestId;
     int latencyMs = 0;
+    bool timingTracked = false;
 };
 
 class PipeBridge final {
@@ -41,10 +43,13 @@ public:
         const std::wstring& text,
         const std::string& action,
         HWND focusHwnd,
+        int64_t triggerTimestamp,
         bool hasCaretRect = false,
         RECT caretRect = {},
         DWORD timeoutMs = 8000
     ) noexcept;
+
+    static void SendTransformCommitAsync(const std::string& requestId, int64_t committedTimestamp) noexcept;
 
     // Sends a one-way candidate feedback JSON line to TypeFlow.exe with short timeout.
     // Intended to be called from a background thread; failures are silently ignored.

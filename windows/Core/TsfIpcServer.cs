@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Security.AccessControl;
@@ -22,6 +23,7 @@ public sealed class TsfIpcServer : IDisposable
 
     private static readonly TimeSpan FocusStaleTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan TransformTimeout = TimeSpan.FromSeconds(35);
+    private const int MaxPendingCommitTimings = 64;
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly JsonSerializerOptions ResponseJsonOptions = new()
     {
@@ -31,6 +33,9 @@ public sealed class TsfIpcServer : IDisposable
     private readonly string _pipeName;
     private readonly object _lifecycleLock = new();
     private readonly object _stateLock = new();
+    private readonly Dictionary<string, PendingCommitTiming> _pendingCommitTimings = new();
+
+    private sealed record PendingCommitTiming(ClientTransformTiming Timing, TypeFlowConfig Config, long ExpiresAt);
 
     private CancellationTokenSource? _cts;
     private Task? _acceptLoopTask;
@@ -259,6 +264,7 @@ public sealed class TsfIpcServer : IDisposable
             _lastFocusUtc = DateTime.MinValue;
             hadSession = _activeTsfSession != null;
             _activeTsfSession = null;
+            _pendingCommitTimings.Clear();
         }
 
         if (hadSession)
@@ -453,6 +459,11 @@ public sealed class TsfIpcServer : IDisposable
                 return HandleFeedbackMessage(root);
             }
 
+            if (string.Equals(type, "transform_commit", StringComparison.OrdinalIgnoreCase))
+            {
+                return HandleTransformCommitMessage(root);
+            }
+
             if (string.Equals(type, "hud", StringComparison.OrdinalIgnoreCase))
             {
                 return HandleHudMessage(root);
@@ -532,6 +543,13 @@ public sealed class TsfIpcServer : IDisposable
         var actionName = GetStringProperty(root, "action");
         var action = ParseAction(actionName);
         var caretRect = ParseCaretRect(root);
+        var appCategory = WindowsAppCategory.ForWindow(GetHandleProperty(root, "hwnd"));
+        var triggerTimestamp = GetTimestampProperty(root, "triggerTimestamp");
+        var now = Stopwatch.GetTimestamp();
+        var timing = triggerTimestamp > 0 && triggerTimestamp <= now &&
+            Stopwatch.GetElapsedTime(triggerTimestamp, now) <= TransformTimeout
+            ? new ClientTransformTiming(triggerTimestamp)
+            : null;
         var config = ConfigStore.Shared.Config.Clone();
         var mySeq = Interlocked.Increment(ref _transformSeq);
 
@@ -547,7 +565,7 @@ public sealed class TsfIpcServer : IDisposable
 
         try
         {
-            var result = await HostClient.Shared.StreamTransformAsync(
+            var result = await HostClient.Shared.StreamTimedTransformAsync(
                 text,
                 action,
                 config,
@@ -561,7 +579,9 @@ public sealed class TsfIpcServer : IDisposable
                     }
                 },
                 linkedCts.Token,
-                clientTag: "win-tsf").ConfigureAwait(false);
+                clientTag: "win-tsf",
+                appCategory: appCategory,
+                timing: timing).ConfigureAwait(false);
 
             var primaryText = result.Candidates.Count > 0 ? result.Candidates[0] : "";
             var session = new ActiveSession
@@ -593,6 +613,11 @@ public sealed class TsfIpcServer : IDisposable
                 ["latencyMs"] = result.TotalMs,
                 ["requestId"] = result.RequestId
             };
+            if (timing != null && !linkedCts.IsCancellationRequested &&
+                !string.IsNullOrWhiteSpace(result.RequestId) && TryTrackCommit(result.RequestId, timing, config))
+            {
+                payload["timingTracked"] = true;
+            }
             return JsonSerializer.Serialize(payload, ResponseJsonOptions);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -612,6 +637,46 @@ public sealed class TsfIpcServer : IDisposable
             }
             return SerializeError(ex.Message);
         }
+    }
+
+    private bool TryTrackCommit(string requestId, ClientTransformTiming timing, TypeFlowConfig config)
+    {
+        var now = Stopwatch.GetTimestamp();
+        var expiresAt = now + (long)(TransformTimeout.TotalSeconds * Stopwatch.Frequency);
+
+        lock (_stateLock)
+        {
+            foreach (var (id, pending) in _pendingCommitTimings)
+            {
+                if (pending.ExpiresAt <= now) _pendingCommitTimings.Remove(id);
+            }
+
+            return _pendingCommitTimings.Count < MaxPendingCommitTimings &&
+                _pendingCommitTimings.TryAdd(requestId, new PendingCommitTiming(timing, config, expiresAt));
+        }
+    }
+
+    private string HandleTransformCommitMessage(JsonElement root)
+    {
+        var requestId = GetStringProperty(root, "requestId");
+        var committedTimestamp = GetTimestampProperty(root, "committedTimestamp");
+        var now = Stopwatch.GetTimestamp();
+        if (string.IsNullOrWhiteSpace(requestId) || committedTimestamp <= 0 || committedTimestamp > now)
+        {
+            return "{\"ok\":true}";
+        }
+
+        PendingCommitTiming? pending;
+        lock (_stateLock)
+        {
+            _pendingCommitTimings.Remove(requestId, out pending);
+        }
+
+        if (pending != null && pending.ExpiresAt > now && pending.Timing.Complete(committedTimestamp) is { } sample)
+        {
+            _ = HostClient.Shared.SendTimingAsync(pending.Config, requestId, sample);
+        }
+        return "{\"ok\":true}";
     }
 
     private string HandleFeedbackMessage(JsonElement root)
@@ -811,6 +876,12 @@ public sealed class TsfIpcServer : IDisposable
             }
         }
         return defaultValue;
+    }
+
+    private static long GetTimestampProperty(JsonElement obj, string name)
+    {
+        return obj.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.Number &&
+            prop.TryGetInt64(out var timestamp) ? timestamp : 0;
     }
 
     private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)

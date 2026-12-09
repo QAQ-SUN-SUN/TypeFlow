@@ -7,12 +7,19 @@ namespace TypeFlow.UI;
 public partial class PreferencesWindow : Window
 {
     private bool _loadingUi;
+    private CancellationTokenSource? _latencyDiagnosis;
 
     public PreferencesWindow()
     {
         InitializeComponent();
         InitControls();
         LoadFromStore();
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _latencyDiagnosis?.Cancel();
+        base.OnClosed(e);
     }
 
     private void InitControls()
@@ -264,5 +271,117 @@ public partial class PreferencesWindow : Window
     {
         if (candidates.Count <= 1) return candidates.FirstOrDefault() ?? "";
         return string.Join(Environment.NewLine, candidates.Select((c, i) => $"{i + 1}. {c}"));
+    }
+
+    private async void LatencyRunBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_latencyDiagnosis is not null)
+        {
+            _latencyDiagnosis.Cancel();
+            return;
+        }
+
+        using var diagnosis = new CancellationTokenSource();
+        _latencyDiagnosis = diagnosis;
+        LatencyRunBtn.Content = "取消诊断";
+        LatencyStatusText.Text = "正在测试主机路径与模型响应…";
+        LatencyReportBox.Clear();
+
+        try
+        {
+            var config = new TypeFlowConfig
+            {
+                HostUrl = HostUrlBox.Text.Trim(),
+                AccessToken = AccessTokenBox.Text.Trim(),
+                SelectedProfileId = ConfigStore.Shared.Config.SelectedProfileId
+            };
+            var report = await HostClient.Shared.DiagnoseLatencyAsync(config, diagnosis.Token);
+            LatencyReportBox.Text = FormatLatencyReport(report);
+            LatencyStatusText.Text = "诊断完成（每条路径单次测量）";
+        }
+        catch (OperationCanceledException) when (diagnosis.IsCancellationRequested)
+        {
+            LatencyStatusText.Text = "诊断已取消";
+        }
+        catch (HostClientException ex)
+        {
+            LatencyStatusText.Text = ex.Message;
+        }
+        catch (Exception)
+        {
+            LatencyStatusText.Text = "诊断失败，请检查主机及代理设置。";
+        }
+        finally
+        {
+            _latencyDiagnosis = null;
+            LatencyRunBtn.Content = "一键延迟诊断";
+        }
+    }
+
+    private static string FormatLatencyReport(HostLatencyReport report)
+    {
+        var direct = report.Direct;
+        var proxy = report.SystemProxy;
+        var findings = new List<string>();
+
+        if (direct.HealthMs is not int directHealth)
+        {
+            findings.Add(proxy?.HealthMs is not null
+                ? "直连健康检查失败，系统代理路径可以访问主机。"
+                : "直连健康检查失败，先检查客户端到主机的连接。");
+        }
+        else if (proxy is not null)
+        {
+            if (proxy.HealthMs is not int proxyHealth)
+            {
+                findings.Add("直连可以访问主机，系统代理路径的健康检查失败。");
+            }
+            else if (proxyHealth >= directHealth + 150 && proxyHealth >= directHealth * 2)
+            {
+                findings.Add($"代理路径的健康检查慢了 {proxyHealth - directHealth} ms，客户端到主机的代理路径有额外等待。");
+            }
+            else if (proxy.FirstCandidateMs is int proxyCandidate && proxy.ServerFirstTokenMs is int proxyUpstream
+                && direct.FirstCandidateMs is int directCandidate && direct.ServerFirstTokenMs is int directUpstream
+                && (proxyCandidate - proxyUpstream) - (directCandidate - directUpstream) >= 150)
+            {
+                findings.Add("走代理时首候选等待更长，差异主要来自主机上游首字计时之外的阶段。代理转发或流式缓冲都可能影响这段耗时。");
+            }
+        }
+
+        if (direct.FirstCandidateMs is int firstCandidate && direct.ServerFirstTokenMs is int firstToken
+            && firstToken >= 300 && firstToken * 2 >= firstCandidate)
+        {
+            findings.Add("直连的首候选等待主要发生在主机请求上游的阶段，包含上游网络及模型生成。");
+        }
+        else if (direct.HealthMs is not null && direct.TransformMs is null)
+        {
+            findings.Add("已连接主机，直连转换未完成。");
+        }
+
+        if (findings.Count == 0)
+        {
+            findings.Add(direct.ServerFirstTokenMs is null
+                ? "主机未提供上游首字耗时，本次无法进一步区分模型延迟。"
+                : "本次测量的代理路径和上游首字耗时未显示明显瓶颈。");
+        }
+
+        string proxySummary = proxy is null ? report.ProxyStatus ?? "未进行代理探测。" : FormatLatencyRoute(proxy);
+        findings.Add("");
+        findings.Add("直连");
+        findings.Add(FormatLatencyRoute(direct));
+        findings.Add("");
+        findings.Add("系统代理");
+        findings.Add(proxySummary);
+        return string.Join(Environment.NewLine, findings);
+    }
+
+    private static string FormatLatencyRoute(HostLatencyRoute route)
+    {
+        static string Milliseconds(int? elapsed) => elapsed is int value ? $"{value} ms" : "未测得";
+
+        return string.Join(Environment.NewLine,
+            $"首跳 TCP 建连（含地址解析）　{Milliseconds(route.TcpConnectMs)}",
+            $"/health 请求往返　{route.HealthError ?? Milliseconds(route.HealthMs)}",
+            route.TransformError ?? $"转换首候选　{Milliseconds(route.FirstCandidateMs)}　主机侧上游首字　{Milliseconds(route.ServerFirstTokenMs)}　转换完成　{Milliseconds(route.TransformMs)}");
     }
 }
