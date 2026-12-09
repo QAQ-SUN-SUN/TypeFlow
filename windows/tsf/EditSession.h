@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <msctf.h>
 
+#include <memory>
 #include <string>
 
 namespace typeflow::tsf {
@@ -13,7 +14,7 @@ public:
         ITfContext* pContext,
         LONG charsToReplace,
         std::wstring replacementText,
-        bool* pSucceeded = nullptr
+        std::weak_ptr<const std::string> timingRequest = {}
     ) noexcept;
 
     ~ReplaceTextEditSession() noexcept;
@@ -31,7 +32,7 @@ private:
     ITfContext* m_pContext;
     LONG m_charsToReplace;
     std::wstring m_replacementText;
-    bool* m_pSucceeded;
+    std::weak_ptr<const std::string> m_timingRequest;
 };
 
 class GetCaretRectEditSession final : public ITfEditSession {

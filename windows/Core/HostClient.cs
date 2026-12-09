@@ -14,7 +14,11 @@ public sealed record HostStreamResult(
     int TotalMs,
     string ProfileId,
     string RequestId = ""
-);
+)
+{
+    public int? ServerTtftMs { get; init; }
+    public int? FirstCandidateMs { get; init; }
+}
 
 public sealed record HostProfilesResponse(
     [property: JsonPropertyName("active_profile_id")] string ActiveProfileId,
@@ -27,7 +31,7 @@ public sealed class HostClientException(string message) : Exception(message);
 /// Talks exclusively to the user's TypeFlow Host Server.
 /// Clients never call external LLM providers directly and never store provider API keys.
 /// </summary>
-public sealed class HostClient
+public sealed partial class HostClient
 {
     public static HostClient Shared { get; } = new();
 
@@ -97,17 +101,41 @@ public sealed class HostClient
         return decoded;
     }
 
-    public async Task<HostStreamResult> StreamTransformAsync(
+    public Task<HostStreamResult> StreamTransformAsync(
         string input,
         TransformAction action,
         TypeFlowConfig config,
         Action<List<string>>? onPartial,
         CancellationToken ct,
-        string clientTag = "win-hook")
+        string clientTag = "win-hook") =>
+        StreamTransformCoreAsync(_http, input, action, config, onPartial, ct, clientTag);
+
+    internal Task<HostStreamResult> StreamTimedTransformAsync(
+        string input,
+        TransformAction action,
+        TypeFlowConfig config,
+        Action<List<string>>? onPartial,
+        CancellationToken ct,
+        string clientTag,
+        string? appCategory,
+        ClientTransformTiming? timing) =>
+        StreamTransformCoreAsync(_http, input, action, config, onPartial, ct, clientTag, appCategory, timing);
+
+    private async Task<HostStreamResult> StreamTransformCoreAsync(
+        HttpClient http,
+        string input,
+        TransformAction action,
+        TypeFlowConfig config,
+        Action<List<string>>? onPartial,
+        CancellationToken ct,
+        string clientTag,
+        string? appCategory = null,
+        ClientTransformTiming? timing = null)
     {
         var baseUrl = NormalizeBaseUrl(config.HostUrl);
         var sw = Stopwatch.StartNew();
         int? ttftMs = null;
+        int? firstCandidateMs = null;
 
         using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/v1/transform");
         ApplyAuth(req, config.AccessToken);
@@ -126,10 +154,16 @@ public sealed class HostClient
                 ["protected_terms"] = config.ProtectedTerms
             }
         };
+        if (appCategory != null)
+        {
+            payload["app_category"] = appCategory;
+        }
 
         req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
-        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        long requestSentTimestamp = Stopwatch.GetTimestamp();
+        timing?.RecordRequestSent(requestSentTimestamp);
+        using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
         if (!resp.IsSuccessStatusCode)
         {
             var errBody = await resp.Content.ReadAsStringAsync(ct);
@@ -140,12 +174,12 @@ public sealed class HostClient
         using var reader = new StreamReader(stream, Encoding.UTF8);
 
         List<string> finalCandidates = [];
-        int serverTtft = 0;
+        int? serverTtft = null;
         int serverTotal = 0;
         string usedProfileId = config.SelectedProfileId;
         string requestId = "";
 
-        while (!reader.EndOfStream)
+        while (true)
         {
             ct.ThrowIfCancellationRequested();
             var line = await reader.ReadLineAsync(ct);
@@ -172,6 +206,7 @@ public sealed class HostClient
                 var candidates = ParseCandidateArray(root);
                 if (candidates.Count > 0)
                 {
+                    RecordFirstCandidate();
                     ttftMs ??= (int)sw.ElapsedMilliseconds;
                     finalCandidates = candidates;
                     onPartial?.Invoke(candidates);
@@ -182,6 +217,7 @@ public sealed class HostClient
                 var candidates = ParseCandidateArray(root);
                 if (candidates.Count > 0)
                 {
+                    RecordFirstCandidate();
                     finalCandidates = candidates;
                 }
                 if (root.TryGetProperty("ttft_ms", out var ttftProp) && ttftProp.TryGetInt32(out var tv))
@@ -213,14 +249,25 @@ public sealed class HostClient
         var localTotal = (int)sw.ElapsedMilliseconds;
         return new HostStreamResult(
             finalCandidates,
-            ttftMs ?? (serverTtft > 0 ? serverTtft : localTotal),
+            ttftMs ?? (serverTtft is > 0 ? serverTtft.Value : localTotal),
             serverTotal > 0 ? serverTotal : localTotal,
             usedProfileId,
-            requestId
-        );
+            requestId)
+        {
+            ServerTtftMs = serverTtft,
+            FirstCandidateMs = firstCandidateMs
+        };
+
+        void RecordFirstCandidate()
+        {
+            if (firstCandidateMs.HasValue) return;
+            long timestamp = Stopwatch.GetTimestamp();
+            firstCandidateMs = (int)Stopwatch.GetElapsedTime(requestSentTimestamp, timestamp).TotalMilliseconds;
+            timing?.RecordFirstCandidate(timestamp);
+        }
     }
 
-    public async Task SendFeedbackAsync(
+    public Task SendFeedbackAsync(
         TypeFlowConfig config,
         string requestId,
         string outcome,
@@ -230,26 +277,35 @@ public sealed class HostClient
         string accepted,
         CancellationToken ct = default)
     {
+        if (string.IsNullOrWhiteSpace(outcome)) return Task.CompletedTask;
+
+        return SendFeedbackPayloadAsync(config, new
+        {
+            request_id = requestId ?? "",
+            outcome,
+            selected_index = selectedIndex,
+            original = original ?? "",
+            rejected = rejected ?? "",
+            accepted = accepted ?? ""
+        }, ct);
+    }
+
+    internal Task SendTimingAsync(TypeFlowConfig config, string requestId, ClientLatencySample timing)
+    {
+        if (string.IsNullOrWhiteSpace(requestId)) return Task.CompletedTask;
+
+        return SendFeedbackPayloadAsync(config, new { request_id = requestId, timing }, CancellationToken.None);
+    }
+
+    private async Task SendFeedbackPayloadAsync<T>(TypeFlowConfig config, T payload, CancellationToken ct)
+    {
         try
         {
-            if (string.IsNullOrWhiteSpace(config.HostUrl) || string.IsNullOrWhiteSpace(outcome))
-            {
-                return;
-            }
+            if (string.IsNullOrWhiteSpace(config.HostUrl)) return;
 
             var baseUrl = NormalizeBaseUrl(config.HostUrl);
             using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/v1/feedback");
             ApplyAuth(req, config.AccessToken);
-
-            var payload = new Dictionary<string, object?>
-            {
-                ["request_id"] = requestId ?? "",
-                ["outcome"] = outcome,
-                ["selected_index"] = selectedIndex,
-                ["original"] = original ?? "",
-                ["rejected"] = rejected ?? "",
-                ["accepted"] = accepted ?? ""
-            };
 
             req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);

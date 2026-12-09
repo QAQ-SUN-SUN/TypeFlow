@@ -240,6 +240,28 @@
                     </Border>
                 </Grid>
             </TabItem>
+
+            <TabItem Header="延迟诊断">
+                <Grid Margin="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <TextBlock Text="使用「主机与模型」中的地址、令牌和所选模型，对比直连与系统代理。转换请求使用固定测试短句。"
+                               Foreground="#4E5969" TextWrapping="Wrap"/>
+
+                    <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,10,0,10">
+                        <Button x:Name="LatencyRunBtn" Content="一键延迟诊断" Padding="14,5" Click="LatencyRunBtn_Click"/>
+                        <TextBlock x:Name="LatencyStatusText" Margin="12,0,0,0" VerticalAlignment="Center" Foreground="#4E5969"/>
+                    </StackPanel>
+
+                    <TextBox x:Name="LatencyReportBox" Grid.Row="2" IsReadOnly="True"
+                             AutomationProperties.Name="延迟诊断结果" BorderBrush="#E2E6EC"
+                             Padding="10" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/>
+                </Grid>
+            </TabItem>
         </TabControl>
     </Grid>
 </Window>

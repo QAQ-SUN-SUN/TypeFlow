@@ -1,4 +1,5 @@
 #include "PipeBridge.h"
+#include "ClassFactory.h"
 
 #include <algorithm>
 #include <cctype>
@@ -7,6 +8,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace typeflow::tsf {
@@ -152,6 +154,7 @@ struct ParsedTransformJson {
     std::vector<std::string> candidates;
     std::string requestId;
     int latencyMs = 0;
+    bool timingTracked = false;
 };
 
 // Lightweight parser for transform response JSON:
@@ -229,6 +232,8 @@ public:
                 } else if (!ParseInt(out.latencyMs)) {
                     return false;
                 }
+            } else if (*key == "timingTracked" && MatchLiteral("true")) {
+                out.timingTracked = true;
             } else {
                 if (!SkipValue(0)) {
                     return false;
@@ -773,6 +778,7 @@ TransformResponse PipeBridge::RequestTransform(
     const std::wstring& text,
     const std::string& action,
     HWND focusHwnd,
+    int64_t triggerTimestamp,
     bool hasCaretRect,
     RECT caretRect,
     DWORD timeoutMs
@@ -807,6 +813,10 @@ TransformResponse PipeBridge::RequestTransform(
         request += EscapeJsonString(textUtf8);
         request += ",\"hwnd\":";
         request += std::to_string(hwndNum);
+        if (triggerTimestamp > 0) {
+            request += ",\"triggerTimestamp\":";
+            request += std::to_string(triggerTimestamp);
+        }
 
         if (hasCaretRect) {
             const LONG width = std::max<LONG>(0, caretRect.right - caretRect.left);
@@ -863,9 +873,31 @@ TransformResponse PipeBridge::RequestTransform(
         response.ok = true;
         response.requestId = std::move(parsed.requestId);
         response.latencyMs = parsed.latencyMs;
+        response.timingTracked = parsed.timingTracked;
         return response;
     } catch (...) {
         return TransformResponse{};
+    }
+}
+
+void PipeBridge::SendTransformCommitAsync(const std::string& requestId, int64_t committedTimestamp) noexcept {
+    DllAddRef();
+    try {
+        std::thread([requestId, committedTimestamp]() noexcept {
+            try {
+                std::string payload = "{\"type\":\"transform_commit\",\"requestId\":";
+                payload += EscapeJsonString(requestId);
+                payload += ",\"committedTimestamp\":";
+                payload += std::to_string(committedTimestamp);
+                payload += "}\n";
+                SendOneWayJson(payload);
+            } catch (...) {
+                // Timing is best-effort.
+            }
+            DllRelease();
+        }).detach();
+    } catch (...) {
+        DllRelease();
     }
 }
 

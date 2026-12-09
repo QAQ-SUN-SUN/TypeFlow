@@ -70,6 +70,12 @@ const char* ActionCodeToName(WPARAM actionCode) noexcept {
     }
 }
 
+int64_t MonotonicTimestamp() noexcept {
+    LARGE_INTEGER timestamp{};
+    QueryPerformanceCounter(&timestamp);
+    return timestamp.QuadPart;
+}
+
 struct DllRefGuard final {
     DllRefGuard() noexcept = default;
     ~DllRefGuard() noexcept { DllRelease(); }
@@ -302,7 +308,7 @@ STDMETHODIMP TextService::OnKeyDown(
 
     if (IsAltEnter(wParam) && !m_buffer.empty()) {
         *pfEaten = TRUE;
-        StartAsyncTransform("convert");
+        StartAsyncTransform("convert", MonotonicTimestamp());
         return S_OK;
     }
 
@@ -386,7 +392,7 @@ LRESULT CALLBACK TextService::MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam,
 
     if (msg == WM_TYPEFLOW_TRIGGER) {
         if (self != nullptr) {
-            self->OnTriggerTransform(wParam);
+            self->OnTriggerTransform(wParam, lParam);
         }
         return 0;
     }
@@ -602,9 +608,14 @@ void TextService::UninitKeyEventSink() noexcept {
 // Input buffer & async transform helpers
 // ---------------------------------------------------------------------------
 
+uint64_t TextService::AdvanceRequestSequence() noexcept {
+    m_pendingTimingRequest.reset();
+    return ++m_requestSeq;
+}
+
 void TextService::ResetState() noexcept {
     FinalizePendingCandidateSession(true);
-    ++m_requestSeq;
+    AdvanceRequestSequence();
     m_buffer.clear();
 }
 
@@ -749,7 +760,7 @@ void TextService::TrackPassthroughKeyDown(WPARAM wParam, LPARAM lParam) {
     if (wParam == VK_BACK) {
         FinalizePendingCandidateSession(true);
         if (!m_buffer.empty()) {
-            ++m_requestSeq;
+            AdvanceRequestSequence();
             const wchar_t last = m_buffer.back();
             m_buffer.pop_back();
             // Pop paired high surrogate if the removed code unit was a low surrogate.
@@ -801,7 +812,7 @@ void TextService::TrackPassthroughKeyDown(WPARAM wParam, LPARAM lParam) {
     }
 
     if (appended) {
-        ++m_requestSeq;
+        AdvanceRequestSequence();
     }
 
     if (m_buffer.size() > kMaxBufferChars) {
@@ -809,21 +820,24 @@ void TextService::TrackPassthroughKeyDown(WPARAM wParam, LPARAM lParam) {
     }
 }
 
-void TextService::OnTriggerTransform(WPARAM actionCode) {
+void TextService::OnTriggerTransform(WPARAM actionCode, LPARAM triggerTimestamp) {
     if (m_buffer.empty() || !PipeBridge::IsDaemonAlive()) {
         return;
     }
-    StartAsyncTransform(ActionCodeToName(actionCode));
+    StartAsyncTransform(
+        ActionCodeToName(actionCode),
+        triggerTimestamp > 0 ? static_cast<int64_t>(triggerTimestamp) : MonotonicTimestamp()
+    );
 }
 
-void TextService::StartAsyncTransform(const std::string& action) {
+void TextService::StartAsyncTransform(const std::string& action, int64_t triggerTimestamp) {
     if (m_buffer.empty() || m_msgHwnd == nullptr || !PipeBridge::IsDaemonAlive()) {
         return;
     }
 
     FinalizePendingCandidateSession(false);
 
-    const uint64_t seq = ++m_requestSeq;
+    const uint64_t seq = AdvanceRequestSequence();
     std::wstring original = m_buffer;
     const HWND msgHwnd = m_msgHwnd;
     const HWND focusHwnd = GetCurrentFocusHwnd();
@@ -839,6 +853,7 @@ void TextService::StartAsyncTransform(const std::string& action) {
             seq,
             msgHwnd,
             focusHwnd,
+            triggerTimestamp,
             hasCaretRect,
             caretRect,
             original = std::move(original),
@@ -849,6 +864,7 @@ void TextService::StartAsyncTransform(const std::string& action) {
                 original,
                 actionCopy,
                 focusHwnd,
+                triggerTimestamp,
                 hasCaretRect,
                 caretRect
             );
@@ -864,7 +880,8 @@ void TextService::StartAsyncTransform(const std::string& action) {
                 std::move(primaryText),
                 std::move(resp.candidates),
                 std::move(resp.requestId),
-                resp.latencyMs
+                resp.latencyMs,
+                resp.timingTracked
             };
             if (payload == nullptr) {
                 return;
@@ -918,7 +935,14 @@ void TextService::OnApplyTransformResult(TransformResultPayload* rawPayload) {
     }
 
     const LONG charsToReplace = static_cast<LONG>(payload->originalText.size());
-    if (RequestReplaceTextAsync(pContext, charsToReplace, payload->convertedText)) {
+    if (payload->timingTracked && !payload->requestId.empty()) {
+        try {
+            m_pendingTimingRequest = std::make_shared<const std::string>(payload->requestId);
+        } catch (...) {
+            // An edit can proceed without timing.
+        }
+    }
+    if (RequestReplaceTextAsync(pContext, charsToReplace, payload->convertedText, m_pendingTimingRequest)) {
         m_lastOriginal = std::move(payload->originalText);
         m_lastReplacedLen = static_cast<LONG>(payload->convertedText.size());
         m_candidates = std::move(payload->candidates);
@@ -931,6 +955,7 @@ void TextService::OnApplyTransformResult(TransformResultPayload* rawPayload) {
         m_feedbackSent = false;
         m_buffer.clear();
     } else {
+        m_pendingTimingRequest.reset();
         NotifyHudStateAsync("hide");
     }
 
@@ -960,7 +985,7 @@ void TextService::PerformUndo(ITfContext* pic) {
         return;
     }
 
-    ++m_requestSeq;
+    AdvanceRequestSequence();
     const std::wstring original = m_lastOriginal;
     const LONG replacedLen = m_lastReplacedLen;
     const std::string requestId = m_requestId;
@@ -996,18 +1021,18 @@ void TextService::PerformUndo(ITfContext* pic) {
 bool TextService::RequestReplaceTextAsync(
     ITfContext* pic,
     LONG charsToReplace,
-    const std::wstring& replacement
+    const std::wstring& replacement,
+    std::weak_ptr<const std::string> timingRequest
 ) {
     if (pic == nullptr || m_tfClientId == TF_CLIENTID_NULL) {
         return false;
     }
 
-    // Pass nullptr for pSucceeded so an asynchronous edit session never touches stack memory.
     auto* session = new (std::nothrow) ReplaceTextEditSession(
         pic,
         charsToReplace,
         replacement,
-        nullptr
+        std::move(timingRequest)
     );
     if (session == nullptr) {
         return false;

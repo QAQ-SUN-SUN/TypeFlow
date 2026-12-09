@@ -29,6 +29,7 @@ public sealed class InputEngine : IDisposable
 
     private ActiveSession? _activeSession;
     private CancellationTokenSource? _inFlightCts;
+    private long _inputRevision;
 
     private bool _rightShiftDownAlone;
     private long _lastRightShiftTapTick;
@@ -106,6 +107,7 @@ public sealed class InputEngine : IDisposable
             int msg = wParam.ToInt32();
             if (msg == Win32Api.WM_LBUTTONDOWN || msg == Win32Api.WM_RBUTTONDOWN)
             {
+                _inputRevision++;
                 _shadowBuffer.Clear();
                 CancelAutoPauseTimer();
                 CancelCapsLockPendingTimer();
@@ -138,6 +140,7 @@ public sealed class InputEngine : IDisposable
         bool isKeyDown = msg == Win32Api.WM_KEYDOWN || msg == Win32Api.WM_SYSKEYDOWN;
         bool isKeyUp = msg == Win32Api.WM_KEYUP || msg == Win32Api.WM_SYSKEYUP;
         int vk = (int)kb.vkCode;
+        if (isKeyDown) _inputRevision++;
 
         var fg = Win32Api.GetForegroundWindow();
         if (fg != _lastForegroundWindow)
@@ -178,15 +181,16 @@ public sealed class InputEngine : IDisposable
                     _rightShiftDownAlone = false;
                     CancelAutoPauseTimer();
 
+                    long triggerTimestamp = Stopwatch.GetTimestamp();
                     if (!config.EnableCapsLockDoubleTapAction)
                     {
                         if (isTsfActive)
                         {
-                            DispatchTsfTrigger(tsfMsgHwnd, TransformAction.Convert);
+                            DispatchTsfTrigger(tsfMsgHwnd, TransformAction.Convert, triggerTimestamp);
                         }
                         else
                         {
-                            _ = TriggerTransformAsync(TransformAction.Convert);
+                            _ = TriggerTransformAsync(TransformAction.Convert, triggerTimestamp: triggerTimestamp);
                         }
                     }
                     else
@@ -198,18 +202,18 @@ public sealed class InputEngine : IDisposable
                             _lastCapsLockTapTick = 0;
                             if (isTsfActive)
                             {
-                                DispatchTsfTrigger(tsfMsgHwnd, TransformAction.Polish);
+                                DispatchTsfTrigger(tsfMsgHwnd, TransformAction.Polish, triggerTimestamp);
                             }
                             else
                             {
-                                _ = TriggerTransformAsync(TransformAction.Polish);
+                                _ = TriggerTransformAsync(TransformAction.Polish, triggerTimestamp: triggerTimestamp);
                             }
                         }
                         else
                         {
                             CancelCapsLockPendingTimer();
                             _lastCapsLockTapTick = now;
-                            ScheduleCapsLockSingleTap(isTsfActive);
+                            ScheduleCapsLockSingleTap(isTsfActive, triggerTimestamp);
                         }
                     }
 
@@ -340,6 +344,7 @@ public sealed class InputEngine : IDisposable
         if (config.EnableAutoBoundaryTrigger && !ctrl && !alt && !win &&
             _inFlightCts == null && _activeSession == null && _shadowBuffer.Length > 0)
         {
+            long triggerTimestamp = Stopwatch.GetTimestamp();
             if (vk == Win32Api.VK_RETURN && !shift)
             {
                 var bufferText = _shadowBuffer.ToString();
@@ -351,7 +356,8 @@ public sealed class InputEngine : IDisposable
                         fromAutoTrigger: true,
                         overrideBufferText: bufferText,
                         trailingBoundaryChar: null,
-                        trailingEnter: true);
+                        trailingEnter: true,
+                        triggerTimestamp: triggerTimestamp);
                     return (IntPtr)1;
                 }
             }
@@ -366,7 +372,8 @@ public sealed class InputEngine : IDisposable
                         fromAutoTrigger: true,
                         overrideBufferText: bufferText,
                         trailingBoundaryChar: resolvedChar[0],
-                        trailingEnter: false);
+                        trailingEnter: false,
+                        triggerTimestamp: triggerTimestamp);
                     return (IntPtr)1;
                 }
             }
@@ -538,7 +545,7 @@ public sealed class InputEngine : IDisposable
         _ => 0
     };
 
-    private static void DispatchTsfTrigger(IntPtr tsfMsgHwnd, TransformAction action)
+    private static void DispatchTsfTrigger(IntPtr tsfMsgHwnd, TransformAction action, long triggerTimestamp)
     {
         if (tsfMsgHwnd == IntPtr.Zero || !Win32Api.IsWindow(tsfMsgHwnd))
         {
@@ -546,10 +553,12 @@ public sealed class InputEngine : IDisposable
         }
 
         int actionCode = ToTsfActionCode(action);
-        Win32Api.PostMessage(tsfMsgHwnd, Win32Api.WM_TYPEFLOW_TRIGGER, (IntPtr)actionCode, IntPtr.Zero);
+        // Stopwatch and native TSF use QueryPerformanceCounter on Windows.
+        IntPtr timestamp = IntPtr.Size == 8 ? new IntPtr(triggerTimestamp) : IntPtr.Zero;
+        Win32Api.PostMessage(tsfMsgHwnd, Win32Api.WM_TYPEFLOW_TRIGGER, (IntPtr)actionCode, timestamp);
     }
 
-    private void ScheduleCapsLockSingleTap(bool tsfMode)
+    private void ScheduleCapsLockSingleTap(bool tsfMode, long triggerTimestamp)
     {
         var cts = new CancellationTokenSource();
         _capsLockPendingCts = cts;
@@ -578,11 +587,11 @@ public sealed class InputEngine : IDisposable
 
                 if (TsfIpcServer.Shared.TryGetActiveTsfMsgHwnd(out IntPtr currentTsfMsgHwnd))
                 {
-                    DispatchTsfTrigger(currentTsfMsgHwnd, TransformAction.Convert);
+                    DispatchTsfTrigger(currentTsfMsgHwnd, TransformAction.Convert, triggerTimestamp);
                 }
                 else if (!tsfMode)
                 {
-                    _ = TriggerTransformAsync(TransformAction.Convert);
+                    _ = TriggerTransformAsync(TransformAction.Convert, triggerTimestamp: triggerTimestamp);
                 }
             });
         });
@@ -678,8 +687,11 @@ public sealed class InputEngine : IDisposable
         bool fromAutoTrigger = false,
         string? overrideBufferText = null,
         char? trailingBoundaryChar = null,
-        bool trailingEnter = false)
+        bool trailingEnter = false,
+        long? triggerTimestamp = null)
     {
+        var timing = new ClientTransformTiming(triggerTimestamp ?? Stopwatch.GetTimestamp());
+        long inputRevision = _inputRevision;
         CancelAutoPauseTimer();
         CancelInFlight();
         _activeSession = null;
@@ -741,7 +753,8 @@ public sealed class InputEngine : IDisposable
 
         try
         {
-            var result = await HostClient.Shared.StreamTransformAsync(
+            var appCategory = await Task.Run(() => WindowsAppCategory.ForWindow(targetWindow), token);
+            var result = await HostClient.Shared.StreamTimedTransformAsync(
                 grabbedText,
                 action,
                 config,
@@ -751,7 +764,10 @@ public sealed class InputEngine : IDisposable
                     var primary = partials.FirstOrDefault() ?? "";
                     ShowLoading?.Invoke(action, primary, caretRect);
                 },
-                token);
+                token,
+                clientTag: "win-hook",
+                appCategory: appCategory,
+                timing: timing);
 
             if (token.IsCancellationRequested || _inFlightCts != cts) return;
 
@@ -770,10 +786,17 @@ public sealed class InputEngine : IDisposable
 
             var primaryResult = finalCandidates[0];
 
-            await TextInjector.ReplaceTextAsync(
+            var insertionTimestamp = await TextInjector.ReplaceTextAsync(
                 backspacesToDelete: fromSelection ? 0 : grabbedText.Length,
                 newText: primaryResult,
                 replaceSelection: fromSelection);
+
+            if (insertionTimestamp is long timestamp && _inputRevision == inputRevision &&
+                Win32Api.GetForegroundWindow() == targetWindow && !string.IsNullOrWhiteSpace(result.RequestId) &&
+                timing.Complete(timestamp) is { } sample)
+            {
+                _ = Task.Run(() => HostClient.Shared.SendTimingAsync(config, result.RequestId, sample));
+            }
 
             if (trailingEnter)
             {
