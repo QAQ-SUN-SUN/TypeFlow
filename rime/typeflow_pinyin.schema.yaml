@@ -1,0 +1,132 @@
+# Rime schema
+# encoding: utf-8
+#
+# TypeFlow 统一全拼方案（基于雾凇拼音 rime_ice + melt_eng 中英混输 + 本地 n-gram + 跨端个人同步词库）
+
+schema:
+  schema_id: typeflow_pinyin
+  name: TypeFlow 全拼
+  version: "1.0.0"
+  author:
+    - TypeFlow
+  description: |
+    TypeFlow 四端统一本地全拼方案：
+    - 离线 <10ms 出字（基于雾凇拼音词库 rime_ice + 本地 n-gram 整句模型）
+    - 原生中英混输（melt_eng），减少频繁切换中英文输入法
+    - 内置常见盲打错拼容错与简拼支持
+    - 自动挂载跨端同步个人词库（typeflow_user.dict.yaml）
+  dependencies:
+    - melt_eng
+
+switches:
+  - name: ascii_mode
+    states: [ 中, En ]
+  - name: ascii_punct
+    states: [ 。，, ., ]
+  - name: full_shape
+    states: [ 半角, 全角 ]
+
+engine:
+  processors:
+    - ascii_composer
+    - recognizer
+    - key_binder
+    - speller
+    - punctuator
+    - selector
+    - navigator
+    - express_editor
+  segmentors:
+    - ascii_segmentor
+    - matcher
+    - abc_segmentor
+    - punct_segmentor
+    - fallback_segmentor
+  translators:
+    - punct_translator
+    - script_translator
+    - table_translator@melt_eng
+    - table_translator@typeflow_user
+  filters:
+    - uniquifier
+
+speller:
+  alphabet: zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA
+  initials: zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA
+  delimiter: " '"
+  algebra:
+    # 兼容 v/u 互换（如 lv -> lu）
+    - derive/^([nl])ve$/$1ue/
+    - derive/^([jqxy])u/$1v/
+    # 简拼（声母缩写）
+    - abbrev/^([a-z]).+$/$1/
+    - abbrev/^([zcs]h).+$/$1/
+    # 常见盲打顺手错拼纠错
+    - derive/([aeiou])ng$/$1gn/
+    - derive/([dtngkhrzcs])o(u|ng)$/$1o/
+    - derive/ong$/on/
+    - derive/ao$/oa/
+    - derive/([iu])a(o|ng?)$/a$1$2/
+    - derive/([a-z])ing$/$1ign/
+    - derive/([a-z])ian$/$1ain/
+    - derive/([a-z])uan$/$1aun/
+    - derive/([a-z])ang$/$1agn/
+    # 常见前后鼻音/平翘舌轻度模糊容错（可在 typeflow_pinyin.custom.yaml 中关闭）
+    - derive/^([zcs])h/$1/
+    - derive/^([zcs])([^h])/$1h$2/
+    - derive/([aei])n$/$1ng/
+    - derive/([aei])ng$/$1n/
+
+# 主翻译器：雾凇拼音词库 + 本地 n-gram 整句模型
+translator:
+  dictionary: rime_ice
+  prism: typeflow_pinyin
+  enable_user_dict: true
+  enable_sentence: true
+  enable_completion: true
+  contextual_suggestions: true
+  max_homophones: 7
+  max_homographs: 7
+  initial_quality: 1.2
+
+# 本地 n-gram 整句模型（需在 Rime 共享/用户目录放置 wanxiang-lts-zh-hans.gram）
+grammar:
+  language: wanxiang-lts-zh-hans
+  collocation_max_length: 5
+  collocation_min_length: 2
+  collocation_penalty: -12
+  non_collocation_penalty: -12
+  weak_collocation_penalty: -24
+  rear_penalty: -18
+
+# 中英混输翻译器（免切换直接打英文单词与开发术语）
+melt_eng:
+  dictionary: melt_eng
+  enable_sentence: false
+  enable_user_dict: false
+  initial_quality: 1.1
+  comment_format:
+    - xform/.*//
+
+# TypeFlow 跨端同步个人词库（由宿主端从主机 /v1/lexicon/sync?format=rime 拉取更新）
+typeflow_user:
+  dictionary: typeflow_user
+  enable_sentence: false
+  enable_completion: true
+  enable_user_dict: false
+  initial_quality: 2.0
+
+punctuator:
+  import_preset: default
+
+key_binder:
+  import_preset: default
+  bindings:
+    - { when: paging, accept: minus, send: Page_Up }
+    - { when: has_menu, accept: equal, send: Page_Down }
+
+recognizer:
+  import_preset: default
+  patterns:
+    email: "^[A-Za-z][-_.0-9A-Za-z]*@.*$"
+    url: "^(www[.]|https?:|ftp[.:]|mailto:|file:).*$|^[a-z]+[.].+$"

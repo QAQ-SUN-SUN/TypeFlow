@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+import lexicon_sync
 import typeflow_server as srv
 import transform_log
 import user_memory
@@ -918,6 +919,227 @@ class TypeFlowServerTests(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
                 state.close()
+
+    def test_lexicon_sync_incremental_tombstones_and_rime_export(self) -> None:
+        self.assertEqual(lexicon_sync.format_rime_pinyin("hajimi", "哈基米"), "ha ji mi")
+        self.assertEqual(lexicon_sync.format_rime_pinyin("ha ji mi", "哈基米"), "ha ji mi")
+        self.assertEqual(lexicon_sync.format_rime_pinyin("", "TypeFlow"), "typeflow")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text(
+                json.dumps({
+                    "access_token": "lextok",
+                    "active_profile_id": "mock",
+                    "profiles": [{"id": "mock", "provider": "openai", "base_url": "http://127.0.0.1:9999/v1", "model": "m"}],
+                }),
+                encoding="utf-8",
+            )
+            state = srv.ServerState(cfg_path, pinyin_completer=lambda t: "")
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(state))
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            auth = {"Authorization": "Bearer lextok", "Content-Type": "application/json"}
+            try:
+                # 1. Device A pushes 2 terms
+                push_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/lexicon/sync",
+                    data=json.dumps({
+                        "device_id": "win-desktop",
+                        "base_version": 0,
+                        "upserts": [
+                            {"term": "哈基米", "pinyin": "hajimi", "weight": 300, "source": "user_commit"},
+                            {"term": "TypeFlow", "pinyin": "typeflow", "weight": 500, "source": "pinned"},
+                        ],
+                    }).encode("utf-8"),
+                    headers=auth,
+                    method="POST",
+                )
+                with urllib.request.urlopen(push_req) as r:
+                    p1 = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(p1["ok"])
+                self.assertEqual(p1["applied_upserts"], 2)
+                v1 = p1["version"]
+                self.assertGreaterEqual(v1, 2)
+
+                # 2. Device B pulls full snapshot
+                pull_full = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/lexicon/sync?since=0",
+                    headers={"Authorization": "Bearer lextok"},
+                )
+                with urllib.request.urlopen(pull_full) as r:
+                    snap = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(snap["full_sync"])
+                self.assertEqual(snap["version"], v1)
+                terms = {e["term"]: e for e in snap["entries"]}
+                self.assertEqual(terms["哈基米"]["pinyin"], "ha ji mi")
+                self.assertEqual(terms["TypeFlow"]["pinyin"], "typeflow")
+                hajimi_id = terms["哈基米"]["id"]
+
+                # 3. Export Rime dictionary format
+                rime_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/lexicon/sync?format=rime",
+                    headers={"Authorization": "Bearer lextok"},
+                )
+                with urllib.request.urlopen(rime_req) as r:
+                    self.assertEqual(r.headers.get("X-TypeFlow-Lexicon-Version"), str(v1))
+                    yaml_body = r.read().decode("utf-8")
+                self.assertIn("name: typeflow_user", yaml_body)
+                self.assertIn("哈基米\tha ji mi\t300", yaml_body)
+                self.assertIn("TypeFlow\ttypeflow\t500", yaml_body)
+
+                # 4. Delete entry via settings endpoint -> tombstone propagates on incremental pull
+                del_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/lexicon/entries/{hajimi_id}",
+                    headers={"Authorization": "Bearer lextok"},
+                    method="DELETE",
+                )
+                with urllib.request.urlopen(del_req) as r:
+                    del_res = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(del_res["ok"])
+
+                pull_inc = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/lexicon/sync?since={v1}",
+                    headers={"Authorization": "Bearer lextok"},
+                )
+                with urllib.request.urlopen(pull_inc) as r:
+                    delta = json.loads(r.read().decode("utf-8"))
+                self.assertFalse(delta["full_sync"])
+                self.assertIn(hajimi_id, delta["deleted_ids"])
+                self.assertIn("哈基米", delta["deleted_terms"])
+
+                # 5. Stale offline device upsert older than tombstone must not resurrect deleted term
+                stale_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/lexicon/sync",
+                    data=json.dumps({
+                        "device_id": "offline-iphone",
+                        "base_version": v1,
+                        "upserts": [
+                            {"term": "哈基米", "pinyin": "hajimi", "weight": 300, "updated_at": 1},
+                        ],
+                    }).encode("utf-8"),
+                    headers=auth,
+                    method="POST",
+                )
+                with urllib.request.urlopen(stale_req) as r:
+                    stale_res = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(stale_res["applied_upserts"], 0)
+                self.assertIn("哈基米", stale_res["changes_since_base"]["deleted_terms"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                state.close()
+
+    def test_auto_learning_promotes_to_synced_lexicon_and_deletable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text(
+                json.dumps({
+                    "access_token": "",
+                    "memory": {"enabled": True, "auto_sync_enabled": True, "auto_sync_min_hits": 2},
+                    "active_profile_id": "mock",
+                    "profiles": [{"id": "mock", "provider": "openai", "base_url": "http://127.0.0.1:9999/v1", "model": "m"}],
+                }),
+                encoding="utf-8",
+            )
+            state = srv.ServerState(cfg_path, pinyin_completer=lambda t: "")
+            try:
+                fb = {
+                    "outcome": "accepted_other",
+                    "original": "hajimi",
+                    "rejected": "哈吉米",
+                    "accepted": "哈基米",
+                    "ts": 1700000001,
+                }
+                # First hit: learned in user_memory, not yet auto-synced (min_hits=2)
+                state.memory.learn_from_feedback(fb)
+                self.assertEqual(state.lexicon.list_entries()["count"], 0)
+
+                # Second hit: auto-promoted into cross-device synced lexicon
+                state.memory.learn_from_feedback({**fb, "ts": 1700000002})
+                listed = state.lexicon.list_entries()
+                self.assertEqual(listed["count"], 1)
+                entry = listed["entries"][0]
+                self.assertEqual(entry["term"], "哈基米")
+                self.assertEqual(entry["pinyin"], "ha ji mi")
+                self.assertEqual(entry["source"], "ai_learned")
+
+                # Can be deleted cleanly
+                deleted = state.lexicon.delete_entry(entry["id"])
+                self.assertIsNotNone(deleted)
+                self.assertEqual(state.lexicon.list_entries()["count"], 0)
+            finally:
+                state.close()
+
+    def test_upstream_keepalive_pool_reuses_connection_and_retries_stale(self) -> None:
+        from http.server import HTTPServer
+
+        request_count = {"n": 0}
+        close_after_second = {"enabled": False}
+
+        class KeepAliveSSEHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length > 0:
+                    self.rfile.read(length)
+                request_count["n"] += 1
+                payload = (
+                    f'data: {{"choices":[{{"delta":{{"content":"ok-{request_count["n"]}"}}}}]}}\n\n'
+                    "data: [DONE]\n\n"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(payload)
+                self.wfile.flush()
+                if close_after_second["enabled"] and request_count["n"] == 2:
+                    self.close_connection = True
+
+        upstream_srv = HTTPServer(("127.0.0.1", 0), KeepAliveSSEHandler)
+        uport = upstream_srv.server_address[1]
+        t = threading.Thread(target=upstream_srv.serve_forever, daemon=True)
+        t.start()
+
+        pool = srv.UpstreamConnectionPool(max_per_host=2, idle_ttl=30.0)
+        profile = {
+            "id": "local-ka",
+            "provider": "openai",
+            "base_url": f"http://127.0.0.1:{uport}/v1",
+            "model": "test-model",
+            "proxy": "direct",
+        }
+        try:
+            req1 = srv.build_upstream_request(profile, "sys", "hi")
+            out1 = "".join(srv._stream_upstream_via_pool(req1, "openai", 5, pool=pool))
+            self.assertEqual(out1, "ok-1")
+            self.assertEqual(pool.created_count, 1)
+            self.assertEqual(pool.reused_count, 0)
+
+            close_after_second["enabled"] = True
+            req2 = srv.build_upstream_request(profile, "sys", "hi2")
+            out2 = "".join(srv._stream_upstream_via_pool(req2, "openai", 5, pool=pool))
+            self.assertEqual(out2, "ok-2")
+            self.assertEqual(pool.created_count, 1)
+            self.assertEqual(pool.reused_count, 1)
+
+            time.sleep(0.05)
+
+            req3 = srv.build_upstream_request(profile, "sys", "hi3")
+            out3 = "".join(srv._stream_upstream_via_pool(req3, "openai", 5, pool=pool))
+            self.assertEqual(out3, "ok-3")
+            self.assertEqual(pool.retry_count, 1)
+        finally:
+            pool.close_all()
+            upstream_srv.shutdown()
+            upstream_srv.server_close()
 
 
 if __name__ == "__main__":
