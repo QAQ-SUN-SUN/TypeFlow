@@ -1072,6 +1072,140 @@ class TypeFlowServerTests(unittest.TestCase):
             finally:
                 state.close()
 
+    def test_memory_to_lexicon_bridge_http_and_rime_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text(
+                json.dumps({
+                    "access_token": "bridgetok",
+                    "memory": {
+                        "enabled": True,
+                        "auto_complete_pinyin": True,
+                        "auto_sync_enabled": True,
+                        "auto_sync_min_hits": 2,
+                    },
+                    "active_profile_id": "mock",
+                    "profiles": [{"id": "mock", "provider": "openai", "base_url": "http://127.0.0.1:9999/v1", "model": "m"}],
+                }),
+                encoding="utf-8",
+            )
+            completed_events = {
+                "绷不住": threading.Event(),
+                "星彩": threading.Event(),
+            }
+
+            def fake_completer(term: str) -> str:
+                mapping = {
+                    "绷不住": "bengbuzhu",
+                    "星彩": "xingcai",
+                }
+                if term in completed_events:
+                    completed_events[term].set()
+                return mapping.get(term, "")
+
+            state = srv.ServerState(cfg_path, pinyin_completer=fake_completer)
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(state))
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            auth_json = {"Authorization": "Bearer bridgetok", "Content-Type": "application/json"}
+            auth_only = {"Authorization": "Bearer bridgetok"}
+
+            def get_rime_dict() -> str:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/lexicon/sync?format=rime",
+                    headers=auth_only,
+                )
+                with urllib.request.urlopen(req) as r:
+                    return r.read().decode("utf-8")
+
+            try:
+                # 1. POST /v1/memory (pinned with explicit pinyin) -> synced to lexicon + Rime export
+                req_pin1 = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/memory",
+                    data=json.dumps({"term": "哈基米", "pinyin": "hajimi", "note": "常用词"}).encode("utf-8"),
+                    headers=auth_json,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_pin1) as r:
+                    self.assertEqual(r.status, 201)
+                rime_1 = get_rime_dict()
+                self.assertIn("哈基米\tha ji mi\t500", rime_1)
+
+                # 2. POST /v1/memory (pinned without pinyin) -> async completion updates lexicon + Rime export
+                req_pin2 = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/memory",
+                    data=json.dumps({"term": "绷不住", "note": "无拼音自动补全"}).encode("utf-8"),
+                    headers=auth_json,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_pin2) as r:
+                    self.assertEqual(r.status, 201)
+                self.assertTrue(completed_events["绷不住"].wait(timeout=2.0))
+                for _ in range(30):
+                    if "绷不住\tbeng bu zhu\t500" in get_rime_dict():
+                        break
+                    threading.Event().wait(0.02)
+                self.assertIn("绷不住\tbeng bu zhu\t500", get_rime_dict())
+
+                # 3. POST /v1/feedback (accepted_other) -> hits=1 not synced yet, hits=2 auto-synced to lexicon
+                fb_payload = {
+                    "request_id": "tf_bridge_1",
+                    "outcome": "accepted_other",
+                    "selected_index": 1,
+                    "original": "lanmeiwei",
+                    "rejected": "蓝莓味",
+                    "accepted": "蓝梅味",
+                }
+                for idx in range(2):
+                    req_fb = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/v1/feedback",
+                        data=json.dumps({**fb_payload, "request_id": f"tf_bridge_{idx}"}).encode("utf-8"),
+                        headers=auth_json,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_fb) as r:
+                        self.assertTrue(json.loads(r.read().decode("utf-8"))["ok"])
+                    state.logger.flush()
+                    if idx == 0:
+                        self.assertNotIn("蓝梅味", get_rime_dict())
+
+                entries = {e["term"]: e for e in state.lexicon.list_entries()["entries"]}
+                self.assertIn("蓝梅味", entries)
+                self.assertEqual(entries["蓝梅味"]["source"], "ai_learned")
+                self.assertIn("蓝梅味\tlan mei wei\t200", get_rime_dict())
+
+                # 4. Promote learned -> pinned (also triggers async pinyin completion if learned had no pinyin)
+                state.memory.learn_from_feedback({
+                    "outcome": "accepted_other",
+                    "original": "",
+                    "rejected": "大肥猫",
+                    "accepted": "星彩猫",
+                    "ts": 1700000010,
+                })
+                learned_list = state.memory.get_all()["learned"]
+                target_learned = [x for x in learned_list if x["term"] == "星彩"][0]
+                req_prom = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/memory",
+                    data=json.dumps({"promote_id": target_learned["id"]}).encode("utf-8"),
+                    headers=auth_json,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_prom) as r:
+                    self.assertEqual(r.status, 200)
+                self.assertTrue(completed_events["星彩"].wait(timeout=2.0))
+                for _ in range(30):
+                    if "星彩\txing cai\t500" in get_rime_dict():
+                        break
+                    threading.Event().wait(0.02)
+                self.assertIn("星彩\txing cai\t500", get_rime_dict())
+                entries2 = {e["term"]: e for e in state.lexicon.list_entries()["entries"]}
+                self.assertEqual(entries2["星彩"]["source"], "pinned")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                state.close()
+
     def test_upstream_keepalive_pool_reuses_connection_and_retries_stale(self) -> None:
         from http.server import HTTPServer
 
