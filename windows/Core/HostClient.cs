@@ -42,6 +42,7 @@ public sealed class HostClient
     {
         var handler = new SocketsHttpHandler
         {
+            UseProxy = false,
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
             ConnectTimeout = TimeSpan.FromSeconds(8)
         };
