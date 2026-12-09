@@ -11,6 +11,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import typeflow_server as srv
+import transform_log
 
 
 class TypeFlowServerTests(unittest.TestCase):
@@ -201,6 +202,200 @@ class TypeFlowServerTests(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+                state.close()
+
+    def test_quality_flags_detection(self):
+        opts = {"suppress_trailing_period": True, "protected_terms": ["Python"]}
+        # Clean conversion
+        self.assertEqual(
+            transform_log.evaluate_quality_flags("convert", "nihaoshijie", "你好世界", ["你好世界"], opts),
+            [],
+        )
+        # Format violation (list prefix + trailing period)
+        flags_fmt = transform_log.evaluate_quality_flags("convert", "nihao", "1. 你好。", ["你好"], opts)
+        self.assertIn("format_violation", flags_fmt)
+        # Unconverted pinyin
+        flags_py = transform_log.evaluate_quality_flags("convert", "jintianhajimi", "今天hajimi", ["今天hajimi"], opts)
+        self.assertIn("unconverted_pinyin", flags_py)
+        # Protected term should not trigger unconverted_pinyin
+        flags_ok = transform_log.evaluate_quality_flags("convert", "python", "Python", ["Python"], opts)
+        self.assertNotIn("unconverted_pinyin", flags_ok)
+        # Length anomaly (truncation & bloat)
+        flags_trunc = transform_log.evaluate_quality_flags("convert", "womxianzaiquchifan", "我", ["我"], opts)
+        self.assertIn("length_anomaly", flags_trunc)
+        flags_bloat = transform_log.evaluate_quality_flags("convert", "nihaoa", "你" * 30, ["你" * 30], opts)
+        self.assertIn("length_anomaly", flags_bloat)
+
+    def test_logging_feedback_stats_logs_and_chinese_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            # Directory with Chinese characters and spaces
+            cfg_dir = Path(td) / "主机 配置 目录"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            cfg_path = cfg_dir / "config.json"
+            cfg_path.write_text(json.dumps({
+                "host": "127.0.0.1",
+                "port": 0,
+                "access_token": "tok123",
+                "active_profile_id": "p1",
+                "profiles": [
+                    {"id": "p1", "name": "Fast", "provider": "openai", "base_url": "https://x", "api_key": "k", "model": "m1"},
+                ],
+            }), encoding="utf-8")
+
+            state = srv.ServerState(cfg_path)
+            responses = iter([
+                "你好世界",
+                "今天哈吉米\n今天哈基米",
+                "1. 错位结果。",
+                "取消测试",
+            ])
+
+            def fake_streamer(profile, sys_prompt, text):
+                yield next(responses)
+
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(state, upstream_streamer=fake_streamer))
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            headers = {"Authorization": "Bearer tok123", "Content-Type": "application/json"}
+
+            def do_transform(text: str) -> dict:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/transform",
+                    data=json.dumps({"text": text, "action": "convert", "client": "win-tsf"}).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                done_evt = {}
+                with urllib.request.urlopen(req) as r:
+                    for raw in r:
+                        line = raw.decode("utf-8").strip()
+                        if line.startswith("data:"):
+                            evt = json.loads(line[5:].strip())
+                            if evt.get("type") == "done":
+                                done_evt = evt
+                return done_evt
+
+            def do_feedback(req_id: str, outcome: str, idx: int = 0) -> None:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/feedback",
+                    data=json.dumps({"request_id": req_id, "outcome": outcome, "selected_index": idx}).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req) as r:
+                    body = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(body["ok"])
+
+            try:
+                # Auth check on new endpoints
+                for ep in ("/v1/stats", "/v1/logs"):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(f"http://127.0.0.1:{port}{ep}")
+                    self.assertEqual(ctx.exception.code, 401)
+
+                d1 = do_transform("nihao")
+                d2 = do_transform("jintianhajimiyouzaimoyu")
+                d3 = do_transform("cuoweijieguo")
+                d4 = do_transform("quxiaoceshi")
+
+                for d in (d1, d2, d3, d4):
+                    self.assertTrue(d.get("request_id", "").startswith("tf_"))
+
+                do_feedback(d1["request_id"], "accepted_first", 0)
+                do_feedback(d2["request_id"], "accepted_other", 1)
+                do_feedback(d3["request_id"], "reverted", 0)
+                do_feedback(d4["request_id"], "cancelled", 0)
+                state.logger.flush()
+
+                # Stats check: decided = 3 (1 first, 1 other, 1 reverted; cancelled excluded)
+                req_stats = urllib.request.Request(f"http://127.0.0.1:{port}/v1/stats?days=7", headers={"Authorization": "Bearer tok123"})
+                with urllib.request.urlopen(req_stats) as r:
+                    stats = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(stats["total_transforms"], 4)
+                self.assertEqual(stats["total_decided"], 3)
+                self.assertAlmostEqual(stats["top1_accuracy"], round(1 / 3, 4))
+                self.assertAlmostEqual(stats["topk_accuracy"], round(2 / 3, 4))
+                self.assertAlmostEqual(stats["revert_rate"], round(1 / 3, 4))
+                self.assertEqual(stats["quality_flagged_count"], 1)
+                self.assertIn("p1", stats["by_profile"])
+                self.assertIn("short_1_8", stats["by_length_bucket"])
+                self.assertIn("long_21_plus", stats["by_length_bucket"])
+
+                # Logs check (only_failed=true should return d2 and d3)
+                req_logs = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/logs?limit=10&only_failed=true",
+                    headers={"Authorization": "Bearer tok123"},
+                )
+                with urllib.request.urlopen(req_logs) as r:
+                    logs_data = json.loads(r.read().decode("utf-8"))
+                failed_ids = {item["request_id"] for item in logs_data["logs"]}
+                self.assertEqual(failed_ids, {d2["request_id"], d3["request_id"]})
+
+                # DELETE /v1/logs clears records
+                req_del = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/logs",
+                    headers={"Authorization": "Bearer tok123"},
+                    method="DELETE",
+                )
+                with urllib.request.urlopen(req_del) as r:
+                    self.assertTrue(json.loads(r.read().decode("utf-8"))["ok"])
+
+                req_logs2 = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/logs?limit=10",
+                    headers={"Authorization": "Bearer tok123"},
+                )
+                with urllib.request.urlopen(req_logs2) as r:
+                    self.assertEqual(json.loads(r.read().decode("utf-8"))["count"], 0)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                state.close()
+
+    def test_transform_isolated_from_log_io_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            # Create a regular file named "logs" so mkdir("logs") raises FileExistsError/OSError
+            (Path(td) / "logs").write_text("blocker", encoding="utf-8")
+            cfg_path.write_text(json.dumps({
+                "host": "127.0.0.1",
+                "port": 0,
+                "access_token": "",
+                "active_profile_id": "p1",
+                "profiles": [
+                    {"id": "p1", "name": "Mock", "provider": "openai", "base_url": "https://x", "api_key": "k", "model": "m"},
+                ],
+            }), encoding="utf-8")
+
+            state = srv.ServerState(cfg_path)
+            httpd = ThreadingHTTPServer(
+                ("127.0.0.1", 0),
+                srv.make_handler(state, upstream_streamer=lambda p, s, t: iter(["正常输出"])),
+            )
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/transform",
+                    data=json.dumps({"text": "zhengchangshuchu", "action": "convert"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                events = []
+                with urllib.request.urlopen(req) as r:
+                    for raw in r:
+                        line = raw.decode("utf-8").strip()
+                        if line.startswith("data:"):
+                            events.append(json.loads(line[5:].strip()))
+                done = [e for e in events if e.get("type") == "done"]
+                self.assertEqual(len(done), 1)
+                self.assertEqual(done[0]["candidates"], ["正常输出"])
+                state.logger.flush()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                state.close()
 
 
 if __name__ == "__main__":

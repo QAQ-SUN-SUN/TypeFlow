@@ -4,6 +4,8 @@ build/
 dist/
 *.xcodeproj/
 server/config.json
+server/user_memory.json
+server/logs/
 windows/bin/
 windows/obj/
 windows/dist/
