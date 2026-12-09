@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 import threading
 import time
 import urllib.error
@@ -112,9 +114,12 @@ class UpdateManager:
         self,
         config: Optional[Dict[str, Any]] = None,
         http_get_json: Optional[Callable[[str, Dict[str, str], float], Any]] = None,
+        update_runner: Optional[Callable[[List[str]], None]] = None,
     ) -> None:
         self._lock = threading.Lock()
         self._http_get_json = http_get_json or _default_http_get_json
+        self._update_runner = update_runner
+        self._last_trigger_ts: float = 0.0
         self._cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._config: Dict[str, Any] = {}
         self.update_config(config or {})
@@ -130,6 +135,9 @@ class UpdateManager:
                 "manifest_url": str(updates_cfg.get("manifest_url", "")).strip(),
                 "github_token": str(updates_cfg.get("github_token", "")).strip(),
                 "ios_altstore_source": str(updates_cfg.get("ios_altstore_source", "")).strip(),
+                "allow_remote_trigger": bool(updates_cfg.get("allow_remote_trigger", True)),
+                "systemd_unit": str(updates_cfg.get("systemd_unit", "typeflow-auto-update.service")).strip()
+                or "typeflow-auto-update.service",
             }
             self._cache.clear()
 
@@ -321,6 +329,48 @@ class UpdateManager:
         content_len = int(resp.headers.get("Content-Length") or 0)
         content_type = resp.headers.get("Content-Type") or "application/octet-stream"
         return resp, content_len, content_type
+
+    def trigger_self_update(self, reason: str = "") -> Dict[str, Any]:
+        """异步触发主机自身的 systemd 自动更新单元（不阻塞当前 HTTP 请求，带 10 秒防抖）。"""
+        now = time.time()
+        with self._lock:
+            if not self._config.get("allow_remote_trigger", True):
+                raise PermissionError("主机已禁用远程触发自动更新 (updates.allow_remote_trigger=false)")
+            if now - self._last_trigger_ts < 10.0:
+                return {
+                    "ok": True,
+                    "triggered": False,
+                    "throttled": True,
+                    "message": "更新任务刚刚已触发，请稍候",
+                    "server_version": SERVER_VERSION,
+                }
+            unit = self._config.get("systemd_unit", "typeflow-auto-update.service")
+            self._last_trigger_ts = now
+            self._cache.clear()
+
+        if self._update_runner is not None:
+            cmd = ["systemctl", "start", "--no-block", unit]
+            self._update_runner(cmd)
+        else:
+            systemctl_bin = shutil.which("systemctl")
+            if not systemctl_bin:
+                raise RuntimeError("当前系统未检测到 systemctl，无法异步触发 systemd 更新单元")
+            cmd = [systemctl_bin, "start", "--no-block", unit]
+            subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+        return {
+            "ok": True,
+            "triggered": True,
+            "throttled": False,
+            "unit": unit,
+            "reason": str(reason or "").strip()[:120],
+            "server_version": SERVER_VERSION,
+        }
 
     def _has_github_token(self) -> bool:
         with self._lock:
