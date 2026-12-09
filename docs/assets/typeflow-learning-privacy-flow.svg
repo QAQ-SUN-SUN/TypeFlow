@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 760" width="960" height="760" role="img" aria-label="TypeFlow 打字全过程自动学习与本地隐私脱敏架构图">
+  <defs>
+    <style>
+      .bg { fill: #121213; }
+      .card { fill: #1b1b1d; stroke: #333338; stroke-width: 1.2; }
+      .card-hi { fill: #202024; stroke: #404048; stroke-width: 1.25; }
+      .card-sec { fill: #1f191b; stroke: #6e3640; stroke-width: 1.3; }
+      .title-lg { fill: #f5f5f7; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; font-size: 19px; font-weight: 700; text-anchor: middle; }
+      .title-md { fill: #f5f5f7; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; font-size: 15.5px; font-weight: 700; text-anchor: middle; }
+      .title-sm { fill: #f5f5f7; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; font-size: 14px; font-weight: 700; text-anchor: middle; }
+      .sub { fill: #9c9ca6; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; font-size: 12.2px; font-weight: 400; text-anchor: middle; }
+      .tag-ok { fill: #6ee7b7; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; font-size: 11.5px; font-weight: 600; text-anchor: middle; }
+      .tag-sec { fill: #fda4af; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; font-size: 11.5px; font-weight: 600; text-anchor: middle; }
+      .tag-info { fill: #93c5fd; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; font-size: 11.5px; font-weight: 600; text-anchor: middle; }
+      .line { fill: none; stroke: #7c7c86; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="960" height="760" rx="16"/>
+
+  <!-- Level 1: Typing Signals -->
+  <rect class="card" x="36" y="24" width="888" height="82" rx="12"/>
+  <text class="title-md" x="480" y="54">日常打字行为信号（macOS / Windows / iOS / Android 本地内存采集 · 0 阻塞）</text>
+  <text class="sub" x="480" y="80">选词上屏（commit: da → 打） · 上下文词对（主机 → 地址） · 回删重打（retype: zhujidizhu → zhujidizhi） · AI 纠错（ai_fix）</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <path class="line" d="M 480 106 L 480 134 M 475 128 L 480 134 L 485 128"/>
+
+  <!-- Level 2: Local Privacy Redaction Gate -->
+  <rect class="card-sec" x="36" y="140" width="888" height="106" rx="12"/>
+  <text class="title-md" x="480" y="172">端侧强制前置：本地隐私脱敏网关（Local Privacy Redaction Gate）</text>
+  <text class="sub" x="480" y="198">Secure Input / 密码框 / 银行与密码管理器硬熔断  ·  验证码 / 银行卡 / 身份证 / 手机号 / 密钥 Token / 高熵密码 / 家庭门牌地址</text>
+  <text class="tag-sec" x="480" y="224">● 命中即在本地直接打码或整条静默丢弃，绝不传输至服务端</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <path class="line" d="M 480 246 L 480 274 M 475 268 L 480 274 L 485 268"/>
+
+  <!-- Level 3: VPS Learning Engine -->
+  <rect class="card-hi" x="36" y="280" width="888" height="114" rx="12"/>
+  <text class="title-lg" x="480" y="314">VPS 后台自动学习引擎（server/learning_engine.py · 纯 Python 3 零依赖）</text>
+  <text class="sub" x="480" y="340">服务端二次脱敏兜底 · 选词频次指数衰减评分 · 个人上下文 Bigram 搭配统计 · QWERTY 物理邻键 + 回删错拼模式归纳</text>
+  <text class="sub" x="480" y="360">防学歪护栏：最小命中阈值 · 时间衰减淘汰 · 容量上限 · 随时可查可删</text>
+  <text class="tag-ok" x="480" y="382">● 后台异步聚合，生成带单调递增版本号的 3 份轻量个人资产</text>
+
+  <!-- Arrow 3 -> 4 (1-to-3 branch) -->
+  <path class="line" d="M 480 394 L 480 420"/>
+  <path class="line" d="M 180 420 L 780 420"/>
+  <path class="line" d="M 180 420 L 180 446 M 175 440 L 180 446 L 185 440"/>
+  <path class="line" d="M 480 420 L 480 446 M 475 440 L 480 446 L 485 440"/>
+  <path class="line" d="M 780 420 L 780 446 M 775 440 L 780 446 L 785 440"/>
+
+  <!-- Level 4: 3 Syncable Personal Assets -->
+  <rect class="card" x="36" y="452" width="288" height="118" rx="12"/>
+  <text class="title-sm" x="180" y="484">个人词频与错拼直出词典</text>
+  <text class="sub" x="180" y="508">typeflow_user.dict.yaml</text>
+  <text class="sub" x="180" y="528">da → 打 提权 · 专有名词 · 高频错拼直出</text>
+  <text class="tag-info" x="180" y="554">● Rime 原生热部署</text>
+
+  <rect class="card" x="336" y="452" width="288" height="118" rx="12"/>
+  <text class="title-sm" x="480" y="484">个人上下文联想重排表</text>
+  <text class="sub" x="480" y="508">typeflow_context.json</text>
+  <text class="sub" x="480" y="528">prev_word → next_word 个人语感权重</text>
+  <text class="tag-info" x="480" y="554">● 客户端 &lt;1 ms 实时重排</text>
+
+  <rect class="card" x="636" y="452" width="288" height="118" rx="12"/>
+  <text class="title-sm" x="780" y="484">个人手滑容错补丁</text>
+  <text class="sub" x="780" y="508">typeflow_typo.custom.yaml</text>
+  <text class="sub" x="780" y="528">高频邻键/倒置模式（如 zhi ↔ zhu）</text>
+  <text class="tag-info" x="780" y="554">● 动态 speller/algebra</text>
+
+  <!-- Arrow 4 -> 5 (3-to-1 convergence) -->
+  <path class="line" d="M 180 570 L 180 596 M 480 570 L 480 596 M 780 570 L 780 596"/>
+  <path class="line" d="M 180 596 L 780 596"/>
+  <path class="line" d="M 480 596 L 480 624 M 475 618 L 480 624 L 485 618"/>
+
+  <!-- Level 5: Cross-Device Sync -->
+  <rect class="card-hi" x="36" y="630" width="888" height="102" rx="12"/>
+  <text class="title-md" x="480" y="662">全端增量同步与本地实时生效（GET /v1/learning/bundle?since=version）</text>
+  <text class="sub" x="480" y="688">macOS · Windows · iOS · Android 定时增量拉取 · 空闲期静默热更新 · 软删除 Tombstone 避免多端冲突</text>
+  <text class="tag-ok" x="480" y="712">● 任一设备学会的新习惯，数分钟内全端自动同步生效</text>
+</svg>
