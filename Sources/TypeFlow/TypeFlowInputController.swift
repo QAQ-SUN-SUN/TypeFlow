@@ -46,6 +46,13 @@ public final class TypeFlowInputController: IMKInputController {
     private var abandonedPreeditTime: TimeInterval = 0
     private var pendingSelectedRank: Int = 1
 
+    // Trim-commit ("以词定字") tracking: e.g., commit "词语" then Backspace "语" -> learn ci -> "词"
+    private var recentCommitText: String = ""
+    private var recentCommitCode: String = ""
+    private var recentCommitPrevText: String = ""
+    private var recentCommitTime: TimeInterval = 0
+    private var recentCommitDeletedChars: Int = 0
+
     // Double-tap Right Shift detection
     private var rightShiftDownAlone = false
     private var lastRightShiftTapTime: TimeInterval = 0
@@ -230,6 +237,20 @@ public final class TypeFlowInputController: IMKInputController {
             if LocalPrivacyRedactor.isSecureInputActive() || LocalPrivacyRedactor.isSensitiveApp(bundleID: bundleID) {
                 lastCommittedWord = ""
                 abandonedPreeditCode = ""
+                clearRecentTrimCommit()
+            }
+
+            // Track Backspace-trim right after committing a multi-char word (when not composing)
+            if !wasComposingInRime && event.keyCode == 51 && flags.isEmpty {
+                let now = ProcessInfo.processInfo.systemUptime
+                if recentCommitText.count >= 2 && (now - recentCommitTime) <= 3.5 {
+                    recentCommitDeletedChars += 1
+                    recentCommitTime = now
+                } else {
+                    clearRecentTrimCommit()
+                }
+            } else if !wasComposingInRime && recentCommitDeletedChars > 0 {
+                flushPendingTrimCommit(bundleID: bundleID)
             }
 
             rimeSessionID = RimeEngine.shared.ensureSession(rimeSessionID)
@@ -332,7 +353,17 @@ public final class TypeFlowInputController: IMKInputController {
                 lastCommittedWord = ""
                 abandonedPreeditCode = ""
             } else {
+                flushPendingTrimCommit(bundleID: bundleID)
                 lastCommittedWord = committed
+                if committed.count >= 2 && committed.count <= 4 && !codeUsed.isEmpty {
+                    recentCommitText = committed
+                    recentCommitCode = codeUsed
+                    recentCommitPrevText = prevUsed
+                    recentCommitTime = now
+                    recentCommitDeletedChars = 0
+                } else {
+                    clearRecentTrimCommit()
+                }
                 Task { @MainActor in
                     if !codeUsed.isEmpty {
                         HostSyncClient.shared.recordCommit(
@@ -418,6 +449,40 @@ public final class TypeFlowInputController: IMKInputController {
         }
 
         return result.handled
+    }
+
+    private func clearRecentTrimCommit() {
+        recentCommitText = ""
+        recentCommitCode = ""
+        recentCommitPrevText = ""
+        recentCommitTime = 0
+        recentCommitDeletedChars = 0
+    }
+
+    private func flushPendingTrimCommit(bundleID: String?) {
+        defer { clearRecentTrimCommit() }
+        guard recentCommitDeletedChars > 0,
+              recentCommitText.count >= 2,
+              recentCommitDeletedChars < recentCommitText.count else {
+            return
+        }
+        let keptCount = recentCommitText.count - recentCommitDeletedChars
+        let keptText = String(recentCommitText.prefix(keptCount))
+        let origCode = recentCommitCode
+        let origText = recentCommitText
+        let delCount = recentCommitDeletedChars
+        let prev = recentCommitPrevText
+        lastCommittedWord = keptText
+        Task { @MainActor in
+            HostSyncClient.shared.recordTrimCommit(
+                originalCode: origCode,
+                originalText: origText,
+                keptText: keptText,
+                deletedCount: delCount,
+                prevText: prev,
+                bundleID: bundleID
+            )
+        }
     }
 
     private func refreshComposingHUD(client: IMKTextInput & NSObjectProtocol) {

@@ -142,6 +142,89 @@ public final class HostSyncClient: ObservableObject {
         enqueueLearningEvent(ev)
     }
 
+    /// Captures "commit multi-char word then Backspace-trim suffix" (e.g., 词语 -> delete 语 -> 词).
+    public func recordTrimCommit(
+        originalCode: String,
+        originalText: String,
+        keptText: String,
+        deletedCount: Int,
+        prevText: String,
+        bundleID: String?
+    ) {
+        if LocalPrivacyRedactor.shouldDropEvent(
+            fields: [originalCode, originalText, keptText, prevText],
+            contextHint: prevText,
+            bundleID: bundleID
+        ) {
+            return
+        }
+        if let keptCode = Self.inferPrefixPinyin(fullCode: originalCode, totalChars: originalText.count, keptChars: keptText.count) {
+            LocalCandidateReranker.shared.recordLocalCommit(
+                code: keptCode,
+                text: keptText,
+                rank: 2,
+                prevText: prevText
+            )
+        }
+        let ev: [String: Any] = [
+            "type": "trim_commit",
+            "ts": Int(Date().timeIntervalSince1970),
+            "device": "macos-\(Host.current().localizedName ?? "mac")",
+            "original_code": originalCode,
+            "original_text": originalText,
+            "kept_text": keptText,
+            "deleted_count": deletedCount
+        ]
+        enqueueLearningEvent(ev)
+    }
+
+    private static let pinyinInitials: [String] = ["zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x", "r", "z", "c", "s", "y", "w"]
+    private static let pinyinFinals: Set<String> = [
+        "a", "o", "e", "i", "u", "v", "ai", "ei", "ui", "ao", "ou", "iu", "ie", "ve", "ue", "er",
+        "an", "en", "in", "un", "vn", "ang", "eng", "ing", "ong",
+        "ia", "iao", "ian", "iang", "iong", "ua", "uo", "uai", "uan", "uang", "van"
+    ]
+
+    private static func inferPrefixPinyin(fullCode: String, totalChars: Int, keptChars: Int) -> String? {
+        guard totalChars > keptChars, keptChars > 0 else { return nil }
+        let clean = fullCode.lowercased().filter { $0 >= "a" && $0 <= "z" }
+        guard !clean.isEmpty else { return nil }
+
+        // Greedy syllable segmentation
+        var syllables: [String] = []
+        var idx = clean.startIndex
+        while idx < clean.endIndex {
+            let rem = String(clean[idx...])
+            var matched: String? = nil
+            // Try longest valid syllable (max 6 chars)
+            let maxLen = min(6, rem.count)
+            for len in stride(from: maxLen, through: 1, by: -1) {
+                let candidate = String(rem.prefix(len))
+                if isValidSyllable(candidate) {
+                    matched = candidate
+                    break
+                }
+            }
+            if let m = matched {
+                syllables.append(m)
+                idx = clean.index(idx, offsetBy: m.count)
+            } else {
+                return nil
+            }
+        }
+        guard syllables.count == totalChars else { return nil }
+        return syllables.prefix(keptChars).joined()
+    }
+
+    private static func isValidSyllable(_ s: String) -> Bool {
+        if pinyinFinals.contains(s) { return true }
+        for ini in pinyinInitials where s.hasPrefix(ini) {
+            let fin = String(s.dropFirst(ini.count))
+            if pinyinFinals.contains(fin) { return true }
+        }
+        return false
+    }
+
     private func enqueueLearningEvent(_ event: [String: Any]) {
         if pendingEvents.count >= maxPendingEvents {
             pendingEvents.removeFirst(pendingEvents.count - maxPendingEvents + 1)
