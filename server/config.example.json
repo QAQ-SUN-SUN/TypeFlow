@@ -12,7 +12,9 @@
     "enabled": true,
     "min_hits_to_inject": 1,
     "max_inject_items": 8,
-    "auto_complete_pinyin": true
+    "auto_complete_pinyin": true,
+    "auto_sync_enabled": true,
+    "auto_sync_min_hits": 2
   },
   "updates": {
     "enabled": true,

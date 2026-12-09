@@ -1,0 +1,13 @@
+# Rime dictionary
+# encoding: utf-8
+#
+# TypeFlow 跨设备个人同步词库（自动生成模板）
+# 客户端会通过主机接口 GET /v1/lexicon/sync?format=rime 增量/全量刷新本文件并触发重新部署。
+---
+name: typeflow_user
+version: "0"
+sort: by_weight
+use_preset_vocabulary: false
+...
+# 格式：词条<TAB>空格分隔全拼<TAB>权重
+TypeFlow	typeflow	1000

@@ -1,0 +1,30 @@
+# TypeFlow 四端统一 Rime 全局配置（Windows / macOS / iOS / Android 共用）
+# 挂载方式：将本目录内容同步至各端 Rime user_data_dir，并配合雾凇拼音 (rime-ice) 与本地 n-gram 模型使用。
+patch:
+  schema_list:
+    - schema: typeflow_pinyin
+
+  menu:
+    page_size: 5
+
+  # 减少频繁切输入法：Shift 键轻按上屏当前英文编码并切英文态，长按正常输入大写
+  ascii_composer:
+    good_old_caps_lock: true
+    switch_key:
+      Shift_L: commit_code
+      Shift_R: noop
+      Control_L: noop
+      Control_R: noop
+      Caps_Lock: clear
+      Eisu_toggle: clear
+
+  switcher:
+    caption: "〔TypeFlow 方案切换〕"
+    hotkeys:
+      - F4
+      - Control+grave
+    save_options:
+      - full_shape
+      - ascii_punct
+      - traditionalization
+      - emoji

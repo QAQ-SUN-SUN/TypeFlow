@@ -120,10 +120,12 @@ class UserMemoryStore:
         data_dir: Path,
         config_getter: Callable[[], Dict[str, Any]],
         pinyin_completer: Optional[Callable[[str], str]] = None,
+        on_auto_sync: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self._data_dir = Path(data_dir)
         self._config_getter = config_getter
         self._pinyin_completer = pinyin_completer
+        self._on_auto_sync = on_auto_sync
         self._lock = threading.Lock()
         self._data: Dict[str, List[Dict[str, Any]]] = {"pinned": [], "learned": []}
         self._load_locked()
@@ -149,6 +151,8 @@ class UserMemoryStore:
             "min_hits_to_inject": max(1, int(raw.get("min_hits_to_inject", 1))),
             "max_inject_items": max(1, min(8, int(raw.get("max_inject_items", 8)))),
             "auto_complete_pinyin": bool(raw.get("auto_complete_pinyin", True)),
+            "auto_sync_enabled": bool(raw.get("auto_sync_enabled", True)),
+            "auto_sync_min_hits": max(1, int(raw.get("auto_sync_min_hits", 2))),
         }
 
     def _load_locked(self) -> None:
@@ -284,19 +288,22 @@ class UserMemoryStore:
             self._save_locked()
             return dict(pinned)
 
-    def delete_entry(self, entry_id: str) -> bool:
+    def pop_entry(self, entry_id: str) -> Optional[Dict[str, Any]]:
         target_id = (entry_id or "").strip()
         if not target_id:
-            return False
+            return None
         with self._lock:
             for bucket in ("pinned", "learned"):
                 items = self._data[bucket]
                 for idx, item in enumerate(items):
                     if item.get("id") == target_id:
-                        items.pop(idx)
+                        removed = dict(items.pop(idx))
                         self._save_locked()
-                        return True
-        return False
+                        return removed
+        return None
+
+    def delete_entry(self, entry_id: str) -> bool:
+        return self.pop_entry(entry_id) is not None
 
     def learn_from_feedback(self, feedback: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Process accepted_other feedback with word-level diff extraction."""
@@ -341,6 +348,16 @@ class UserMemoryStore:
                     self._data["learned"].append(new_item)
                     updated.append(dict(new_item))
             self._save_locked()
+
+        cfg = self._memory_cfg()
+        if self._on_auto_sync is not None and cfg.get("auto_sync_enabled", True):
+            min_sync_hits = int(cfg.get("auto_sync_min_hits", 2))
+            for item in updated:
+                if int(item.get("hits", 0)) >= min_sync_hits:
+                    try:
+                        self._on_auto_sync(item)
+                    except Exception as e:
+                        sys.stderr.write(f"[TypeFlowHost] Warning: auto-sync callback failed: {e}\n")
 
         return updated
 

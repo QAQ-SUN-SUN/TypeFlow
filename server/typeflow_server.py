@@ -13,23 +13,28 @@ TypeFlow Host Server — 统一主机模型中转服务（零第三方依赖，P
 from __future__ import annotations
 
 import argparse
+import collections
+import http.client
 import json
 import os
 import re
 import shutil
+import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, Generator, List, Optional, Tuple
 
 _SERVER_DIR = str(Path(__file__).resolve().parent)
 if _SERVER_DIR not in sys.path:
     sys.path.insert(0, _SERVER_DIR)
 
+import lexicon_sync
 import transform_log
 import update_manager
 import user_memory
@@ -381,6 +386,180 @@ def build_upstream_opener(profile: Dict[str, Any]) -> urllib.request.OpenerDirec
     )
 
 
+class UpstreamConnectionPool:
+    """Thread-safe HTTP/HTTPS Keep-Alive connection pool for upstream LLM calls (stdlib only)."""
+
+    def __init__(self, max_per_host: int = 4, idle_ttl: float = 55.0) -> None:
+        self._max_per_host = max(1, int(max_per_host))
+        self._idle_ttl = max(5.0, float(idle_ttl))
+        self._lock = threading.Lock()
+        self._pools: Dict[Tuple[str, str, int], Deque[Tuple[http.client.HTTPConnection, float]]] = {}
+        self._ssl_ctx = ssl.create_default_context()
+        self.created_count = 0
+        self.reused_count = 0
+        self.retry_count = 0
+
+    def _create_conn(self, scheme: str, host: str, port: int, timeout: int) -> http.client.HTTPConnection:
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_ctx)
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def acquire(self, scheme: str, host: str, port: int, timeout: int) -> Tuple[http.client.HTTPConnection, bool]:
+        key = (scheme, host, port)
+        now = time.monotonic()
+        with self._lock:
+            dq = self._pools.get(key)
+            while dq:
+                conn, ts = dq.pop()
+                if now - ts <= self._idle_ttl and conn.sock is not None:
+                    self.reused_count += 1
+                    try:
+                        conn.timeout = timeout
+                        conn.sock.settimeout(timeout)
+                    except OSError:
+                        pass
+                    return conn, True
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self.created_count += 1
+        return self._create_conn(scheme, host, port, timeout), False
+
+    def release(self, scheme: str, host: str, port: int, conn: http.client.HTTPConnection) -> None:
+        key = (scheme, host, port)
+        now = time.monotonic()
+        with self._lock:
+            dq = self._pools.setdefault(key, collections.deque())
+            if len(dq) >= self._max_per_host:
+                old_conn, _ = dq.popleft()
+                try:
+                    old_conn.close()
+                except Exception:
+                    pass
+            dq.append((conn, now))
+
+    def close_all(self) -> None:
+        with self._lock:
+            for dq in self._pools.values():
+                while dq:
+                    conn, _ = dq.popleft()
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            self._pools.clear()
+
+
+_UPSTREAM_POOL = UpstreamConnectionPool()
+
+
+def _should_use_pooled_direct(profile: Dict[str, Any], url: str) -> bool:
+    mode = normalize_proxy_mode(profile)
+    if mode == "custom":
+        return False
+    if mode == "direct":
+        return True
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    proxies = urllib.request.getproxies()
+    if not proxies or scheme not in proxies:
+        return True
+    if host and urllib.request.proxy_bypass(host):
+        return True
+    return False
+
+
+def _stream_upstream_via_pool(
+    req: urllib.request.Request,
+    provider: str,
+    timeout: int,
+    pool: UpstreamConnectionPool = _UPSTREAM_POOL,
+) -> Generator[str, None, None]:
+    parsed = urllib.parse.urlsplit(req.full_url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname
+    if not host or scheme not in ("http", "https"):
+        raise UpstreamError(400, f"无效的上游地址: {req.full_url}")
+    port = parsed.port or (443 if scheme == "https" else 80)
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+
+    headers = dict(req.header_items())
+    headers["Connection"] = "keep-alive"
+    body = req.data if isinstance(req.data, (bytes, bytearray)) else b""
+
+    conn: Optional[http.client.HTTPConnection] = None
+    resp: Optional[http.client.HTTPResponse] = None
+    reused = False
+
+    for attempt in range(2):
+        conn, reused = pool.acquire(scheme, host, port, timeout)
+        try:
+            conn.request(req.get_method(), target, body=body, headers=headers)
+            resp = conn.getresponse()
+            break
+        except (
+            http.client.RemoteDisconnected,
+            http.client.BadStatusLine,
+            http.client.CannotSendRequest,
+            BrokenPipeError,
+            ConnectionResetError,
+            OSError,
+        ) as e:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = None
+            if reused and attempt == 0:
+                pool.retry_count += 1
+                continue
+            raise UpstreamError(502, f"无法连接上游模型: {e}") from e
+
+    assert conn is not None and resp is not None
+    reusable = False
+    try:
+        if resp.status >= 400:
+            err_raw = resp.read()
+            err_body = err_raw.decode("utf-8", errors="ignore")[:240]
+            reusable = not resp.will_close
+            raise UpstreamError(resp.status, f"上游模型错误 (HTTP {resp.status}): {err_body}")
+
+        hit_done = False
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == "[DONE]":
+                if payload == "[DONE]":
+                    hit_done = True
+                    break
+                continue
+            delta = _extract_delta(payload, provider)
+            if delta:
+                yield delta
+
+        if hit_done:
+            # Drain any trailing chunked-encoding terminator so the connection stays clean for reuse
+            try:
+                resp.read()
+            except Exception:
+                pass
+        reusable = not resp.will_close and getattr(resp, "isclosed", lambda: True)()
+    finally:
+        if reusable:
+            pool.release(scheme, host, port, conn)
+        else:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def stream_upstream(
     profile: Dict[str, Any],
     system_prompt: str,
@@ -389,6 +568,10 @@ def stream_upstream(
 ) -> Generator[str, None, None]:
     provider = str(profile.get("provider", "openai")).lower()
     req = build_upstream_request(profile, system_prompt, user_text)
+    if _should_use_pooled_direct(profile, req.full_url):
+        yield from _stream_upstream_via_pool(req, provider, timeout)
+        return
+
     opener = build_upstream_opener(profile)
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -421,12 +604,15 @@ class ServerState:
         self.config: Dict[str, Any] = {}
         self.data_dir: Path = self.config_path.parent
         self.memory: Optional[user_memory.UserMemoryStore] = None
+        self.lexicon: Optional[lexicon_sync.LexiconSyncStore] = None
         self.logger: Optional[transform_log.TransformLogger] = None
         self.reload()
+        self.lexicon = lexicon_sync.LexiconSyncStore(data_dir=self.data_dir)
         self.memory = user_memory.UserMemoryStore(
             data_dir=self.data_dir,
             config_getter=lambda: self.config,
             pinyin_completer=pinyin_completer or self._complete_pinyin_with_active_profile,
+            on_auto_sync=self._on_memory_auto_sync,
         )
         self.logger = transform_log.TransformLogger(
             data_dir=self.data_dir,
@@ -434,6 +620,26 @@ class ServerState:
             on_feedback=self.memory.learn_from_feedback,
         )
         self.updater = update_manager.UpdateManager(config=self.config)
+
+    def _on_memory_auto_sync(self, learned_item: Dict[str, Any]) -> None:
+        if self.lexicon is None:
+            return
+        term = str(learned_item.get("term", "") or "").strip()
+        if not term:
+            return
+        pinyin = str(learned_item.get("pinyin", "") or "").strip()
+        hits = max(1, int(learned_item.get("hits", 1)))
+        wrong = str(learned_item.get("wrong", "") or "").strip()
+        note = f"自动学习（曾误写为 {wrong}）" if wrong else "自动学习"
+        weight = min(1000, 100 + hits * 50)
+        self.lexicon.upsert_entry(
+            term=term,
+            pinyin=pinyin,
+            weight=weight,
+            source="ai_learned",
+            note=note,
+            device_id="host-auto-learn",
+        )
 
     def _complete_pinyin_with_active_profile(self, term: str) -> str:
         try:
@@ -470,6 +676,8 @@ class ServerState:
         self.data_dir = self._resolve_data_dir()
         if self.memory is not None:
             self.memory.update_data_dir(self.data_dir)
+        if self.lexicon is not None:
+            self.lexicon.update_data_dir(self.data_dir)
         if self.logger is not None:
             self.logger.update_data_dir(self.data_dir)
         if getattr(self, "updater", None) is not None:
@@ -593,6 +801,43 @@ def make_handler(
                 self._send_json(200, data)
                 return
 
+            if path == "/v1/lexicon/sync":
+                if state.lexicon is None:
+                    self._send_json(500, {"error": "跨端词库同步未初始化"})
+                    return
+                fmt = str((query.get("format") or ["json"])[0]).strip().lower()
+                if fmt == "rime":
+                    ver, yaml_text = state.lexicon.export_rime_dict()
+                    raw = yaml_text.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("X-TypeFlow-Lexicon-Version", str(ver))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if fmt != "json":
+                    self._send_json(400, {"error": f"不支持的导出格式: {fmt}"})
+                    return
+                raw_since = (query.get("since") or ["0"])[0]
+                try:
+                    since = int(raw_since)
+                except ValueError:
+                    self._send_json(400, {"error": "since 必须为整数"})
+                    return
+                self._send_json(200, state.lexicon.pull(since=since))
+                return
+
+            if path == "/v1/lexicon/entries":
+                if state.lexicon is None:
+                    self._send_json(500, {"error": "跨端词库同步未初始化"})
+                    return
+                raw_inc = str((query.get("include_deleted") or ["false"])[0]).strip().lower()
+                include_deleted = raw_inc in ("1", "true", "yes")
+                self._send_json(200, state.lexicon.list_entries(include_deleted=include_deleted))
+                return
+
             if path == "/v1/updates/check":
                 platform = (query.get("platform") or ["server"])[0]
                 current_version = (query.get("current_version") or [""])[0]
@@ -675,11 +920,28 @@ def make_handler(
                 if not entry_id:
                     self._send_json(400, {"error": "缺少词条 id"})
                     return
-                deleted = state.memory.delete_entry(entry_id) if state.memory else False
-                if not deleted:
+                removed = state.memory.pop_entry(entry_id) if state.memory else None
+                if removed is None:
                     self._send_json(404, {"error": f"未找到词条: {entry_id}"})
                     return
+                if state.lexicon is not None and removed.get("term"):
+                    state.lexicon.delete_entry(str(removed["term"]), device_id="host-memory")
                 self._send_json(200, {"ok": True, "deleted_id": entry_id})
+                return
+
+            if path.startswith("/v1/lexicon/entries/"):
+                if state.lexicon is None:
+                    self._send_json(500, {"error": "跨端词库同步未初始化"})
+                    return
+                entry_id = urllib.parse.unquote(path[len("/v1/lexicon/entries/"):]).strip()
+                if not entry_id:
+                    self._send_json(400, {"error": "缺少词条 id"})
+                    return
+                deleted = state.lexicon.delete_entry(entry_id, device_id="host-settings")
+                if deleted is None:
+                    self._send_json(404, {"error": f"未找到同步词条: {entry_id}"})
+                    return
+                self._send_json(200, {"ok": True, "deleted": deleted})
                 return
 
             self._send_json(404, {"error": f"未知路径: {path}"})
@@ -732,7 +994,39 @@ def make_handler(
                 self._handle_memory_post(req_json)
                 return
 
+            if path == "/v1/lexicon/sync":
+                self._handle_lexicon_sync_post(req_json)
+                return
+
             self._send_json(404, {"error": f"未知路径: {path}"})
+
+        def _handle_lexicon_sync_post(self, req_json: Dict[str, Any]) -> None:
+            if state.lexicon is None:
+                self._send_json(500, {"error": "跨端词库同步未初始化"})
+                return
+            device_id = str(req_json.get("device_id", "") or self.headers.get("X-TypeFlow-Client", "") or "unknown").strip()
+            raw_base = req_json.get("base_version", 0)
+            try:
+                base_version = int(raw_base)
+            except (TypeError, ValueError):
+                self._send_json(400, {"error": "base_version 必须为整数"})
+                return
+            upserts = req_json.get("upserts", [])
+            deletes = req_json.get("deletes", [])
+            if not isinstance(upserts, list) or not isinstance(deletes, list):
+                self._send_json(400, {"error": "upserts 与 deletes 必须为数组"})
+                return
+            try:
+                result = state.lexicon.push(
+                    device_id=device_id,
+                    base_version=base_version,
+                    upserts=upserts,
+                    deletes=deletes,
+                )
+            except ValueError as e:
+                self._send_json(400, {"error": str(e)})
+                return
+            self._send_json(200, result)
 
         def _handle_memory_post(self, req_json: Dict[str, Any]) -> None:
             if state.memory is None:
@@ -752,6 +1046,15 @@ def make_handler(
                 if item is None:
                     self._send_json(404, {"error": f"未找到可转正的自动学习词条: {promote_id}"})
                     return
+                if state.lexicon is not None:
+                    state.lexicon.upsert_entry(
+                        term=str(item.get("term", "")),
+                        pinyin=str(item.get("pinyin", "")),
+                        weight=500,
+                        source="pinned",
+                        note=str(item.get("note", "")),
+                        device_id="host-memory",
+                    )
                 self._send_json(200, {"ok": True, "item": item})
                 return
 
@@ -768,6 +1071,15 @@ def make_handler(
             except ValueError as e:
                 self._send_json(400, {"error": str(e)})
                 return
+            if state.lexicon is not None:
+                state.lexicon.upsert_entry(
+                    term=str(item.get("term", "")),
+                    pinyin=str(item.get("pinyin", "")),
+                    weight=500,
+                    source="pinned",
+                    note=str(item.get("note", "")),
+                    device_id="host-memory",
+                )
             self._send_json(201, {"ok": True, "item": item})
 
         def _handle_feedback(self, req_json: Dict[str, Any]) -> None:
