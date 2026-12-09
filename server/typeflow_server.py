@@ -772,12 +772,19 @@ def make_handler(
 
         def _handle_feedback(self, req_json: Dict[str, Any]) -> None:
             request_id = str(req_json.get("request_id", "")).strip()
-            outcome = str(req_json.get("outcome", "")).strip()
+            outcome = str(req_json["outcome"]).strip() if "outcome" in req_json else None
             if not request_id:
                 self._send_json(400, {"error": "缺少 request_id"})
                 return
-            if outcome not in transform_log.VALID_OUTCOMES:
+            if outcome is not None and outcome not in transform_log.VALID_OUTCOMES:
                 self._send_json(400, {"error": f"不支持的 outcome: {outcome}"})
+                return
+            timing = transform_log.parse_client_timing(req_json.get("timing"))
+            if "timing" in req_json and timing is None:
+                self._send_json(400, {"error": "timing 必须包含按时间排序的非负整数 request_sent_ms、first_token_ms 和 committed_ms"})
+                return
+            if outcome is None and timing is None:
+                self._send_json(400, {"error": "缺少 outcome 或 timing"})
                 return
 
             selected_index = req_json.get("selected_index")
@@ -796,6 +803,7 @@ def make_handler(
                 "original": str(req_json.get("original", "") or ""),
                 "rejected": str(req_json.get("rejected", "") or ""),
                 "accepted": str(req_json.get("accepted", "") or ""),
+                "timing": timing,
             }
             if state.logger is not None:
                 state.logger.enqueue_feedback(fb_payload)
@@ -869,7 +877,7 @@ def make_handler(
                         "total_ms": total_ms,
                         "profile_id": profile.get("id", ""),
                     })
-                    if state.logger is not None:
+                    if state.logger is not None and client_name != "win-diagnostics":
                         try:
                             state.logger.enqueue_transform(
                                 request_id=request_id,
@@ -884,6 +892,8 @@ def make_handler(
                                 first_token_ms=first_ms,
                                 total_ms=total_ms,
                                 injected_memory=injected_terms,
+                                model=str(profile.get("model", "")).strip(),
+                                app_category=transform_log.normalize_app_category(req_json.get("app_category")),
                             )
                         except Exception as log_err:
                             sys.stderr.write(f"[TypeFlowHost] Warning: failed to enqueue transform log: {log_err}\n")

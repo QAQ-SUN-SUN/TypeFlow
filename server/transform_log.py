@@ -17,11 +17,20 @@ import sys
 import threading
 import time
 import uuid
-from collections import deque
+from collections import defaultdict, deque
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 VALID_OUTCOMES = frozenset({"accepted_first", "accepted_other", "reverted", "cancelled"})
+APP_CATEGORIES = frozenset({"chat", "document", "code", "browser", "other"})
+_CLIENT_TIMING_FIELDS = ("request_sent_ms", "first_token_ms", "committed_ms")
+_SERVER_LATENCY_FIELDS = ("first_token_ms", "total_ms")
+_CLIENT_LATENCY_SEGMENTS = (
+    "trigger_to_request",
+    "request_to_first_token",
+    "first_token_to_commit",
+    "trigger_to_commit",
+)
 
 _LATIN_RUN_RE = re.compile(r"[A-Za-z]{5,}")
 _FORMAT_LIST_RE = re.compile(r"^\s*(?:[1-4][\.\)、]\s+|-\s+)")
@@ -157,6 +166,31 @@ def _compute_rate(num: int, den: int) -> Optional[float]:
     return round(num / den, 4)
 
 
+def normalize_app_category(value: Any) -> str:
+    category = value.strip().lower() if isinstance(value, str) else ""
+    return category if category in APP_CATEGORIES else "unknown"
+
+
+def parse_client_timing(raw: Any) -> Optional[Dict[str, int]]:
+    if not isinstance(raw, dict):
+        return None
+    values = [raw.get(field) for field in _CLIENT_TIMING_FIELDS]
+    if any(type(value) is not int or value < 0 for value in values):
+        return None
+    if values != sorted(values):
+        return None
+    return dict(zip(_CLIENT_TIMING_FIELDS, values))
+
+
+def _latency_percentiles(samples: List[int]) -> Tuple[Optional[int], Optional[int]]:
+    """Use nearest-rank percentiles, including integer zero-duration samples."""
+    if not samples:
+        return None, None
+    ordered = sorted(samples)
+    count = len(ordered)
+    return ordered[(count + 1) // 2 - 1], ordered[(count * 95 + 99) // 100 - 1]
+
+
 class TransformLogger:
     """Thread-safe, non-blocking JSONL transform logger with retention & stats."""
 
@@ -220,6 +254,8 @@ class TransformLogger:
         first_token_ms: int,
         total_ms: int,
         injected_memory: Optional[List[str]] = None,
+        model: str = "",
+        app_category: str = "unknown",
     ) -> None:
         if not self.is_enabled():
             return
@@ -228,6 +264,8 @@ class TransformLogger:
             "ts": ts,
             "client": client,
             "profile_id": profile_id,
+            "model": model,
+            "app_category": app_category,
             "action": action,
             "input": original_input,
             "raw_output": raw_output,
@@ -243,7 +281,7 @@ class TransformLogger:
             sys.stderr.write("[TypeFlowHost] Warning: transform log queue full, dropping record\n")
 
     def enqueue_feedback(self, feedback: Dict[str, Any]) -> None:
-        if self._on_feedback is not None:
+        if self._on_feedback is not None and feedback.get("outcome") is not None:
             try:
                 self._queue.put_nowait(("feedback_hook", dict(feedback)))
             except queue.Full:
@@ -310,6 +348,8 @@ class TransformLogger:
             "ts": payload["ts"],
             "client": payload.get("client", "unknown"),
             "profile_id": payload.get("profile_id", ""),
+            "model": payload.get("model", ""),
+            "app_category": payload["app_category"],
             "action": payload.get("action", "convert"),
             "input": payload.get("input", ""),
             "candidates": payload.get("candidates", []),
@@ -327,9 +367,12 @@ class TransformLogger:
             "event": "feedback",
             "request_id": payload["request_id"],
             "ts": int(payload.get("ts") or time.time()),
-            "outcome": payload["outcome"],
-            "selected_index": payload.get("selected_index"),
         }
+        if payload.get("outcome") is not None:
+            record["outcome"] = payload["outcome"]
+            record["selected_index"] = payload.get("selected_index")
+        if payload.get("timing") is not None:
+            record["timing"] = payload["timing"]
         self._append_record(record)
 
     def _append_record(self, record: Dict[str, Any]) -> None:
@@ -408,7 +451,7 @@ class TransformLogger:
     def _iter_merged_records(
         self,
         since_ts: Optional[int] = None,
-    ) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    ) -> List[Dict[str, Any]]:
         """Stream JSONL line-by-line and merge feedback records onto transform records."""
         transforms: List[Dict[str, Any]] = []
         by_id: Dict[str, Dict[str, Any]] = {}
@@ -417,7 +460,7 @@ class TransformLogger:
         with self._file_lock:
             path = self.log_path
             if not path.exists():
-                return transforms, feedback_by_id
+                return transforms
             try:
                 with path.open("r", encoding="utf-8", errors="replace") as f:
                     for raw in f:
@@ -434,7 +477,13 @@ class TransformLogger:
                         req_id = obj.get("request_id")
                         if event == "feedback":
                             if isinstance(req_id, str) and req_id:
-                                feedback_by_id[req_id] = obj
+                                feedback = feedback_by_id.setdefault(req_id, {})
+                                if obj.get("outcome") is not None:
+                                    feedback["outcome"] = obj["outcome"]
+                                    feedback["selected_index"] = obj.get("selected_index")
+                                timing = parse_client_timing(obj.get("timing"))
+                                if timing is not None:
+                                    feedback["timing"] = timing
                         else:
                             ts = int(obj.get("ts") or 0)
                             if since_ts is not None and ts < since_ts:
@@ -446,19 +495,18 @@ class TransformLogger:
                                 by_id[req_id] = rec
             except OSError as e:
                 sys.stderr.write(f"[TypeFlowHost] Warning: failed to read transform log: {e}\n")
-                return [], {}
+                return []
 
         for req_id, fb in feedback_by_id.items():
             rec = by_id.get(req_id)
             if rec is not None:
-                rec["outcome"] = fb.get("outcome")
-                rec["selected_index"] = fb.get("selected_index")
+                rec.update(fb)
 
-        return transforms, feedback_by_id
+        return transforms
 
     def get_logs(self, limit: int = 50, only_failed: bool = False) -> List[Dict[str, Any]]:
         limit = max(1, min(500, int(limit)))
-        transforms, _ = self._iter_merged_records(since_ts=None)
+        transforms = self._iter_merged_records(since_ts=None)
         out: List[Dict[str, Any]] = []
         for rec in reversed(transforms):
             if only_failed:
@@ -475,7 +523,7 @@ class TransformLogger:
     def get_stats(self, days: int = 7) -> Dict[str, Any]:
         days = max(1, min(365, int(days)))
         since_ts = int(time.time()) - days * 86400
-        transforms, _ = self._iter_merged_records(since_ts=since_ts)
+        transforms = self._iter_merged_records(since_ts=since_ts)
 
         def new_bucket() -> Dict[str, Any]:
             return {
@@ -486,11 +534,15 @@ class TransformLogger:
                 "cancelled": 0,
                 "pending": 0,
                 "quality_flagged": 0,
-                "sum_first_token_ms": 0,
-                "sum_total_ms": 0,
+                "server_latency": {field: [] for field in _SERVER_LATENCY_FIELDS},
+                "client_timing": {segment: [] for segment in _CLIENT_LATENCY_SEGMENTS},
             }
 
-        def accumulate(b: Dict[str, Any], rec: Dict[str, Any]) -> None:
+        def accumulate(
+            b: Dict[str, Any],
+            rec: Dict[str, Any],
+            client_segments: Dict[str, int],
+        ) -> None:
             b["total"] += 1
             outcome = rec.get("outcome")
             if outcome in VALID_OUTCOMES:
@@ -499,13 +551,17 @@ class TransformLogger:
                 b["pending"] += 1
             if rec.get("quality_flags"):
                 b["quality_flagged"] += 1
-            b["sum_first_token_ms"] += int(rec.get("first_token_ms") or 0)
-            b["sum_total_ms"] += int(rec.get("total_ms") or 0)
+            for field, samples in b["server_latency"].items():
+                value = rec.get(field)
+                if type(value) is int and value >= 0:
+                    samples.append(value)
+            for segment, duration in client_segments.items():
+                b["client_timing"][segment].append(duration)
 
         def finalize(b: Dict[str, Any]) -> Dict[str, Any]:
             total = b["total"]
             decided = b["accepted_first"] + b["accepted_other"] + b["reverted"]
-            return {
+            result = {
                 "total_transforms": total,
                 "accepted_first": b["accepted_first"],
                 "accepted_other": b["accepted_other"],
@@ -518,31 +574,53 @@ class TransformLogger:
                 "revert_rate": _compute_rate(b["reverted"], decided),
                 "quality_flagged_count": b["quality_flagged"],
                 "quality_flag_rate": _compute_rate(b["quality_flagged"], total),
-                "avg_first_token_ms": round(b["sum_first_token_ms"] / total, 1) if total > 0 else None,
-                "avg_total_ms": round(b["sum_total_ms"] / total, 1) if total > 0 else None,
             }
+            for field, samples in b["server_latency"].items():
+                result[f"avg_{field}"] = round(sum(samples) / total, 1) if total > 0 else None
+                result[f"p50_{field}"], result[f"p95_{field}"] = _latency_percentiles(samples)
+            client_timing: Dict[str, Any] = {"sample_count": len(b["client_timing"]["trigger_to_commit"])}
+            for segment, samples in b["client_timing"].items():
+                p50, p95 = _latency_percentiles(samples)
+                client_timing[segment] = {"p50_ms": p50, "p95_ms": p95}
+            result["client_timing"] = client_timing
+            return result
 
         overall = new_bucket()
-        by_profile: Dict[str, Dict[str, Any]] = {}
-        by_length: Dict[str, Dict[str, Any]] = {}
-        by_date: Dict[str, Dict[str, Any]] = {}
+        by_profile = defaultdict(new_bucket)
+        by_length = defaultdict(new_bucket)
+        by_date = defaultdict(new_bucket)
+        by_model = defaultdict(new_bucket)
+        by_app_category = defaultdict(new_bucket)
         flag_counts: Dict[str, int] = {}
 
         for rec in transforms:
-            accumulate(overall, rec)
-
             prof = str(rec.get("profile_id") or "unknown")
-            by_profile.setdefault(prof, new_bucket())
-            accumulate(by_profile[prof], rec)
-
             lb = _length_bucket(str(rec.get("input") or ""))
-            by_length.setdefault(lb, new_bucket())
-            accumulate(by_length[lb], rec)
-
             ts = int(rec.get("ts") or 0)
             day_str = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d") if ts > 0 else "unknown"
-            by_date.setdefault(day_str, new_bucket())
-            accumulate(by_date[day_str], rec)
+            model = str(rec.get("model") or "unknown")
+            app_category = normalize_app_category(rec.get("app_category"))
+            client_segments = {}
+            if timing := rec.get("timing"):
+                sent = timing["request_sent_ms"]
+                first = timing["first_token_ms"]
+                committed = timing["committed_ms"]
+                client_segments = {
+                    "trigger_to_request": sent,
+                    "request_to_first_token": first - sent,
+                    "first_token_to_commit": committed - first,
+                    "trigger_to_commit": committed,
+                }
+            buckets = (
+                overall,
+                by_profile[prof],
+                by_length[lb],
+                by_date[day_str],
+                by_model[model],
+                by_app_category[app_category],
+            )
+            for bucket in buckets:
+                accumulate(bucket, rec, client_segments)
 
             for fl in rec.get("quality_flags") or []:
                 flag_counts[fl] = flag_counts.get(fl, 0) + 1
@@ -553,4 +631,6 @@ class TransformLogger:
         summary["by_profile"] = {k: finalize(v) for k, v in sorted(by_profile.items())}
         summary["by_length_bucket"] = {k: finalize(v) for k, v in sorted(by_length.items())}
         summary["by_date"] = {k: finalize(v) for k, v in sorted(by_date.items())}
+        summary["by_model"] = {k: finalize(v) for k, v in sorted(by_model.items())}
+        summary["by_app_category"] = {k: finalize(v) for k, v in sorted(by_app_category.items())}
         return summary

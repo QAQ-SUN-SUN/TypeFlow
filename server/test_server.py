@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -334,6 +335,7 @@ class TypeFlowServerTests(unittest.TestCase):
                 "今天哈吉米\n今天哈基米",
                 "1. 错位结果。",
                 "取消测试",
+                "网络诊断",
             ])
 
             def fake_streamer(profile, sys_prompt, text):
@@ -345,10 +347,10 @@ class TypeFlowServerTests(unittest.TestCase):
             t.start()
             headers = {"Authorization": "Bearer tok123", "Content-Type": "application/json"}
 
-            def do_transform(text: str) -> dict:
+            def do_transform(text: str, client: str = "win-tsf", **extra) -> dict:
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/v1/transform",
-                    data=json.dumps({"text": text, "action": "convert", "client": "win-tsf"}).encode("utf-8"),
+                    data=json.dumps({"text": text, "action": "convert", "client": client, **extra}).encode("utf-8"),
                     headers=headers,
                     method="POST",
                 )
@@ -362,10 +364,10 @@ class TypeFlowServerTests(unittest.TestCase):
                                 done_evt = evt
                 return done_evt
 
-            def do_feedback(req_id: str, outcome: str, idx: int = 0) -> None:
+            def do_feedback(req_id: str, **fields) -> None:
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/v1/feedback",
-                    data=json.dumps({"request_id": req_id, "outcome": outcome, "selected_index": idx}).encode("utf-8"),
+                    data=json.dumps({"request_id": req_id, **fields}).encode("utf-8"),
                     headers=headers,
                     method="POST",
                 )
@@ -380,18 +382,34 @@ class TypeFlowServerTests(unittest.TestCase):
                         urllib.request.urlopen(f"http://127.0.0.1:{port}{ep}")
                     self.assertEqual(ctx.exception.code, 401)
 
-                d1 = do_transform("nihao")
-                d2 = do_transform("jintianhajimiyouzaimoyu")
-                d3 = do_transform("cuoweijieguo")
+                d1 = do_transform("nihao", app_category="chat")
+                d2 = do_transform("jintianhajimiyouzaimoyu", app_category="document")
+                d3 = do_transform("cuoweijieguo", app_category="example.exe")
                 d4 = do_transform("quxiaoceshi")
+                probe = do_transform("wangluozhenduan", client="win-diagnostics")
 
-                for d in (d1, d2, d3, d4):
+                for d in (d1, d2, d3, d4, probe):
                     self.assertTrue(d.get("request_id", "").startswith("tf_"))
 
-                do_feedback(d1["request_id"], "accepted_first", 0)
-                do_feedback(d2["request_id"], "accepted_other", 1)
-                do_feedback(d3["request_id"], "reverted", 0)
-                do_feedback(d4["request_id"], "cancelled", 0)
+                timing1 = {"request_sent_ms": 15, "first_token_ms": 70, "committed_ms": 100}
+                timing2 = {"request_sent_ms": 0, "first_token_ms": 160, "committed_ms": 205}
+                do_feedback(d1["request_id"], timing=timing1)
+                do_feedback(d1["request_id"], outcome="accepted_first", selected_index=0)
+                do_feedback(d2["request_id"], outcome="accepted_other", selected_index=1)
+                do_feedback(d2["request_id"], timing=timing2)
+                do_feedback(d2["request_id"], timing=timing2)
+                do_feedback(d3["request_id"], outcome="reverted", selected_index=0, timing=timing1)
+                do_feedback(d4["request_id"], outcome="cancelled", selected_index=0)
+                for fields in (
+                    {},
+                    {"timing": {**timing1, "request_sent_ms": True}},
+                    {"timing": {**timing1, "committed_ms": 65}},
+                    {"timing": {"request_sent_ms": 0}},
+                ):
+                    with self.subTest(fields=fields):
+                        with self.assertRaises(urllib.error.HTTPError) as ctx:
+                            do_feedback(d4["request_id"], **fields)
+                        self.assertEqual(ctx.exception.code, 400)
                 state.logger.flush()
 
                 # Stats check: decided = 3 (1 first, 1 other, 1 reverted; cancelled excluded)
@@ -407,6 +425,17 @@ class TypeFlowServerTests(unittest.TestCase):
                 self.assertIn("p1", stats["by_profile"])
                 self.assertIn("short_1_8", stats["by_length_bucket"])
                 self.assertIn("long_21_plus", stats["by_length_bucket"])
+                self.assertEqual(stats["by_model"]["m1"]["total_transforms"], 4)
+                self.assertEqual(stats["by_app_category"]["unknown"]["total_transforms"], 2)
+                self.assertEqual(stats["by_app_category"]["chat"]["accepted_first"], 1)
+                self.assertEqual(stats["by_app_category"]["document"]["accepted_other"], 1)
+                self.assertEqual(stats["client_timing"], {
+                    "sample_count": 3,
+                    "trigger_to_request": {"p50_ms": 15, "p95_ms": 15},
+                    "request_to_first_token": {"p50_ms": 55, "p95_ms": 160},
+                    "first_token_to_commit": {"p50_ms": 30, "p95_ms": 45},
+                    "trigger_to_commit": {"p50_ms": 100, "p95_ms": 205},
+                })
 
                 # Logs check (only_failed=true should return d2 and d3)
                 req_logs = urllib.request.Request(
@@ -417,6 +446,7 @@ class TypeFlowServerTests(unittest.TestCase):
                     logs_data = json.loads(r.read().decode("utf-8"))
                 failed_ids = {item["request_id"] for item in logs_data["logs"]}
                 self.assertEqual(failed_ids, {d2["request_id"], d3["request_id"]})
+                self.assertNotIn("example.exe", state.logger.log_path.read_text(encoding="utf-8"))
 
                 # DELETE /v1/logs clears records
                 req_del = urllib.request.Request(
@@ -437,6 +467,40 @@ class TypeFlowServerTests(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
                 state.close()
+
+    def test_latency_stats_include_historical_transforms_and_timing_only_feedback(self):
+        with tempfile.TemporaryDirectory() as td:
+            on_feedback = mock.Mock()
+            logger = transform_log.TransformLogger(Path(td), dict, on_feedback=on_feedback)
+            self.addCleanup(logger.close)
+            now = int(time.time())
+            records = [
+                {"event": "transform", "ts": now, "request_id": "legacy-0", "first_token_ms": 0, "total_ms": 50},
+                {"event": "transform", "ts": now, "request_id": "legacy-1", "first_token_ms": 110, "total_ms": 220},
+                {"event": "transform", "ts": now, "request_id": "legacy-2", "first_token_ms": 220, "total_ms": 440},
+                {"event": "transform", "ts": now - 8 * 86400, "request_id": "old", "first_token_ms": 999, "total_ms": 999},
+            ]
+            logger.log_path.parent.mkdir()
+            logger.log_path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+            logger.enqueue_feedback({
+                "request_id": "legacy-1",
+                "timing": {"request_sent_ms": 0, "first_token_ms": 300, "committed_ms": 400},
+            })
+            logger.flush()
+
+            stats = logger.get_stats()
+            self.assertEqual(stats["total_transforms"], 3)
+            self.assertEqual(stats["pending"], 3)
+            self.assertEqual(stats["avg_first_token_ms"], 110)
+            self.assertEqual(stats["p50_first_token_ms"], 110)
+            self.assertEqual(stats["p95_first_token_ms"], 220)
+            self.assertEqual(stats["p50_total_ms"], 220)
+            self.assertEqual(stats["p95_total_ms"], 440)
+            self.assertEqual(stats["by_model"]["unknown"]["total_transforms"], 3)
+            self.assertEqual(stats["by_app_category"]["unknown"]["p95_total_ms"], 440)
+            self.assertEqual(stats["client_timing"]["sample_count"], 1)
+            self.assertEqual(stats["client_timing"]["trigger_to_request"]["p50_ms"], 0)
+            on_feedback.assert_not_called()
 
     def test_transform_isolated_from_log_io_failure(self):
         with tempfile.TemporaryDirectory() as td:
