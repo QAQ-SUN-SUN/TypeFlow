@@ -3,6 +3,14 @@ import SwiftUI
 
 public enum CandidateHUDState: Equatable {
     case hidden
+    case composing(
+        preedit: String,
+        candidates: [RimeCandidateItem],
+        highlightedIndex: Int,
+        pageNo: Int,
+        isLastPage: Bool,
+        isAsciiMode: Bool
+    )
     case loading(action: TransformAction, preview: String)
     case ready(action: TransformAction, candidates: [String], selectedIndex: Int, latencyMs: Int?)
     case error(message: String)
@@ -23,6 +31,87 @@ private struct CandidateHUDView: View {
             switch model.state {
             case .hidden:
                 EmptyView()
+
+            case .composing(let preedit, let candidates, let highlightedIndex, let pageNo, let isLastPage, let isAsciiMode):
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        Text(preedit)
+                            .font(.system(size: 13, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 8)
+
+                        Text(isAsciiMode ? "En" : "中")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                Capsule().fill(Color.primary.opacity(0.08))
+                            )
+                    }
+                    .padding(.horizontal, 6)
+
+                    if !candidates.isEmpty {
+                        Divider().opacity(0.35)
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(candidates.enumerated()), id: \.offset) { index, item in
+                                Button {
+                                    model.onSelectCandidate?(index)
+                                } label: {
+                                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                                        Text("\(index + 1)")
+                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(index == highlightedIndex ? Color.white : Color.secondary)
+                                            .frame(width: 16, height: 16)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                    .fill(index == highlightedIndex ? Color.accentColor : Color.primary.opacity(0.08))
+                                            )
+
+                                        Text(item.text)
+                                            .font(.system(size: 13.5, weight: index == highlightedIndex ? .medium : .regular))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+
+                                        if !item.comment.isEmpty {
+                                            Text(item.comment)
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+
+                                        Spacer(minLength: 4)
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(index == highlightedIndex ? Color.accentColor.opacity(0.14) : Color.clear)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        if pageNo > 0 || !isLastPage {
+                            HStack {
+                                Text("第 \(pageNo + 1) 页")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.tertiary)
+                                Spacer()
+                                Text("- / = 翻页")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 6)
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 7)
+                .frame(minWidth: 200, maxWidth: 420, alignment: .leading)
 
             case .loading(let action, let preview):
                 VStack(alignment: .leading, spacing: 6) {

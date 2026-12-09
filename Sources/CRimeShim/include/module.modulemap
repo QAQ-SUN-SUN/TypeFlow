@@ -1,0 +1,4 @@
+module CRimeShim {
+    header "rime_shim.h"
+    export *
+}

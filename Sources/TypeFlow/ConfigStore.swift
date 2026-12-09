@@ -127,8 +127,48 @@ public struct TypeFlowConfig: Codable, Equatable {
     public var candidateAutoHideSeconds: Double
     public var protectedTerms: [String]
 
+    // Stage 2: Local Rime engine + App-Aware Auto-ASCII + Host Sync
+    public var enableLocalRime: Bool
+    public var enableAutoAsciiForDevApps: Bool
+    public var asciiAppBundleIDs: [String]
+    public var useHostServer: Bool
+    public var hostServerURL: String
+    public var hostAccessToken: String
+    public var hostProfileID: String
+    public var enableAutoLexiconSync: Bool
+
     public var activeProfile: ModelProfile {
         profiles.first(where: { $0.id == activeProfileID }) ?? profiles.first ?? ModelProfile.defaults[0]
+    }
+
+    public static var defaultAsciiAppBundleIDs: [String] {
+        [
+            "com.apple.Terminal",
+            "com.googlecode.iterm2",
+            "dev.warp.Warp-Stable",
+            "net.kovidgoyal.kitty",
+            "com.mitchellh.ghostty",
+            "com.github.wez.wezterm",
+            "org.alacritty",
+            "com.microsoft.VSCode",
+            "com.todesktop.230313mzl4w4u92",
+            "com.apple.dt.Xcode",
+            "com.jetbrains."
+        ]
+    }
+
+    public func shouldAutoAscii(bundleID: String?) -> Bool {
+        guard enableAutoAsciiForDevApps, let bid = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines), !bid.isEmpty else {
+            return false
+        }
+        return asciiAppBundleIDs.contains { pattern in
+            let p = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !p.isEmpty else { return false }
+            if p.hasSuffix(".") {
+                return bid.hasPrefix(p)
+            }
+            return bid.caseInsensitiveCompare(p) == .orderedSame
+        }
     }
 
     public static var `default`: TypeFlowConfig {
@@ -147,8 +187,76 @@ public struct TypeFlowConfig: Codable, Equatable {
                 "React", "TypeScript", "JavaScript", "JSON", "YAML", "SQL", "LLM",
                 "Claude", "Gemini", "OpenAI", "macOS", "iOS", "Xcode", "HTTP", "URL",
                 "SSH", "CLI", "MCP", "Bug", "Issue", "Commit", "Branch", "Merge"
-            ]
+            ],
+            enableLocalRime: true,
+            enableAutoAsciiForDevApps: true,
+            asciiAppBundleIDs: defaultAsciiAppBundleIDs,
+            useHostServer: false,
+            hostServerURL: "http://127.0.0.1:8765",
+            hostAccessToken: "",
+            hostProfileID: "",
+            enableAutoLexiconSync: true
         )
+    }
+
+    public init(
+        profiles: [ModelProfile],
+        activeProfileID: UUID,
+        convertHotkey: HotkeyOption,
+        enableDoubleTapRightShift: Bool,
+        suppressTrailingPeriod: Bool,
+        addCJKSpacing: Bool,
+        enableMultiCandidates: Bool,
+        candidateAutoHideSeconds: Double,
+        protectedTerms: [String],
+        enableLocalRime: Bool = true,
+        enableAutoAsciiForDevApps: Bool = true,
+        asciiAppBundleIDs: [String] = TypeFlowConfig.defaultAsciiAppBundleIDs,
+        useHostServer: Bool = false,
+        hostServerURL: String = "http://127.0.0.1:8765",
+        hostAccessToken: String = "",
+        hostProfileID: String = "",
+        enableAutoLexiconSync: Bool = true
+    ) {
+        self.profiles = profiles
+        self.activeProfileID = activeProfileID
+        self.convertHotkey = convertHotkey
+        self.enableDoubleTapRightShift = enableDoubleTapRightShift
+        self.suppressTrailingPeriod = suppressTrailingPeriod
+        self.addCJKSpacing = addCJKSpacing
+        self.enableMultiCandidates = enableMultiCandidates
+        self.candidateAutoHideSeconds = candidateAutoHideSeconds
+        self.protectedTerms = protectedTerms
+        self.enableLocalRime = enableLocalRime
+        self.enableAutoAsciiForDevApps = enableAutoAsciiForDevApps
+        self.asciiAppBundleIDs = asciiAppBundleIDs
+        self.useHostServer = useHostServer
+        self.hostServerURL = hostServerURL
+        self.hostAccessToken = hostAccessToken
+        self.hostProfileID = hostProfileID
+        self.enableAutoLexiconSync = enableAutoLexiconSync
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let def = TypeFlowConfig.default
+        self.profiles = try c.decodeIfPresent([ModelProfile].self, forKey: .profiles) ?? def.profiles
+        self.activeProfileID = try c.decodeIfPresent(UUID.self, forKey: .activeProfileID) ?? self.profiles.first?.id ?? def.activeProfileID
+        self.convertHotkey = try c.decodeIfPresent(HotkeyOption.self, forKey: .convertHotkey) ?? def.convertHotkey
+        self.enableDoubleTapRightShift = try c.decodeIfPresent(Bool.self, forKey: .enableDoubleTapRightShift) ?? def.enableDoubleTapRightShift
+        self.suppressTrailingPeriod = try c.decodeIfPresent(Bool.self, forKey: .suppressTrailingPeriod) ?? def.suppressTrailingPeriod
+        self.addCJKSpacing = try c.decodeIfPresent(Bool.self, forKey: .addCJKSpacing) ?? def.addCJKSpacing
+        self.enableMultiCandidates = try c.decodeIfPresent(Bool.self, forKey: .enableMultiCandidates) ?? def.enableMultiCandidates
+        self.candidateAutoHideSeconds = try c.decodeIfPresent(Double.self, forKey: .candidateAutoHideSeconds) ?? def.candidateAutoHideSeconds
+        self.protectedTerms = try c.decodeIfPresent([String].self, forKey: .protectedTerms) ?? def.protectedTerms
+        self.enableLocalRime = try c.decodeIfPresent(Bool.self, forKey: .enableLocalRime) ?? def.enableLocalRime
+        self.enableAutoAsciiForDevApps = try c.decodeIfPresent(Bool.self, forKey: .enableAutoAsciiForDevApps) ?? def.enableAutoAsciiForDevApps
+        self.asciiAppBundleIDs = try c.decodeIfPresent([String].self, forKey: .asciiAppBundleIDs) ?? def.asciiAppBundleIDs
+        self.useHostServer = try c.decodeIfPresent(Bool.self, forKey: .useHostServer) ?? def.useHostServer
+        self.hostServerURL = try c.decodeIfPresent(String.self, forKey: .hostServerURL) ?? def.hostServerURL
+        self.hostAccessToken = try c.decodeIfPresent(String.self, forKey: .hostAccessToken) ?? def.hostAccessToken
+        self.hostProfileID = try c.decodeIfPresent(String.self, forKey: .hostProfileID) ?? def.hostProfileID
+        self.enableAutoLexiconSync = try c.decodeIfPresent(Bool.self, forKey: .enableAutoLexiconSync) ?? def.enableAutoLexiconSync
     }
 }
 

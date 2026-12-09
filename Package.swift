@@ -10,8 +10,14 @@ let package = Package(
         .executable(name: "TypeFlow", targets: ["TypeFlow"])
     ],
     targets: [
+        .target(
+            name: "CRimeShim",
+            path: "Sources/CRimeShim",
+            publicHeadersPath: "include"
+        ),
         .executableTarget(
             name: "TypeFlow",
+            dependencies: ["CRimeShim"],
             path: "Sources/TypeFlow",
             linkerSettings: [
                 .linkedFramework("AppKit"),

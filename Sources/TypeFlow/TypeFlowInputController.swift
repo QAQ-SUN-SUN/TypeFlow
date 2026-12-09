@@ -1,4 +1,5 @@
 import AppKit
+import CRimeShim
 import InputMethodKit
 
 private struct GrabbedSegment {
@@ -28,12 +29,24 @@ public final class TypeFlowInputController: IMKInputController {
     private var activeSession: ActiveReplacementSession?
     private var inFlightTask: Task<Void, Never>?
 
+    // Local Rime session state (<10ms offline typing)
+    private var rimeSessionID: TFRimeSessionId = 0
+    private var wasComposingInRime = false
+    private var leftShiftDownAlone = false
+
     // Double-tap Right Shift detection
     private var rightShiftDownAlone = false
     private var lastRightShiftTapTime: TimeInterval = 0
     private let doubleTapThreshold: TimeInterval = 0.35
 
     private weak var lastClient: AnyObject?
+
+    deinit {
+        if rimeSessionID != 0 {
+            RimeEngine.shared.destroySession(rimeSessionID)
+            rimeSessionID = 0
+        }
+    }
 
     public override func recognizedEvents(_ sender: Any!) -> Int {
         let mask: NSEvent.EventTypeMask = [.keyDown, .flagsChanged]
@@ -44,16 +57,50 @@ public final class TypeFlowInputController: IMKInputController {
         super.activateServer(sender)
         lastClient = sender as AnyObject
         resetTransientState()
+
+        let config = ConfigStore.shared.config
+        if config.enableLocalRime {
+            rimeSessionID = RimeEngine.shared.ensureSession(rimeSessionID)
+            if rimeSessionID != 0 {
+                let bundleID = (sender as? IMKTextInput)?.bundleIdentifier()
+                let autoAscii = config.shouldAutoAscii(bundleID: bundleID)
+                RimeEngine.shared.setAsciiMode(autoAscii, sessionID: rimeSessionID)
+            }
+        }
+        Task { @MainActor in
+            HostSyncClient.shared.startBackgroundSyncLoop()
+        }
     }
 
     public override func deactivateServer(_ sender: Any!) {
+        if let client = sender as? (IMKTextInput & NSObjectProtocol) {
+            flushRimeCompositionIfNeeded(client: client, commit: false)
+        }
         super.deactivateServer(sender)
         resetTransientState()
     }
 
     public override func commitComposition(_ sender: Any!) {
+        if let client = sender as? (IMKTextInput & NSObjectProtocol) {
+            flushRimeCompositionIfNeeded(client: client, commit: true)
+        }
         super.commitComposition(sender)
         resetTransientState()
+    }
+
+    private func flushRimeCompositionIfNeeded(client: IMKTextInput & NSObjectProtocol, commit: Bool) {
+        guard wasComposingInRime, rimeSessionID != 0 else { return }
+        if commit, let text = RimeEngine.shared.commitComposition(sessionID: rimeSessionID), !text.isEmpty {
+            client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        } else {
+            RimeEngine.shared.clearComposition(sessionID: rimeSessionID)
+            client.setMarkedText(
+                "",
+                selectionRange: NSRange(location: 0, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: 0)
+            )
+        }
+        wasComposingInRime = false
     }
 
     private func resetTransientState() {
@@ -62,6 +109,8 @@ public final class TypeFlowInputController: IMKInputController {
         activeSession = nil
         shadowBuffer = ""
         rightShiftDownAlone = false
+        leftShiftDownAlone = false
+        wasComposingInRime = false
         Task { @MainActor in
             FloatingCandidatePanel.shared.hide()
         }
@@ -83,8 +132,9 @@ public final class TypeFlowInputController: IMKInputController {
             return false
         }
 
-        // Any normal key cancels pending single Right-Shift tap
+        // Any normal key cancels pending single Shift taps
         rightShiftDownAlone = false
+        leftShiftDownAlone = false
 
         // 1. If a request is in flight, Esc cancels it
         if inFlightTask != nil {
@@ -127,17 +177,118 @@ public final class TypeFlowInputController: IMKInputController {
             return true
         }
 
-        // 4. Normal passthrough typing: update ShadowBuffer and return false for zero interference
+        // 4. Local Rime fast path (<10ms offline typing + CN/EN mixed input)
+        if config.enableLocalRime && RimeEngine.shared.isAvailable {
+            rimeSessionID = RimeEngine.shared.ensureSession(rimeSessionID)
+            if rimeSessionID != 0 {
+                let result = RimeEngine.shared.processEvent(event, sessionID: rimeSessionID)
+                if applyRimeKeyResult(result, client: client) {
+                    return true
+                }
+            }
+        }
+
+        // 5. Normal passthrough typing: update ShadowBuffer and return false for zero interference
         updateShadowBuffer(with: event)
         return false
     }
 
+    private func applyRimeKeyResult(_ result: RimeKeyResult, client: IMKTextInput & NSObjectProtocol) -> Bool {
+        if let committed = result.committedText, !committed.isEmpty {
+            client.insertText(committed, replacementRange: NSRange(location: NSNotFound, length: 0))
+            shadowBuffer = ""
+        }
+
+        let snap = result.snapshot
+        if snap.isComposing {
+            wasComposingInRime = true
+            let displayPreedit = snap.preedit.isEmpty ? snap.commitTextPreview : snap.preedit
+            let utf16Len = (displayPreedit as NSString).length
+            client.setMarkedText(
+                displayPreedit,
+                selectionRange: NSRange(location: utf16Len, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: 0)
+            )
+            let rect = caretRect(for: client)
+            Task { @MainActor [weak self, weak client] in
+                let hud = FloatingCandidatePanel.shared
+                hud.model.onSelectCandidate = { idx in
+                    guard let self, let client, self.rimeSessionID != 0 else { return }
+                    let selRes = RimeEngine.shared.selectCandidate(index: idx, sessionID: self.rimeSessionID)
+                    _ = self.applyRimeKeyResult(selRes, client: client)
+                }
+                hud.show(
+                    state: .composing(
+                        preedit: displayPreedit,
+                        candidates: snap.candidates,
+                        highlightedIndex: snap.highlightedIndex,
+                        pageNo: snap.pageNo,
+                        isLastPage: snap.isLastPage,
+                        isAsciiMode: snap.isAsciiMode
+                    ),
+                    near: rect,
+                    autoHideAfter: nil
+                )
+            }
+            return true
+        }
+
+        if wasComposingInRime {
+            wasComposingInRime = false
+            if result.committedText == nil {
+                client.setMarkedText(
+                    "",
+                    selectionRange: NSRange(location: 0, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: 0)
+                )
+            }
+            Task { @MainActor in
+                FloatingCandidatePanel.shared.hide()
+            }
+        }
+
+        return result.handled
+    }
+
     private func handleFlagsChanged(_ event: NSEvent, client: IMKTextInput & NSObjectProtocol) -> Bool {
-        guard ConfigStore.shared.config.enableDoubleTapRightShift else { return false }
+        let config = ConfigStore.shared.config
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+        // KeyCode 56 is Left Shift -> single tap toggles CN/En mode in local Rime (or commits raw code if composing)
+        if event.keyCode == 56 && config.enableLocalRime && RimeEngine.shared.isAvailable {
+            rightShiftDownAlone = false
+            if flags == [.shift] {
+                leftShiftDownAlone = true
+            } else if flags.isEmpty && leftShiftDownAlone {
+                leftShiftDownAlone = false
+                rimeSessionID = RimeEngine.shared.ensureSession(rimeSessionID)
+                if rimeSessionID != 0 {
+                    if wasComposingInRime {
+                        let snap = RimeEngine.shared.snapshot(sessionID: rimeSessionID)
+                        let rawCode = snap.preedit.replacingOccurrences(of: " ", with: "")
+                        RimeEngine.shared.clearComposition(sessionID: rimeSessionID)
+                        wasComposingInRime = false
+                        if !rawCode.isEmpty {
+                            client.insertText(rawCode, replacementRange: NSRange(location: NSNotFound, length: 0))
+                        } else {
+                            client.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+                        }
+                        Task { @MainActor in FloatingCandidatePanel.shared.hide() }
+                    }
+                    let currentAscii = RimeEngine.shared.isAsciiMode(sessionID: rimeSessionID)
+                    RimeEngine.shared.setAsciiMode(!currentAscii, sessionID: rimeSessionID)
+                }
+            } else {
+                leftShiftDownAlone = false
+            }
+            return false
+        }
+
+        guard config.enableDoubleTapRightShift else { return false }
 
         // KeyCode 60 is Right Shift on macOS
         if event.keyCode == 60 {
-            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            leftShiftDownAlone = false
             if flags == [.shift] {
                 rightShiftDownAlone = true
             } else if flags.isEmpty && rightShiftDownAlone {
@@ -154,6 +305,7 @@ public final class TypeFlowInputController: IMKInputController {
             }
         } else {
             rightShiftDownAlone = false
+            leftShiftDownAlone = false
         }
         return false
     }
@@ -243,6 +395,20 @@ public final class TypeFlowInputController: IMKInputController {
     private func triggerTransform(action: TransformAction, client: IMKTextInput & NSObjectProtocol) {
         inFlightTask?.cancel()
         activeSession = nil
+
+        // If user invokes AI Convert while composing in local Rime, rescue the current raw preedit directly!
+        if action == .convert && wasComposingInRime && rimeSessionID != 0 {
+            let snap = RimeEngine.shared.snapshot(sessionID: rimeSessionID)
+            let rawCode = snap.preedit.replacingOccurrences(of: " ", with: "")
+            RimeEngine.shared.clearComposition(sessionID: rimeSessionID)
+            wasComposingInRime = false
+            if !rawCode.isEmpty {
+                client.insertText(rawCode, replacementRange: NSRange(location: NSNotFound, length: 0))
+                shadowBuffer = rawCode
+            } else {
+                client.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+            }
+        }
 
         guard let segment = grabSegment(for: action, client: client) else {
             let rect = caretRect(for: client)
@@ -561,6 +727,23 @@ public final class TypeFlowInputController: IMKInputController {
         let menu = NSMenu(title: "TypeFlow")
         let config = ConfigStore.shared.config
 
+        let rimeStatusTitle = RimeEngine.shared.isAvailable
+            ? "本地引擎：Rime 已就绪 (<10ms)"
+            : "本地引擎：未加载 librime"
+        let rimeHeader = NSMenuItem(title: rimeStatusTitle, action: nil, keyEquivalent: "")
+        rimeHeader.isEnabled = false
+        menu.addItem(rimeHeader)
+
+        let syncItem = NSMenuItem(title: "立即同步跨端词库", action: #selector(syncLexiconFromMenu(_:)), keyEquivalent: "")
+        syncItem.target = self
+        menu.addItem(syncItem)
+
+        let redeployItem = NSMenuItem(title: "重新部署本地 Rime 词库", action: #selector(redeployRimeFromMenu(_:)), keyEquivalent: "")
+        redeployItem.target = self
+        menu.addItem(redeployItem)
+
+        menu.addItem(.separator())
+
         let header = NSMenuItem(title: "当前模型：\(config.activeProfile.name)", action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
@@ -603,6 +786,19 @@ public final class TypeFlowInputController: IMKInputController {
 
     @objc private func toggleSuppressPeriod(_ sender: NSMenuItem) {
         ConfigStore.shared.config.suppressTrailingPeriod.toggle()
+    }
+
+    @objc private func syncLexiconFromMenu(_ sender: Any?) {
+        let cfg = ConfigStore.shared.config
+        Task { @MainActor in
+            await HostSyncClient.shared.syncNow(config: cfg)
+        }
+    }
+
+    @objc private func redeployRimeFromMenu(_ sender: Any?) {
+        Task.detached(priority: .utility) {
+            _ = RimeEngine.shared.redeploy()
+        }
     }
 
     @objc private func openPreferences(_ sender: Any?) {
