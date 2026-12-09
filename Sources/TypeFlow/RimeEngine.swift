@@ -1,0 +1,395 @@
+import AppKit
+import CRimeShim
+import Foundation
+
+public struct RimeCandidateItem: Equatable, Identifiable {
+    public let id: Int
+    public let text: String
+    public let comment: String
+}
+
+public struct RimeSnapshot: Equatable {
+    public let isComposing: Bool
+    public let isAsciiMode: Bool
+    public let isAsciiPunct: Bool
+    public let isFullShape: Bool
+    public let preedit: String
+    public let cursorPos: Int
+    public let selStart: Int
+    public let selEnd: Int
+    public let pageSize: Int
+    public let pageNo: Int
+    public let isLastPage: Bool
+    public let highlightedIndex: Int
+    public let candidates: [RimeCandidateItem]
+    public let commitTextPreview: String
+    public let schemaID: String
+    public let schemaName: String
+
+    public static let empty = RimeSnapshot(
+        isComposing: false,
+        isAsciiMode: false,
+        isAsciiPunct: false,
+        isFullShape: false,
+        preedit: "",
+        cursorPos: 0,
+        selStart: 0,
+        selEnd: 0,
+        pageSize: 5,
+        pageNo: 0,
+        isLastPage: true,
+        highlightedIndex: 0,
+        candidates: [],
+        commitTextPreview: "",
+        schemaID: "",
+        schemaName: ""
+    )
+}
+
+public struct RimeKeyResult {
+    public let handled: Bool
+    public let committedText: String?
+    public let snapshot: RimeSnapshot
+}
+
+public final class RimeEngine {
+    public static let shared = RimeEngine()
+
+    private let lock = NSLock()
+    private var initialized = false
+    private(set) public var isAvailable = false
+    private(set) public var loadedLibraryPath: String?
+    private(set) public var statusMessage: String = "尚未初始化"
+
+    public let userDataDir: URL
+    public let sharedDataDir: URL
+    public let logDir: URL
+
+    private init() {
+        let fm = FileManager.default
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        let baseRimeDir = appSupport.appendingPathComponent("TypeFlow/rime", isDirectory: true)
+        self.userDataDir = baseRimeDir.appendingPathComponent("user", isDirectory: true)
+
+        if let resPath = Bundle.main.resourcePath {
+            let bundledRime = URL(fileURLWithPath: resPath).appendingPathComponent("rime", isDirectory: true)
+            if fm.fileExists(atPath: bundledRime.path) {
+                self.sharedDataDir = bundledRime
+            } else {
+                self.sharedDataDir = baseRimeDir.appendingPathComponent("shared", isDirectory: true)
+            }
+        } else {
+            self.sharedDataDir = baseRimeDir.appendingPathComponent("shared", isDirectory: true)
+        }
+
+        let logsRoot = fm.urls(for: .libraryDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library")
+        self.logDir = logsRoot.appendingPathComponent("Logs/TypeFlow", isDirectory: true)
+    }
+
+    public func ensureStarted() {
+        lock.lock()
+        defer { lock.unlock() }
+        if initialized {
+            return
+        }
+        initialized = true
+        prepareDirectoriesAndConfigs()
+
+        guard let dylibPath = locateLibrime() else {
+            isAvailable = false
+            statusMessage = "未找到 librime.1.dylib（可运行 brew install librime 或使用带内置依赖的安装包）"
+            return
+        }
+
+        var errBuf = [CChar](repeating: 0, count: 512)
+        let loaded = dylibPath.withCString { cPath in
+            tf_rime_load(cPath, &errBuf, errBuf.count)
+        }
+        guard loaded else {
+            let errText = String(cString: errBuf)
+            isAvailable = false
+            statusMessage = "加载 librime 失败：\(errText)"
+            return
+        }
+
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.0"
+        let ok = sharedDataDir.path.withCString { sharedC in
+            userDataDir.path.withCString { userC in
+                logDir.path.withCString { logC in
+                    version.withCString { verC in
+                        tf_rime_initialize(sharedC, userC, logC, verC)
+                    }
+                }
+            }
+        }
+
+        if ok {
+            isAvailable = true
+            loadedLibraryPath = dylibPath
+            statusMessage = "已就绪（\(URL(fileURLWithPath: dylibPath).lastPathComponent)）"
+        } else {
+            isAvailable = false
+            statusMessage = "librime 初始化失败"
+        }
+    }
+
+    public func redeploy() -> Bool {
+        ensureStarted()
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable else { return false }
+
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.0"
+        let ok = sharedDataDir.path.withCString { sharedC in
+            userDataDir.path.withCString { userC in
+                logDir.path.withCString { logC in
+                    version.withCString { verC in
+                        tf_rime_redeploy(sharedC, userC, logC, verC)
+                    }
+                }
+            }
+        }
+        statusMessage = ok ? "词库与方案已重新部署" : "重新部署失败"
+        return ok
+    }
+
+    public func updateUserDictionary(yamlContent: String) throws -> Bool {
+        ensureStarted()
+        let fm = FileManager.default
+        try fm.createDirectory(at: userDataDir, withIntermediateDirectories: true)
+        let target = userDataDir.appendingPathComponent("typeflow_user.dict.yaml")
+        let tmp = userDataDir.appendingPathComponent(".typeflow_user.dict.yaml.tmp")
+        try yamlContent.write(to: tmp, atomically: true, encoding: .utf8)
+        if fm.fileExists(atPath: target.path) {
+            _ = try fm.replaceItemAt(target, withItemAt: tmp)
+        } else {
+            try fm.moveItem(at: tmp, to: target)
+        }
+        return redeploy()
+    }
+
+    public func createSession() -> TFRimeSessionId {
+        ensureStarted()
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable else { return 0 }
+        return tf_rime_create_session()
+    }
+
+    public func ensureSession(_ sessionID: TFRimeSessionId) -> TFRimeSessionId {
+        ensureStarted()
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable else { return 0 }
+        if sessionID != 0 && tf_rime_find_session(sessionID) {
+            return sessionID
+        }
+        return tf_rime_create_session()
+    }
+
+    public func destroySession(_ sessionID: TFRimeSessionId) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable, sessionID != 0 else { return }
+        tf_rime_destroy_session(sessionID)
+    }
+
+    public func setAsciiMode(_ enabled: Bool, sessionID: TFRimeSessionId) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable, sessionID != 0 else { return }
+        "ascii_mode".withCString { opt in
+            tf_rime_set_option(sessionID, opt, enabled)
+        }
+    }
+
+    public func isAsciiMode(sessionID: TFRimeSessionId) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable, sessionID != 0 else { return false }
+        return "ascii_mode".withCString { opt in
+            tf_rime_get_option(sessionID, opt)
+        }
+    }
+
+    public func clearComposition(sessionID: TFRimeSessionId) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable, sessionID != 0 else { return }
+        tf_rime_clear_composition(sessionID)
+    }
+
+    public func commitComposition(sessionID: TFRimeSessionId) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable, sessionID != 0 else { return nil }
+        _ = tf_rime_commit_composition(sessionID)
+        return takeCommitLocked(sessionID: sessionID)
+    }
+
+    public func processEvent(_ event: NSEvent, sessionID: TFRimeSessionId) -> RimeKeyResult {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable, sessionID != 0, let mapped = mapNSEventToRimeKey(event) else {
+            return RimeKeyResult(handled: false, committedText: nil, snapshot: .empty)
+        }
+
+        let handled = tf_rime_process_key(sessionID, mapped.keycode, mapped.mask)
+        let committed = takeCommitLocked(sessionID: sessionID)
+        let snapshot = getSnapshotLocked(sessionID: sessionID)
+        return RimeKeyResult(handled: handled, committedText: committed, snapshot: snapshot)
+    }
+
+    public func selectCandidate(index: Int, sessionID: TFRimeSessionId) -> RimeKeyResult {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable, sessionID != 0 else {
+            return RimeKeyResult(handled: false, committedText: nil, snapshot: .empty)
+        }
+        let handled = tf_rime_select_candidate_on_page(sessionID, Int32(index))
+        let committed = takeCommitLocked(sessionID: sessionID)
+        let snapshot = getSnapshotLocked(sessionID: sessionID)
+        return RimeKeyResult(handled: handled, committedText: committed, snapshot: snapshot)
+    }
+
+    public func snapshot(sessionID: TFRimeSessionId) -> RimeSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable, sessionID != 0 else { return .empty }
+        return getSnapshotLocked(sessionID: sessionID)
+    }
+
+    // MARK: - Private Helpers
+
+    private func takeCommitLocked(sessionID: TFRimeSessionId) -> String? {
+        guard let cStr = tf_rime_take_commit(sessionID) else { return nil }
+        defer { tf_rime_free_string(cStr) }
+        let text = String(cString: cStr)
+        return text.isEmpty ? nil : text
+    }
+
+    private func getSnapshotLocked(sessionID: TFRimeSessionId) -> RimeSnapshot {
+        var raw = TFRimeState()
+        guard tf_rime_get_state(sessionID, &raw) else { return .empty }
+        defer { tf_rime_free_state(&raw) }
+
+        var items: [RimeCandidateItem] = []
+        if raw.num_candidates > 0, let ptr = raw.candidates {
+            items.reserveCapacity(Int(raw.num_candidates))
+            for i in 0..<Int(raw.num_candidates) {
+                let c = ptr[i]
+                let text = c.text.map { String(cString: $0) } ?? ""
+                let comment = c.comment.map { String(cString: $0) } ?? ""
+                items.append(RimeCandidateItem(id: i, text: text, comment: comment))
+            }
+        }
+
+        return RimeSnapshot(
+            isComposing: raw.is_composing,
+            isAsciiMode: raw.is_ascii_mode,
+            isAsciiPunct: raw.is_ascii_punct,
+            isFullShape: raw.is_full_shape,
+            preedit: raw.preedit.map { String(cString: $0) } ?? "",
+            cursorPos: Int(raw.cursor_pos),
+            selStart: Int(raw.sel_start),
+            selEnd: Int(raw.sel_end),
+            pageSize: max(1, Int(raw.page_size)),
+            pageNo: Int(raw.page_no),
+            isLastPage: raw.is_last_page,
+            highlightedIndex: Int(raw.highlighted_index),
+            candidates: items,
+            commitTextPreview: raw.commit_text_preview.map { String(cString: $0) } ?? "",
+            schemaID: raw.schema_id.map { String(cString: $0) } ?? "",
+            schemaName: raw.schema_name.map { String(cString: $0) } ?? ""
+        )
+    }
+
+    private func locateLibrime() -> String? {
+        let fm = FileManager.default
+        var candidates: [String] = []
+        if let fw = Bundle.main.privateFrameworksPath {
+            candidates.append("\(fw)/librime.1.dylib")
+            candidates.append("\(fw)/librime.dylib")
+        }
+        candidates.append(contentsOf: [
+            "/opt/homebrew/opt/librime/lib/librime.1.dylib",
+            "/opt/homebrew/lib/librime.1.dylib",
+            "/usr/local/opt/librime/lib/librime.1.dylib",
+            "/usr/local/lib/librime.1.dylib",
+            "/Library/Input Methods/Squirrel.app/Contents/Frameworks/librime.1.dylib",
+            "\(NSHomeDirectory())/Library/Input Methods/Squirrel.app/Contents/Frameworks/librime.1.dylib"
+        ])
+        return candidates.first(where: { fm.fileExists(atPath: $0) })
+    }
+
+    private func prepareDirectoriesAndConfigs() {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: userDataDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: sharedDataDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: logDir, withIntermediateDirectories: true)
+
+        // Seed bundled Stage 1 Rime configs into userDataDir without overwriting user customizations
+        guard let resPath = Bundle.main.resourcePath else { return }
+        let bundledRime = URL(fileURLWithPath: resPath).appendingPathComponent("rime", isDirectory: true)
+        let seedFiles = [
+            ("default.custom.yaml", false),
+            ("typeflow_pinyin.schema.yaml", true),
+            ("typeflow_pinyin.custom.yaml", false),
+            ("typeflow_user.dict.yaml", false)
+        ]
+        for (name, overwrite) in seedFiles {
+            let src = bundledRime.appendingPathComponent(name)
+            let dst = userDataDir.appendingPathComponent(name)
+            guard fm.fileExists(atPath: src.path) else { continue }
+            if overwrite && fm.fileExists(atPath: dst.path) {
+                try? fm.removeItem(at: dst)
+            }
+            if !fm.fileExists(atPath: dst.path) {
+                try? fm.copyItem(at: src, to: dst)
+            }
+        }
+    }
+
+    private func mapNSEventToRimeKey(_ event: NSEvent) -> (keycode: Int32, mask: Int32)? {
+        let flags = event.modifierFlags
+        // Let Command shortcuts pass straight through to macOS apps
+        if flags.contains(.command) {
+            return nil
+        }
+
+        var mask: Int32 = 0
+        if flags.contains(.shift) { mask |= (1 << 0) }
+        if flags.contains(.capsLock) { mask |= (1 << 1) }
+        if flags.contains(.control) { mask |= (1 << 2) }
+        if flags.contains(.option) { mask |= (1 << 3) }
+
+        switch event.keyCode {
+        case 51: return (0xff08, mask) // BackSpace
+        case 48: return (0xff09, mask) // Tab
+        case 36, 76: return (0xff0d, mask) // Return / Enter
+        case 53: return (0xff1b, mask) // Escape
+        case 115: return (0xff50, mask) // Home
+        case 123: return (0xff51, mask) // Left
+        case 126: return (0xff52, mask) // Up
+        case 124: return (0xff53, mask) // Right
+        case 125: return (0xff54, mask) // Down
+        case 116: return (0xff55, mask) // Page_Up
+        case 121: return (0xff56, mask) // Page_Down
+        case 119: return (0xff57, mask) // End
+        case 117: return (0xffff, mask) // Forward Delete
+        case 49: return (0x0020, mask) // Space
+        default: break
+        }
+
+        guard let chars = event.characters, let scalar = chars.unicodeScalars.first else {
+            return nil
+        }
+        let val = scalar.value
+        if val >= 0x20 && val <= 0x7e {
+            return (Int32(val), mask)
+        }
+        return nil
+    }
+}

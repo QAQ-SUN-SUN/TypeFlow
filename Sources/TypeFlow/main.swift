@@ -9,6 +9,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ?? "TypeFlow_1_Connection"
         let bundleIdentifier = Bundle.main.bundleIdentifier ?? "com.local.inputmethod.TypeFlow"
         self.server = IMKServer(name: connectionName, bundleIdentifier: bundleIdentifier)
+        if ConfigStore.shared.config.enableLocalRime {
+            DispatchQueue.global(qos: .userInitiated).async {
+                RimeEngine.shared.ensureStarted()
+            }
+        }
+        Task { @MainActor in
+            HostSyncClient.shared.startBackgroundSyncLoop()
+        }
     }
 }
 

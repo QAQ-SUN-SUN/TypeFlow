@@ -39,6 +39,11 @@ private struct PreferencesRootView: View {
 
     var body: some View {
         TabView {
+            LocalSyncTabView(store: store)
+                .tabItem {
+                    Label("本地引擎与同步", systemImage: "arrow.triangle.2.circlepath.circle")
+                }
+
             ModelsTabView(store: store)
                 .tabItem {
                     Label("模型与接口", systemImage: "cpu")
@@ -435,6 +440,159 @@ private struct PlaygroundTabView: View {
                     errorText = error.localizedDescription
                 }
             }
+        }
+    }
+}
+
+private struct LocalSyncTabView: View {
+    @ObservedObject var store: ConfigStore
+    @ObservedObject private var syncClient = HostSyncClient.shared
+    @State private var newTerm: String = ""
+    @State private var newPinyin: String = ""
+    @State private var rimeStatus: String = RimeEngine.shared.statusMessage
+    @State private var isDeploying = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                GroupBox("本地 Rime 极速内核（<10ms 离线全拼 · 中英混输）") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Toggle("启用本地 Rime 全拼引擎（雾凇词库 + 错拼容错）", isOn: $store.config.enableLocalRime)
+                        Toggle("终端与 IDE 自动切换英文直通（免频繁切换输入法）", isOn: $store.config.enableAutoAsciiForDevApps)
+                        Text("自动英文直通覆盖：Terminal、iTerm2、Warp、Kitty、Ghostty、VS Code、Cursor、Xcode、JetBrains 等。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+
+                        HStack(spacing: 10) {
+                            Text("引擎状态：\(rimeStatus)")
+                                .font(.system(size: 12))
+                                .foregroundStyle(RimeEngine.shared.isAvailable ? .green : .orange)
+                            Spacer()
+                            Button(isDeploying ? "部署中…" : "重新部署词库") {
+                                isDeploying = true
+                                Task.detached(priority: .utility) {
+                                    _ = RimeEngine.shared.redeploy()
+                                    let msg = RimeEngine.shared.statusMessage
+                                    await MainActor.run {
+                                        rimeStatus = msg
+                                        isDeploying = false
+                                    }
+                                }
+                            }
+                            .disabled(isDeploying)
+                        }
+                    }
+                    .padding(6)
+                }
+
+                GroupBox("主机中转服务与跨端词库同步") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Toggle("按需 AI 纠错 / 润色 / 翻译走自建主机中转服务", isOn: $store.config.useHostServer)
+                        Toggle("后台自动同步跨端个人词库（每 5 分钟）", isOn: $store.config.enableAutoLexiconSync)
+
+                        HStack {
+                            Text("主机地址").frame(width: 68, alignment: .leading)
+                            TextField("http://127.0.0.1:8765", text: $store.config.hostServerURL)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        HStack {
+                            Text("访问令牌").frame(width: 68, alignment: .leading)
+                            SecureField("可选：与主机 access_token 一致", text: $store.config.hostAccessToken)
+                                .textFieldStyle(.roundedBorder)
+                        }
+
+                        HStack {
+                            Button(syncClient.isSyncing ? "同步中…" : "立即同步词库") {
+                                Task {
+                                    await syncClient.syncNow(config: store.config)
+                                    rimeStatus = RimeEngine.shared.statusMessage
+                                }
+                            }
+                            .disabled(syncClient.isSyncing)
+
+                            Text(syncClient.lastSyncStatus)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+
+                            Spacer()
+                        }
+                    }
+                    .padding(6)
+                }
+
+                GroupBox("跨端个人词库与自动学习词条（共 \(syncClient.entries.count) 条 · 可随时删除）") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            TextField("新增词条（如 哈基米）", text: $newTerm)
+                                .textFieldStyle(.roundedBorder)
+                            TextField("全拼（如 hajimi）", text: $newPinyin)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 150)
+                            Button("添加并同步") {
+                                let term = newTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let py = newPinyin.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !term.isEmpty else { return }
+                                newTerm = ""
+                                newPinyin = ""
+                                Task {
+                                    try? await syncClient.pushTerm(term: term, pinyin: py, config: store.config)
+                                }
+                            }
+                            .disabled(newTerm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+
+                        if syncClient.entries.isEmpty {
+                            Text("暂无已同步词条，点击「立即同步词库」从主机拉取。")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 6)
+                        } else {
+                            VStack(spacing: 4) {
+                                ForEach(syncClient.entries) { entry in
+                                    HStack(spacing: 8) {
+                                        Text(entry.term)
+                                            .font(.system(size: 13, weight: .medium))
+                                        Text(entry.pinyin)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                        Text(sourceBadge(entry.source))
+                                            .font(.system(size: 10))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.primary.opacity(0.08)))
+                                        Spacer()
+                                        Button(role: .destructive) {
+                                            Task {
+                                                try? await syncClient.deleteEntry(id: entry.id, config: store.config)
+                                            }
+                                        } label: {
+                                            Image(systemName: "trash")
+                                                .font(.system(size: 11))
+                                        }
+                                        .buttonStyle(.borderless)
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                        }
+                    }
+                    .padding(6)
+                }
+            }
+            .padding(.bottom, 10)
+        }
+        .onAppear {
+            rimeStatus = RimeEngine.shared.statusMessage
+        }
+    }
+
+    private func sourceBadge(_ source: String) -> String {
+        switch source {
+        case "ai_learned": return "自动学习"
+        case "pinned": return "置顶"
+        case "user_commit": return "常用"
+        default: return "同步"
         }
     }
 }

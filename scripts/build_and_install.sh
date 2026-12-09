@@ -13,33 +13,68 @@ if [[ "${1:-}" == "--build-only" ]]; then
   BUILD_ONLY=true
 fi
 
-echo "==> [1/4] Compiling ${APP_NAME} (release)..."
+echo "==> [1/4] Compiling CRimeShim + ${APP_NAME} (release)..."
 mkdir -p "$ROOT_DIR/build" "$CACHE_DIR"
 BIN_PATH="$ROOT_DIR/build/${APP_NAME}"
+SHIM_OBJ="$ROOT_DIR/build/rime_shim.o"
 SDK_PATH="$(xcrun --show-sdk-path)"
+ARCH="${TYPEFLOW_MACOS_ARCH:-arm64}"
+
+clang -c -O2 -std=c11 \
+  -arch "$ARCH" \
+  -isysroot "$SDK_PATH" \
+  -mmacosx-version-min=14.0 \
+  -Wall -Wextra \
+  -I "$ROOT_DIR/Sources/CRimeShim/include" \
+  "$ROOT_DIR/Sources/CRimeShim/rime_shim.c" \
+  -o "$SHIM_OBJ"
 
 CLANG_MODULE_CACHE_PATH="$CACHE_DIR" swiftc \
   -O \
   -swift-version 5 \
   -module-name "$APP_NAME" \
   -sdk "$SDK_PATH" \
-  -target arm64-apple-macosx14.0 \
+  -target "${ARCH}-apple-macosx14.0" \
   -module-cache-path "$CACHE_DIR" \
+  -I "$ROOT_DIR/Sources/CRimeShim/include" \
   -framework AppKit \
   -framework SwiftUI \
   -framework InputMethodKit \
   -framework Carbon \
+  "$SHIM_OBJ" \
   "$ROOT_DIR"/Sources/TypeFlow/*.swift \
   -o "$BIN_PATH"
 
 echo "==> [2/4] Assembling ${BUILD_APP}..."
 rm -rf "$BUILD_APP"
-mkdir -p "$BUILD_APP/Contents/MacOS" "$BUILD_APP/Contents/Resources"
+mkdir -p "$BUILD_APP/Contents/MacOS" "$BUILD_APP/Contents/Resources/rime" "$BUILD_APP/Contents/Frameworks"
 mv "$BIN_PATH" "$BUILD_APP/Contents/MacOS/${APP_NAME}"
 cp "$ROOT_DIR/Resources/Info.plist" "$BUILD_APP/Contents/Info.plist"
 if [[ -f "$ROOT_DIR/Resources/icon.png" ]]; then
   cp "$ROOT_DIR/Resources/icon.png" "$BUILD_APP/Contents/Resources/icon.png"
 fi
+
+# Bundle Stage 1 unified Rime schema & config pack
+if [[ -d "$ROOT_DIR/rime" ]]; then
+  cp -R "$ROOT_DIR/rime/"*.yaml "$BUILD_APP/Contents/Resources/rime/" 2>/dev/null || true
+fi
+
+# Bundle optional pre-fetched rime-ice / n-gram assets if present
+if [[ -d "$ROOT_DIR/build/rime-assets" ]]; then
+  cp -R "$ROOT_DIR/build/rime-assets/"* "$BUILD_APP/Contents/Resources/rime/" 2>/dev/null || true
+fi
+
+# Bundle librime.1.dylib if available locally (pre-fetched or Homebrew)
+for candidate in \
+  "$ROOT_DIR/build/rime-deps/librime.1.dylib" \
+  "/opt/homebrew/opt/librime/lib/librime.1.dylib" \
+  "/usr/local/opt/librime/lib/librime.1.dylib"; do
+  if [[ -f "$candidate" ]]; then
+    echo "    Bundling librime from: $candidate"
+    cp -L "$candidate" "$BUILD_APP/Contents/Frameworks/librime.1.dylib"
+    break
+  fi
+done
 
 echo "==> [3/4] Ad-hoc code signing..."
 codesign --force --deep --sign - "$BUILD_APP"
