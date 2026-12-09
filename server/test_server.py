@@ -822,6 +822,34 @@ class TypeFlowServerTests(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx2:
                     urllib.request.urlopen(req_bad)
                 self.assertEqual(ctx2.exception.code, 400)
+
+                # 5. Remote server self-update trigger (202 + throttle + 403 when disabled)
+                triggered_cmds = []
+                state.updater._update_runner = lambda cmd: triggered_cmds.append(cmd)
+                req_trig = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/updates/trigger-server-update",
+                    data=json.dumps({"reason": "github-actions-push"}).encode("utf-8"),
+                    headers={"Authorization": "Bearer updtok", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_trig) as r:
+                    self.assertEqual(r.status, 202)
+                    t1 = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(t1["triggered"])
+                self.assertEqual(len(triggered_cmds), 1)
+                self.assertEqual(triggered_cmds[0][-1], "typeflow-auto-update.service")
+
+                # Immediate second call is throttled
+                with urllib.request.urlopen(req_trig) as r:
+                    t2 = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(t2["throttled"])
+                self.assertEqual(len(triggered_cmds), 1)
+
+                # Disabled remote trigger returns 403
+                state.updater.update_config({"updates": {"allow_remote_trigger": False}})
+                with self.assertRaises(urllib.error.HTTPError) as ctx3:
+                    urllib.request.urlopen(req_trig)
+                self.assertEqual(ctx3.exception.code, 403)
             finally:
                 httpd.shutdown()
                 httpd.server_close()

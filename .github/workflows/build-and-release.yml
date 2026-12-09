@@ -27,6 +27,36 @@ jobs:
       - name: Run host server tests
         run: python3 -m unittest discover -s server -p "test_*.py" -v
 
+  trigger-server-update:
+    name: Trigger Instant Host Server Update (TW & SG)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test-host-server]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger instant update on configured TypeFlow hosts
+        env:
+          TYPEFLOW_HOSTS: ${{ secrets.TYPEFLOW_HOSTS }}
+          TYPEFLOW_ACCESS_TOKEN: ${{ secrets.TYPEFLOW_ACCESS_TOKEN }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          if [ -z "$TYPEFLOW_HOSTS" ]; then
+            echo "TYPEFLOW_HOSTS secret not configured; skipping instant trigger."
+            exit 0
+          fi
+          IFS=',' read -ra HOST_LIST <<< "$TYPEFLOW_HOSTS"
+          for raw_host in "${HOST_LIST[@]}"; do
+            host="$(echo "$raw_host" | xargs)"
+            host="${host%/}"
+            [ -z "$host" ] && continue
+            echo "Triggering instant server update on $host ..."
+            curl -fsS -X POST "${host}/v1/updates/trigger-server-update" \
+              -H "Authorization: Bearer ${TYPEFLOW_ACCESS_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "{\"reason\":\"github-push-main\",\"commit\":\"${COMMIT_SHA}\"}" \
+              --connect-timeout 10 --max-time 15
+            echo ""
+          done
+
   build-windows:
     name: Build Windows (win-x64 Single-File EXE)
     runs-on: windows-latest

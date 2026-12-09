@@ -708,6 +708,17 @@ def make_handler(
                     self._send_json(500, {"error": str(e)})
                 return
 
+            if path == "/v1/updates/trigger-server-update":
+                reason = str(req_json.get("reason") or req_json.get("commit") or "")
+                try:
+                    res = state.updater.trigger_self_update(reason=reason)
+                    self._send_json(202, res)
+                except PermissionError as e:
+                    self._send_json(403, {"error": str(e)})
+                except Exception as e:
+                    self._send_json(500, {"error": f"触发服务端更新失败: {e}"})
+                return
+
             if path == "/v1/transform":
                 self._handle_transform(req_json)
                 return
