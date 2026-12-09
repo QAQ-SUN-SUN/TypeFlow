@@ -510,6 +510,7 @@ def make_handler(
 ):
     class TypeFlowRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
 
         def log_message(self, format: str, *args: Any) -> None:
             sys.stderr.write(f"[TypeFlowHost] {self.address_string()} - {format % args}\n")
@@ -838,6 +839,7 @@ def make_handler(
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
+            self.close_connection = True
             self.end_headers()
 
             start = time.perf_counter()
