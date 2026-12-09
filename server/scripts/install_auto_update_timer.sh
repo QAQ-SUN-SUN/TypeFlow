@@ -14,7 +14,13 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-install -m 0755 -o root -g root "${SCRIPT_SRC}" "${SCRIPT_DST}"
+SRC_REAL="$(readlink -f "${SCRIPT_SRC}" 2>/dev/null || echo "${SCRIPT_SRC}")"
+DST_REAL="$(readlink -f "${SCRIPT_DST}" 2>/dev/null || echo "${SCRIPT_DST}")"
+if [[ "${SRC_REAL}" != "${DST_REAL}" ]]; then
+  install -m 0755 -o root -g root "${SCRIPT_SRC}" "${SCRIPT_DST}"
+else
+  chmod 0755 "${SCRIPT_DST}"
+fi
 
 cat >/etc/systemd/system/typeflow-auto-update.service <<EOF
 [Unit]

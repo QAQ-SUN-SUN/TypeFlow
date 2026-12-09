@@ -242,6 +242,7 @@ public sealed class UpdateManager
         Action<string>? onProgress = null,
         CancellationToken ct = default)
     {
+        var hostToken = ConfigStore.Shared.Config.AccessToken?.Trim() ?? "";
         var workDir = Path.Combine(Path.GetTempPath(), $"TypeFlowUpdate_{Guid.NewGuid():N}");
         Directory.CreateDirectory(workDir);
 
@@ -267,7 +268,7 @@ public sealed class UpdateManager
             {
                 onProgress?.Invoke("正在下载 TSF 输入法组件…");
                 var tsfZipPath = Path.Combine(workDir, "TypeFlow-Windows-TSF-x64.zip");
-                await DownloadAndVerifyAsync(tsfAsset.Url, tsfZipPath, tsfAsset.Sha256, ct);
+                await DownloadAndVerifyAsync(tsfAsset.Url, tsfZipPath, tsfAsset.Sha256, hostToken, ct);
 
                 var tsfExtractDir = Path.Combine(workDir, "tsf");
                 ZipFile.ExtractToDirectory(tsfZipPath, tsfExtractDir, overwriteFiles: true);
@@ -317,7 +318,7 @@ public sealed class UpdateManager
 
         onProgress?.Invoke("正在下载新版 TypeFlow.exe…");
         var stagedExe = Path.Combine(workDir, "TypeFlow.exe");
-        await DownloadAndVerifyAsync(exeUrl, stagedExe, exeSha, ct);
+        await DownloadAndVerifyAsync(exeUrl, stagedExe, exeSha, hostToken, ct);
 
         onProgress?.Invoke("校验通过，正在启动自动替换并重启…");
         var scriptPath = Path.Combine(workDir, "apply_update.ps1");
@@ -362,9 +363,15 @@ Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
         };
     }
 
-    private async Task DownloadAndVerifyAsync(string url, string destinationPath, string? expectedSha256, CancellationToken ct)
+    private async Task DownloadAndVerifyAsync(string url, string destinationPath, string? expectedSha256, string hostAccessToken, CancellationToken ct)
     {
-        using var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        if (!string.IsNullOrWhiteSpace(hostAccessToken) &&
+            url.Contains("/v1/updates/download/", StringComparison.OrdinalIgnoreCase))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", hostAccessToken);
+        }
+        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
         resp.EnsureSuccessStatusCode();
 
         await using (var src = await resp.Content.ReadAsStreamAsync(ct))
