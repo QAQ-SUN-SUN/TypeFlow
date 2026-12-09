@@ -14,6 +14,7 @@ public enum CandidateHUDState: Equatable {
     case loading(action: TransformAction, preview: String)
     case ready(action: TransformAction, candidates: [String], selectedIndex: Int, latencyMs: Int?)
     case error(message: String)
+    case modeIndicator(isAsciiMode: Bool)
 }
 
 @MainActor
@@ -40,78 +41,70 @@ private struct CandidateHUDView: View {
                             .foregroundStyle(.primary)
                             .lineLimit(1)
 
-                        Spacer(minLength: 8)
+                        Spacer(minLength: 10)
+
+                        if pageNo > 0 || !isLastPage {
+                            Text("P\(pageNo + 1)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                        }
 
                         Text(isAsciiMode ? "En" : "中")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(isAsciiMode ? Color.orange : Color.accentColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
                             .background(
-                                Capsule().fill(Color.primary.opacity(0.08))
+                                Capsule().fill((isAsciiMode ? Color.orange : Color.accentColor).opacity(0.14))
                             )
                     }
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 4)
 
                     if !candidates.isEmpty {
-                        Divider().opacity(0.35)
-                        VStack(alignment: .leading, spacing: 2) {
+                        Divider().opacity(0.3)
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
                             ForEach(Array(candidates.enumerated()), id: \.offset) { index, item in
                                 Button {
                                     model.onSelectCandidate?(index)
                                 } label: {
-                                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 4) {
                                         Text("\(index + 1)")
                                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                                             .foregroundStyle(index == highlightedIndex ? Color.white : Color.secondary)
-                                            .frame(width: 16, height: 16)
+                                            .frame(width: 15, height: 15)
                                             .background(
                                                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                                                     .fill(index == highlightedIndex ? Color.accentColor : Color.primary.opacity(0.08))
                                             )
 
                                         Text(item.text)
-                                            .font(.system(size: 13.5, weight: index == highlightedIndex ? .medium : .regular))
+                                            .font(.system(size: 14, weight: index == highlightedIndex ? .semibold : .regular))
                                             .foregroundStyle(.primary)
                                             .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
 
                                         if !item.comment.isEmpty {
                                             Text(item.comment)
-                                                .font(.system(size: 11))
+                                                .font(.system(size: 10.5))
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(1)
                                         }
-
-                                        Spacer(minLength: 4)
                                     }
                                     .padding(.horizontal, 6)
-                                    .padding(.vertical, 4)
+                                    .padding(.vertical, 3.5)
                                     .background(
                                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .fill(index == highlightedIndex ? Color.accentColor.opacity(0.14) : Color.clear)
+                                            .fill(index == highlightedIndex ? Color.accentColor.opacity(0.15) : Color.clear)
                                     )
                                 }
                                 .buttonStyle(.plain)
                             }
                         }
-
-                        if pageNo > 0 || !isLastPage {
-                            HStack {
-                                Text("第 \(pageNo + 1) 页")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.tertiary)
-                                Spacer()
-                                Text("- / = 翻页")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .padding(.horizontal, 6)
-                        }
                     }
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 7)
-                .frame(minWidth: 200, maxWidth: 420, alignment: .leading)
+                .fixedSize(horizontal: true, vertical: true)
 
             case .loading(let action, let preview):
                 VStack(alignment: .leading, spacing: 6) {
@@ -220,6 +213,19 @@ private struct CandidateHUDView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
                 .frame(minWidth: 200, maxWidth: 380, alignment: .leading)
+
+            case .modeIndicator(let isAsciiMode):
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(isAsciiMode ? Color.orange : Color.accentColor)
+                        .frame(width: 7, height: 7)
+                    Text(isAsciiMode ? "En" : "中")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .fixedSize(horizontal: true, vertical: true)
             }
         }
         .background(VisualEffectBackground())
@@ -292,8 +298,19 @@ public final class FloatingCandidatePanel {
 
         hostingView.layoutSubtreeIfNeeded()
         let fittingSize = hostingView.fittingSize
-        let width = max(210, min(fittingSize.width, 450))
-        let height = max(38, min(fittingSize.height, 260))
+        let width: CGFloat
+        let height: CGFloat
+        switch state {
+        case .modeIndicator:
+            width = max(56, min(fittingSize.width, 140))
+            height = max(28, min(fittingSize.height, 44))
+        case .composing:
+            width = max(140, min(fittingSize.width, 640))
+            height = max(36, min(fittingSize.height, 140))
+        default:
+            width = max(210, min(fittingSize.width, 450))
+            height = max(38, min(fittingSize.height, 260))
+        }
 
         let origin = calculateOrigin(cursorRect: cursorRect, panelSize: NSSize(width: width, height: height))
         panel.setFrame(NSRect(origin: origin, size: NSSize(width: width, height: height)), display: true)
@@ -316,15 +333,20 @@ public final class FloatingCandidatePanel {
 
     private func calculateOrigin(cursorRect: NSRect, panelSize: NSSize) -> NSPoint {
         let anchor: NSRect
-        if cursorRect.origin == .zero && cursorRect.size == .zero {
+        let isInvalidOrigin = !cursorRect.origin.x.isFinite
+            || !cursorRect.origin.y.isFinite
+            || (abs(cursorRect.origin.x) < 1 && abs(cursorRect.origin.y) < 1)
+        if isInvalidOrigin {
             let mouse = NSEvent.mouseLocation
             anchor = NSRect(x: mouse.x, y: mouse.y, width: 1, height: 18)
         } else {
-            anchor = cursorRect
+            let safeHeight = cursorRect.height > 1 ? cursorRect.height : 18
+            anchor = NSRect(x: cursorRect.minX, y: cursorRect.minY, width: max(1, cursorRect.width), height: safeHeight)
         }
 
         let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor.origin) }) ?? NSScreen.main
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let fullFrame = screen?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = screen?.visibleFrame ?? fullFrame
 
         var x = anchor.minX
         if x + panelSize.width > visible.maxX - 8 {
@@ -334,16 +356,17 @@ public final class FloatingCandidatePanel {
             x = visible.minX + 8
         }
 
-        // Prefer below the caret; flip above if not enough room
+        // Strongly prefer placing the panel directly below the caret;
+        // only flip above if it would clip past the bottom edge of the screen.
         let belowY = anchor.minY - panelSize.height - 6
         let aboveY = anchor.maxY + 6
         let y: CGFloat
-        if belowY >= visible.minY + 8 {
+        if belowY >= fullFrame.minY + 4 {
             y = belowY
         } else if aboveY + panelSize.height <= visible.maxY - 8 {
             y = aboveY
         } else {
-            y = max(visible.minY + 8, min(belowY, visible.maxY - panelSize.height - 8))
+            y = max(fullFrame.minY + 4, min(belowY, visible.maxY - panelSize.height - 8))
         }
 
         return NSPoint(x: x, y: y)
