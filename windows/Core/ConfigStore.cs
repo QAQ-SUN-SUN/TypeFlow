@@ -93,6 +93,9 @@ public sealed class TypeFlowConfig
     public bool EnableMultiCandidates { get; set; } = true;
     public double CandidateAutoHideSeconds { get; set; } = 4.5;
     public bool IsEnabled { get; set; } = true;
+    public bool AutoCheckUpdates { get; set; } = true;
+    public string UpdateChannel { get; set; } = "stable";
+    public string UpdateRepo { get; set; } = "QAQ-SUN-SUN/TypeFlow";
     public List<string> ProtectedTerms { get; set; } = [];
 
     public static List<string> DefaultProtectedTerms() =>
@@ -121,6 +124,9 @@ public sealed class TypeFlowConfig
         EnableMultiCandidates = true,
         CandidateAutoHideSeconds = 4.5,
         IsEnabled = true,
+        AutoCheckUpdates = true,
+        UpdateChannel = "stable",
+        UpdateRepo = "QAQ-SUN-SUN/TypeFlow",
         ProtectedTerms = DefaultProtectedTerms()
     };
 
@@ -149,6 +155,9 @@ public sealed class TypeFlowConfig
         EnableMultiCandidates = EnableMultiCandidates,
         CandidateAutoHideSeconds = CandidateAutoHideSeconds,
         IsEnabled = IsEnabled,
+        AutoCheckUpdates = AutoCheckUpdates,
+        UpdateChannel = string.IsNullOrWhiteSpace(UpdateChannel) ? "stable" : UpdateChannel,
+        UpdateRepo = string.IsNullOrWhiteSpace(UpdateRepo) ? "QAQ-SUN-SUN/TypeFlow" : UpdateRepo,
         ProtectedTerms = [.. ProtectedTerms]
     };
 

@@ -14,6 +14,7 @@ public partial class App : System.Windows.Application
     private InputEngine? _engine;
     private FloatingCandidateWindow? _hud;
     private PreferencesWindow? _prefsWindow;
+    private UpdateCheckResult? _availableUpdate;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -65,6 +66,10 @@ public partial class App : System.Windows.Application
         _engine.Start();
         ShowPreferences();
         _ = SyncProfilesQuietlyAsync();
+        if (ConfigStore.Shared.Config.AutoCheckUpdates)
+        {
+            _ = CheckUpdatesQuietlyAsync();
+        }
     }
 
     private void RunOnUi(Action action)
@@ -188,6 +193,13 @@ public partial class App : System.Windows.Application
         prefsItem.Click += (_, _) => ShowPreferences();
         menu.Items.Add(prefsItem);
 
+        var updateLabel = _availableUpdate is { HasUpdate: true }
+            ? $"立即更新到 v{_availableUpdate.LatestVersion}…"
+            : $"检查更新 (v{UpdateManager.CurrentVersion})…";
+        var updateItem = new System.Windows.Forms.ToolStripMenuItem(updateLabel);
+        updateItem.Click += (_, _) => _ = CheckAndPromptUpdateAsync(interactive: true);
+        menu.Items.Add(updateItem);
+
         var exitItem = new System.Windows.Forms.ToolStripMenuItem("退出 TypeFlow");
         exitItem.Click += (_, _) => ExitApp();
         menu.Items.Add(exitItem);
@@ -225,6 +237,84 @@ public partial class App : System.Windows.Application
         catch
         {
             // Host might not be started yet; user can sync later from Preferences
+        }
+    }
+
+    private async Task CheckUpdatesQuietlyAsync()
+    {
+        try
+        {
+            await Task.Delay(4000);
+            var res = await UpdateManager.Shared.CheckForUpdatesAsync(ConfigStore.Shared.Config, force: false);
+            if (res.HasUpdate)
+            {
+                _availableUpdate = res;
+                RunOnUi(() =>
+                {
+                    RebuildTrayMenu();
+                    _trayIcon?.ShowBalloonTip(
+                        4500,
+                        $"TypeFlow 发现新版本 v{res.LatestVersion}",
+                        "右键托盘图标点击「立即更新」可一键升级客户端与 TSF 输入法。",
+                        System.Windows.Forms.ToolTipIcon.Info);
+                });
+            }
+        }
+        catch
+        {
+            // Ignore background check failures quietly
+        }
+    }
+
+    public async Task CheckAndPromptUpdateAsync(bool interactive)
+    {
+        try
+        {
+            var res = await UpdateManager.Shared.CheckForUpdatesAsync(ConfigStore.Shared.Config, force: interactive);
+            if (!res.HasUpdate)
+            {
+                if (interactive)
+                {
+                    System.Windows.MessageBox.Show(
+                        $"当前已是最新版本（v{UpdateManager.CurrentVersion}）。",
+                        "TypeFlow 检查更新",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Information);
+                }
+                return;
+            }
+
+            _availableUpdate = res;
+            RunOnUi(RebuildTrayMenu);
+
+            var notes = string.IsNullOrWhiteSpace(res.ReleaseNotes)
+                ? ""
+                : $"\n\n更新说明：\n{(res.ReleaseNotes.Length > 300 ? res.ReleaseNotes[..300] + "…" : res.ReleaseNotes)}";
+
+            var answer = System.Windows.MessageBox.Show(
+                $"发现新版本 v{res.LatestVersion}（当前 v{res.CurrentVersion}）。是否立即下载并自动更新？{notes}",
+                "TypeFlow 发现新版本",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+
+            if (answer != MessageBoxResult.Yes) return;
+
+            var applied = await UpdateManager.Shared.ApplyUpdateAsync(res);
+            if (applied.AppReplacedAndRestarting)
+            {
+                RunOnUi(ExitApp);
+            }
+            else if (interactive)
+            {
+                System.Windows.MessageBox.Show(applied.Message, "TypeFlow 更新", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (interactive)
+            {
+                System.Windows.MessageBox.Show($"检查或应用更新失败：{ex.Message}", "TypeFlow 更新", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
     }
 

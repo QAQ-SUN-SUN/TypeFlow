@@ -14,6 +14,14 @@
     "max_inject_items": 8,
     "auto_complete_pinyin": true
   },
+  "updates": {
+    "enabled": true,
+    "repo": "QAQ-SUN-SUN/TypeFlow",
+    "channel": "stable",
+    "cache_ttl_seconds": 600,
+    "manifest_url": "",
+    "ios_altstore_source": ""
+  },
   "active_profile_id": "vertex-3.5-flash-lite",
   "profiles": [
     {

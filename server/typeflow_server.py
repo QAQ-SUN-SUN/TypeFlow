@@ -31,6 +31,7 @@ if _SERVER_DIR not in sys.path:
     sys.path.insert(0, _SERVER_DIR)
 
 import transform_log
+import update_manager
 import user_memory
 
 LIST_PREFIX_RE = re.compile(r"^(?:[1-4][\.\)、]\s+|-\s+)")
@@ -432,6 +433,7 @@ class ServerState:
             config_getter=lambda: self.config,
             on_feedback=self.memory.learn_from_feedback,
         )
+        self.updater = update_manager.UpdateManager(config=self.config)
 
     def _complete_pinyin_with_active_profile(self, term: str) -> str:
         try:
@@ -470,6 +472,8 @@ class ServerState:
             self.memory.update_data_dir(self.data_dir)
         if self.logger is not None:
             self.logger.update_data_dir(self.data_dir)
+        if getattr(self, "updater", None) is not None:
+            self.updater.update_config(self.config)
 
     def close(self) -> None:
         if self.logger is not None:
@@ -543,7 +547,7 @@ def make_handler(
                 self._send_json(200, {
                     "ok": True,
                     "service": "TypeFlow Host Server",
-                    "version": "0.3.0",
+                    "version": update_manager.SERVER_VERSION,
                     "active_profile_id": state.config.get("active_profile_id", ""),
                     "profile_count": len(state.config.get("profiles", [])),
                 })
@@ -586,6 +590,39 @@ def make_handler(
             if path == "/v1/memory":
                 data = state.memory.get_all() if state.memory else {"pinned": [], "learned": []}
                 self._send_json(200, data)
+                return
+
+            if path == "/v1/updates/check":
+                platform = (query.get("platform") or ["server"])[0]
+                current_version = (query.get("current_version") or [""])[0]
+                arch = (query.get("arch") or [""])[0]
+                channel = (query.get("channel") or [""])[0] or None
+                raw_force = str((query.get("force") or ["false"])[0]).strip().lower()
+                force = raw_force in ("1", "true", "yes")
+                try:
+                    result = state.updater.check_update(
+                        platform=platform,
+                        current_version=current_version,
+                        arch=arch,
+                        channel=channel,
+                        force=force,
+                    )
+                    self._send_json(200, result)
+                except ValueError as e:
+                    self._send_json(400, {"error": str(e)})
+                except Exception as e:
+                    self._send_json(502, {"error": f"检查更新失败: {e}"})
+                return
+
+            if path == "/v1/updates/manifest":
+                channel = (query.get("channel") or [""])[0] or None
+                raw_force = str((query.get("force") or ["false"])[0]).strip().lower()
+                force = raw_force in ("1", "true", "yes")
+                try:
+                    manifest = state.updater.get_manifest(channel=channel, force=force)
+                    self._send_json(200, manifest)
+                except Exception as e:
+                    self._send_json(502, {"error": f"拉取更新清单失败: {e}"})
                 return
 
             self._send_json(404, {"error": f"未知路径: {path}"})
