@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 760" width="960" height="760" role="img" aria-label="TypeFlow 项目架构与模块树状图">
+  <defs>
+    <style>
+      .bg { fill: #121213; }
+      .card { fill: #1b1b1d; stroke: #333338; stroke-width: 1.2; }
+      .card-hi { fill: #202024; stroke: #404048; stroke-width: 1.25; }
+      .title-lg { fill: #f5f5f7; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; font-size: 20px; font-weight: 700; text-anchor: middle; }
+      .title-md { fill: #f5f5f7; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; font-size: 16px; font-weight: 700; text-anchor: middle; }
+      .title-sm { fill: #f5f5f7; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; font-size: 14.5px; font-weight: 700; text-anchor: middle; }
+      .sub { fill: #9c9ca6; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; font-size: 12.5px; font-weight: 400; text-anchor: middle; }
+      .tag-ok { fill: #6ee7b7; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; font-size: 11.5px; font-weight: 600; text-anchor: middle; }
+      .tag-wip { fill: #fcd34d; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; font-size: 11.5px; font-weight: 600; text-anchor: middle; }
+      .tag-todo { fill: #9ca3af; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; font-size: 11.5px; font-weight: 600; text-anchor: middle; }
+      .line { fill: none; stroke: #7c7c86; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="960" height="760" rx="16"/>
+
+  <!-- Level 1: Root -->
+  <rect class="card" x="36" y="24" width="888" height="76" rx="12"/>
+  <text class="title-md" x="480" y="54">TypeFlow 跨平台双模式 AI 输入法</text>
+  <text class="sub" x="480" y="80">本地 &lt;10 ms 离线打字（librime） + 按需 AI 盲打纠错 / 润色 / 翻译 + 跨端个人词库同步</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <path class="line" d="M 480 100 L 480 130 M 475 124 L 480 130 L 485 124"/>
+
+  <!-- Level 2: Server Hub (above 4 clients) -->
+  <rect class="card-hi" x="36" y="136" width="888" height="118" rx="12"/>
+  <text class="title-lg" x="480" y="172">统一主机中转服务（server/ · 纯 Python 3 零依赖）</text>
+  <text class="sub" x="480" y="198">多协议 SSE 转发（OpenAI / Gemini / Anthropic）· Keep-Alive 连接池 · 盲打容错与口语保留 Prompt</text>
+  <text class="sub" x="480" y="218">个人记忆库（pinned / learned）· 跨端词库同步（lexicon_sync）· P50/P99 延迟统计 · TW/SG 自动热更与回滚</text>
+  <text class="tag-ok" x="480" y="242">● 核心服务与单元测试已就绪（热更脚本待补 lexicon_sync.py）</text>
+
+  <!-- Arrow 2 -> 3 (1-to-4 branch) -->
+  <path class="line" d="M 480 254 L 480 280"/>
+  <path class="line" d="M 141 280 L 819 280"/>
+  <path class="line" d="M 141 280 L 141 306 M 136 300 L 141 306 L 146 300"/>
+  <path class="line" d="M 367 280 L 367 306 M 362 300 L 367 306 L 372 300"/>
+  <path class="line" d="M 593 280 L 593 306 M 588 300 L 593 306 L 598 300"/>
+  <path class="line" d="M 819 280 L 819 306 M 814 300 L 819 306 L 824 300"/>
+
+  <!-- Level 3: 4 Clients -->
+  <rect class="card" x="36" y="312" width="210" height="122" rx="12"/>
+  <text class="title-sm" x="141" y="344">macOS 端</text>
+  <text class="sub" x="141" y="368">Sources/ · IMK + librime</text>
+  <text class="sub" x="141" y="388">自动英文 · 横排下置 · 词库同步</text>
+  <text class="tag-ok" x="141" y="416">● 主力可用（待补 CI 打包）</text>
+
+  <rect class="card" x="262" y="312" width="210" height="122" rx="12"/>
+  <text class="title-sm" x="367" y="344">Windows 端</text>
+  <text class="sub" x="367" y="368">windows/ · TSF DLL + WPF</text>
+  <text class="sub" x="367" y="388">AI 流式浮窗 · 路由延迟诊断</text>
+  <text class="tag-wip" x="367" y="416">● AI 可用（待接 librime）</text>
+
+  <rect class="card" x="488" y="312" width="210" height="122" rx="12"/>
+  <text class="title-sm" x="593" y="344">iOS 端</text>
+  <text class="sub" x="593" y="368">ios/ · Keyboard Extension</text>
+  <text class="sub" x="593" y="388">宿主 App · 未签名 IPA 构建</text>
+  <text class="tag-wip" x="593" y="416">● 基础框架（待接 librime）</text>
+
+  <rect class="card" x="714" y="312" width="210" height="122" rx="12"/>
+  <text class="title-sm" x="819" y="344">Android 端</text>
+  <text class="sub" x="819" y="368">InputMethodService</text>
+  <text class="sub" x="819" y="388">复用 rime/ 与主机协议</text>
+  <text class="tag-todo" x="819" y="416">○ 尚未开始</text>
+
+  <!-- Arrow 3 -> 4 (4-to-1 convergence) -->
+  <path class="line" d="M 141 434 L 141 460 M 367 434 L 367 460 M 593 434 L 593 460 M 819 434 L 819 460"/>
+  <path class="line" d="M 141 460 L 819 460"/>
+  <path class="line" d="M 480 460 L 480 488 M 475 482 L 480 488 L 485 482"/>
+
+  <!-- Level 4: Shared Local Rime Pack -->
+  <rect class="card-hi" x="36" y="494" width="888" height="102" rx="12"/>
+  <text class="title-md" x="480" y="526">四端统一本地内核配置包（rime/）</text>
+  <text class="sub" x="480" y="552">typeflow_pinyin 方案 · 雾凇拼音 rime_ice + melt_eng 中英混输 · 万象 n-gram 整句模型 · 简拼与盲打容错 · typeflow_user 个人词库</text>
+  <text class="tag-ok" x="480" y="578">● 统一配置包已就绪（macOS 已完整接入，Windows / iOS 待接入）</text>
+
+  <!-- Arrow 4 -> 5 -->
+  <path class="line" d="M 480 596 L 480 626 M 475 620 L 480 626 L 485 620"/>
+
+  <!-- Level 5: CI/CD & Release -->
+  <rect class="card" x="36" y="632" width="888" height="96" rx="12"/>
+  <text class="title-md" x="480" y="664">CI/CD 自动构建、发布与观测闭环</text>
+  <text class="sub" x="480" y="690">GitHub Actions：Server 单元测试 · 主机热更触发 · Windows EXE &amp; TSF DLL · iOS 未签名 IPA · update-manifest.json</text>
+  <text class="tag-wip" x="480" y="714">● 待补 macOS 开箱即用打包与全端 /v1/feedback 自动学习闭环</text>
+</svg>
