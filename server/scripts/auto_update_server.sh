@@ -47,8 +47,18 @@ cleanup() {
 trap cleanup EXIT
 
 log "Checking updates from ${REPO}@${BRANCH} ..."
+GITHUB_TOKEN="${TYPEFLOW_GITHUB_TOKEN:-}"
+if [[ -z "${GITHUB_TOKEN}" && -f "${INSTALL_DIR}/config.json" ]]; then
+  GITHUB_TOKEN="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print((d.get("updates") or {}).get("github_token", "").strip())' "${INSTALL_DIR}/config.json" 2>/dev/null || true)"
+fi
+
+CURL_AUTH_ARGS=()
+if [[ -n "${GITHUB_TOKEN}" ]]; then
+  CURL_AUTH_ARGS=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+fi
+
 for f in "${DEPLOY_FILES[@]}" "${TEST_FILES[@]}"; do
-  curl -fsSL --connect-timeout 10 --max-time 30 "${RAW_BASE}/${f}" -o "${TMP_DIR}/${f}"
+  curl -fsSL --connect-timeout 10 --max-time 30 "${CURL_AUTH_ARGS[@]}" "${RAW_BASE}/${f}" -o "${TMP_DIR}/${f}"
 done
 
 # 检测是否有文件发生实际变化

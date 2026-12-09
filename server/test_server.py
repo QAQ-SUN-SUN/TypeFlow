@@ -758,13 +758,21 @@ class TypeFlowServerTests(unittest.TestCase):
                 "prerelease": False,
                 "tarball_url": "https://example.com/v0.6.0.tar.gz",
                 "assets": [
-                    {"name": "TypeFlow.exe", "browser_download_url": "https://example.com/TypeFlow.exe", "size": 1234},
+                    {
+                        "id": 987654,
+                        "name": "TypeFlow.exe",
+                        "url": "https://api.github.com/repos/QAQ-SUN-SUN/TypeFlow/releases/assets/987654",
+                        "browser_download_url": "https://example.com/TypeFlow.exe",
+                        "size": 1234,
+                    },
                 ],
             }
             state.updater = update_manager.UpdateManager(
-                config=state.config,
+                config={"updates": {"github_token": "ghp_test_token"}},
                 http_get_json=lambda url, h, t: fake_release,
             )
+            import io
+            state.updater.open_asset_download = lambda aid: (io.BytesIO(b"binary-exe-payload"), 18, "application/octet-stream")
 
             handler_cls = srv.make_handler(state, upstream_streamer=lambda p, s, u: iter(["ok"]))
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
@@ -777,7 +785,7 @@ class TypeFlowServerTests(unittest.TestCase):
                     urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/updates/check?platform=windows&current_version=0.2.0")
                 self.assertEqual(ctx.exception.code, 401)
 
-                # 2. Authorized check returns 200
+                # 2. Authorized check returns 200 and rewrites private asset URL to host proxy
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/v1/updates/check?platform=windows&current_version=0.2.0",
                     headers={"Authorization": "Bearer updtok"},
@@ -786,6 +794,15 @@ class TypeFlowServerTests(unittest.TestCase):
                     data = json.loads(r.read().decode("utf-8"))
                 self.assertTrue(data["has_update"])
                 self.assertEqual(data["latest_version"], "0.6.0")
+                self.assertTrue(data["download_url"].endswith("/v1/updates/download/987654"))
+
+                # 2b. Proxy download endpoint streams asset with host auth
+                req_dl = urllib.request.Request(
+                    data["download_url"],
+                    headers={"Authorization": "Bearer updtok"},
+                )
+                with urllib.request.urlopen(req_dl) as r:
+                    self.assertEqual(r.read(), b"binary-exe-payload")
 
                 # 3. Manifest endpoint returns all 4 platforms
                 req_m = urllib.request.Request(

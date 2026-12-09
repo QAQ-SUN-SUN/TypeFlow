@@ -599,6 +599,9 @@ def make_handler(
                 channel = (query.get("channel") or [""])[0] or None
                 raw_force = str((query.get("force") or ["false"])[0]).strip().lower()
                 force = raw_force in ("1", "true", "yes")
+                host_hdr = self.headers.get("Host", "").strip()
+                proto_hdr = self.headers.get("X-Forwarded-Proto", "http").strip() or "http"
+                proxy_base = f"{proto_hdr}://{host_hdr}" if host_hdr else ""
                 try:
                     result = state.updater.check_update(
                         platform=platform,
@@ -606,12 +609,40 @@ def make_handler(
                         arch=arch,
                         channel=channel,
                         force=force,
+                        proxy_base_url=proxy_base,
                     )
                     self._send_json(200, result)
                 except ValueError as e:
                     self._send_json(400, {"error": str(e)})
                 except Exception as e:
                     self._send_json(502, {"error": f"检查更新失败: {e}"})
+                return
+
+            if path.startswith("/v1/updates/download/"):
+                raw_asset_id = path[len("/v1/updates/download/"):].strip()
+                if not raw_asset_id.isdigit():
+                    self._send_json(400, {"error": "无效的 asset_id"})
+                    return
+                try:
+                    upstream_resp, content_len, content_type = state.updater.open_asset_download(int(raw_asset_id))
+                except Exception as e:
+                    self._send_json(502, {"error": f"下载更新包失败: {e}"})
+                    return
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", content_type)
+                    if content_len > 0:
+                        self.send_header("Content-Length", str(content_len))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    while True:
+                        chunk = upstream_resp.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                    self.wfile.flush()
+                finally:
+                    upstream_resp.close()
                 return
 
             if path == "/v1/updates/manifest":

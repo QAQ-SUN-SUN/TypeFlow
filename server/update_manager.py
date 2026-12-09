@@ -92,10 +92,14 @@ def _asset_info(asset: Optional[Dict[str, Any]], manifest_entry: Optional[Dict[s
     if asset:
         out["name"] = str(asset.get("name", ""))
         out["url"] = str(asset.get("browser_download_url", ""))
+        if asset.get("id") is not None:
+            out["asset_id"] = int(asset["id"])
+        if asset.get("url"):
+            out["api_url"] = str(asset["url"])
         if asset.get("size") is not None:
             out["size"] = int(asset["size"])
     if isinstance(manifest_entry, dict):
-        for k in ("name", "url", "sha256", "size", "tsf_dll_sha256", "arch", "bundle_id", "min_os"):
+        for k in ("name", "url", "sha256", "size", "tsf_dll_sha256", "arch", "bundle_id", "min_os", "asset_id"):
             if manifest_entry.get(k) not in (None, ""):
                 out[k] = manifest_entry[k]
     return out or None
@@ -171,11 +175,21 @@ class UpdateManager:
         assets = release.get("assets") if isinstance(release.get("assets"), list) else []
 
         # 尝试拉取随 Release 发布的 update-manifest.json（包含精确 SHA256 与跨平台元数据）
+        # 私有仓库必须使用 GitHub API asset URL + Accept: application/octet-stream 才能携带 Bearer Token 下载
         embedded_manifest: Dict[str, Any] = {}
         manifest_asset = _pick_asset(assets, [lambda n: n == "update-manifest.json"])
-        if manifest_asset and manifest_asset.get("browser_download_url"):
+        if manifest_asset:
+            manifest_api_url = str(manifest_asset.get("url", "")).strip()
+            manifest_dl_url = str(manifest_asset.get("browser_download_url", "")).strip()
             try:
-                loaded = self._http_get_json(str(manifest_asset["browser_download_url"]), headers, 10.0)
+                if cfg.get("github_token") and manifest_api_url:
+                    octet_headers = dict(headers)
+                    octet_headers["Accept"] = "application/octet-stream"
+                    loaded = self._http_get_json(manifest_api_url, octet_headers, 10.0)
+                elif manifest_dl_url:
+                    loaded = self._http_get_json(manifest_dl_url, headers, 10.0)
+                else:
+                    loaded = None
                 if isinstance(loaded, dict):
                     embedded_manifest = loaded
             except Exception:
@@ -290,6 +304,28 @@ class UpdateManager:
             self._cache[effective_channel] = (time.time(), dict(manifest))
         return manifest
 
+    def open_asset_download(self, asset_id: int) -> Tuple[Any, int, str]:
+        """打开 GitHub Release 资产二进制流（支持私有仓库鉴权中转，不向客户端暴露 GitHub Token）。"""
+        with self._lock:
+            repo = self._config["repo"]
+            token = self._config.get("github_token", "")
+        url = f"https://api.github.com/repos/{repo}/releases/assets/{int(asset_id)}"
+        headers = {
+            "Accept": "application/octet-stream",
+            "User-Agent": f"TypeFlow-Host/{SERVER_VERSION}",
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        resp = urllib.request.urlopen(req, timeout=60.0)
+        content_len = int(resp.headers.get("Content-Length") or 0)
+        content_type = resp.headers.get("Content-Type") or "application/octet-stream"
+        return resp, content_len, content_type
+
+    def _has_github_token(self) -> bool:
+        with self._lock:
+            return bool(self._config.get("github_token", "").strip())
+
     def check_update(
         self,
         platform: str,
@@ -297,6 +333,7 @@ class UpdateManager:
         arch: str = "",
         channel: Optional[str] = None,
         force: bool = False,
+        proxy_base_url: str = "",
     ) -> Dict[str, Any]:
         norm_platform = str(platform or "").strip().lower()
         if norm_platform not in SUPPORTED_PLATFORMS:
@@ -327,6 +364,27 @@ class UpdateManager:
         platforms_map = manifest.get("platforms") if isinstance(manifest.get("platforms"), dict) else {}
         platform_info = platforms_map.get(norm_platform) if isinstance(platforms_map.get(norm_platform), dict) else {}
 
+        # 若主机配置了 github_token（私有仓库），将客户端下载地址改写为主机代理接口 /v1/updates/download/{asset_id}
+        raw_assets = platform_info.get("assets", {})
+        assets_out: Dict[str, Any] = {}
+        download_url = str(platform_info.get("download_url", ""))
+        use_proxy_dl = self._has_github_token() and bool(proxy_base_url)
+        base_clean = proxy_base_url.rstrip("/")
+
+        if isinstance(raw_assets, dict):
+            for key, item in raw_assets.items():
+                if isinstance(item, dict):
+                    copied = dict(item)
+                    copied.pop("api_url", None)
+                    if use_proxy_dl and copied.get("asset_id"):
+                        proxied = f"{base_clean}/v1/updates/download/{copied['asset_id']}"
+                        if copied.get("url") == download_url or not download_url:
+                            download_url = proxied
+                        copied["url"] = proxied
+                    assets_out[key] = copied
+                else:
+                    assets_out[key] = item
+
         result: Dict[str, Any] = {
             "enabled": True,
             "platform": norm_platform,
@@ -342,9 +400,9 @@ class UpdateManager:
             "release_notes": manifest.get("release_notes", ""),
             "published_at": manifest.get("published_at", ""),
             "install_strategy": platform_info.get("install_strategy", INSTALL_STRATEGIES[norm_platform]),
-            "download_url": platform_info.get("download_url", ""),
+            "download_url": download_url,
             "sha256": platform_info.get("sha256", ""),
-            "assets": platform_info.get("assets", {}),
+            "assets": assets_out,
             "source": manifest.get("source", "github_releases"),
             "server_version": SERVER_VERSION,
         }
