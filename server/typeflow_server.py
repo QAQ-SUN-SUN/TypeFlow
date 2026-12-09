@@ -20,10 +20,18 @@ import shutil
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
+
+_SERVER_DIR = str(Path(__file__).resolve().parent)
+if _SERVER_DIR not in sys.path:
+    sys.path.insert(0, _SERVER_DIR)
+
+import transform_log
+import user_memory
 
 LIST_PREFIX_RE = re.compile(r"^(?:[1-4][\.\)、]\s+|-\s+)")
 
@@ -35,10 +43,16 @@ DEFAULT_PROTECTED_TERMS = [
 ]
 
 
-def build_system_prompt(action: str, options: Dict[str, Any]) -> str:
+def build_system_prompt(
+    action: str,
+    options: Dict[str, Any],
+    user_text: str = "",
+    matched_memory: Optional[List[Dict[str, Any]]] = None,
+) -> str:
     suppress_period = bool(options.get("suppress_trailing_period", True))
     add_cjk_spacing = bool(options.get("add_cjk_spacing", True))
     enable_multi = bool(options.get("enable_multi_candidates", True))
+    preserve_colloquial = bool(options.get("preserve_colloquial", True))
     raw_terms = options.get("protected_terms")
     terms_list = raw_terms if isinstance(raw_terms, list) and raw_terms else DEFAULT_PROTECTED_TERMS
     terms = ", ".join(str(t).strip() for t in terms_list if str(t).strip())
@@ -53,25 +67,38 @@ def build_system_prompt(action: str, options: Dict[str, Any]) -> str:
         if add_cjk_spacing
         else "不要刻意在中英文之间插入额外空格。"
     )
+    colloquial_rule = (
+        "保留用户的日常口语、语气词（如嘛/呗/哈/绝了/绷不住）与常见网络表达，只做拼音转写与错拼纠正，绝不强行改写成书面语。"
+        if preserve_colloquial
+        else "允许适度润色为更规整的书面中文表达。"
+    )
 
     if enable_multi and action == "convert":
+        ascii_letter_count = sum(1 for ch in user_text if "a" <= ch.lower() <= "z")
+        max_alt = 1 if ascii_letter_count > 20 else 2
         candidate_rule = (
             "输出格式：\n"
             "- 第 1 行直接输出最自然、最准确的主结果。\n"
-            "- 仅当输入存在真实的同音词或断句歧义时，才在后续最多 2 行各输出 1 个备选结果；若无明显歧义，只输出 1 行。\n"
+            f"- 仅当输入存在真实的同音词或断句歧义时，才在后续最多 {max_alt} 行各输出 1 个备选结果；若无明显歧义，只输出 1 行。\n"
             "- 严禁输出序号、解释、引号或 Markdown 标记。"
         )
     else:
         candidate_rule = "只输出最终结果文本本身，严禁输出任何解释、序号、引号或 Markdown 标记。"
 
     if action == "polish":
+        tone_rule = (
+            "尽量保留用户原有的口语风格、语气词与网络表达，不强行改为生硬书面语。"
+            if preserve_colloquial
+            else "可按需润色为更正式的书面表达。"
+        )
         return (
             "你是一个文字润色助手。在不改变原意和专业术语的前提下，将用户输入润色得更自然、清晰、地道（保持原语言与原有换行结构）。\n"
             "规则：\n"
             f"1. 严格保留代码、URL、路径、英文技术词与以下保护词：{terms}\n"
-            f"2. {period_rule}\n"
-            f"3. {spacing_rule}\n"
-            f"4. {candidate_rule}"
+            f"2. {tone_rule}\n"
+            f"3. {period_rule}\n"
+            f"4. {spacing_rule}\n"
+            f"5. {candidate_rule}"
         )
 
     if action == "translate":
@@ -84,15 +111,28 @@ def build_system_prompt(action: str, options: Dict[str, Any]) -> str:
             f"4. {candidate_rule}"
         )
 
-    return (
-        "你是一个极速中英混输拼音转换引擎。将用户盲打的拉丁字母（含全拼、简拼、连打无空格、轻微拼写错误）转换为自然流畅的简体中文。\n"
+    typo_rule = (
+        "盲打容错与简拼补全：结合语境自动纠正连击重键（shurrufa→输入法）、漏键/邻键误触、相邻字母颠倒（tiqnqi→天气）、"
+        "模糊音（in/ing、en/eng、an/ang、z/zh、c/ch、s/sh、n/l）及全拼简拼混打（womxianzai→我们现在）。"
+        "红线：只纠正拼音拼写错误与补全简拼，绝不擅自改写用户语气、绝不扩写或删减原意。"
+    )
+
+    base_prompt = (
+        "你是一个极速中英混输拼音转换引擎。将用户盲打的拉丁字母（含全拼、简拼、连打无空格、常见盲打错拼）转换为自然流畅的简体中文。\n"
         "核心规则：\n"
         "1. 严格保留英文单词、代码标识符（camelCase/snake_case/kebab-case）、CLI 命令、URL、文件路径、邮箱、数字与缩写，绝不强行汉化。\n"
         f"2. 优先保留以下保护词表的原样拼写：{terms}\n"
-        f"3. {period_rule}\n"
-        f"4. {spacing_rule}\n"
-        f"5. {candidate_rule}"
+        f"3. {typo_rule}\n"
+        f"4. {colloquial_rule}\n"
+        f"5. {period_rule}\n"
+        f"6. {spacing_rule}\n"
+        f"7. {candidate_rule}"
     )
+    if matched_memory:
+        mem_section = user_memory.format_memory_prompt_section(matched_memory)
+        if mem_section:
+            return f"{base_prompt}\n\n{mem_section}"
+    return base_prompt
 
 
 def clean_candidate(
@@ -371,10 +411,50 @@ def stream_upstream(
 
 
 class ServerState:
-    def __init__(self, config_path: Path):
-        self.config_path = config_path
+    def __init__(
+        self,
+        config_path: Path,
+        pinyin_completer: Optional[Callable[[str], str]] = None,
+    ):
+        self.config_path = Path(config_path).resolve()
         self.config: Dict[str, Any] = {}
+        self.data_dir: Path = self.config_path.parent
+        self.memory: Optional[user_memory.UserMemoryStore] = None
+        self.logger: Optional[transform_log.TransformLogger] = None
         self.reload()
+        self.memory = user_memory.UserMemoryStore(
+            data_dir=self.data_dir,
+            config_getter=lambda: self.config,
+            pinyin_completer=pinyin_completer or self._complete_pinyin_with_active_profile,
+        )
+        self.logger = transform_log.TransformLogger(
+            data_dir=self.data_dir,
+            config_getter=lambda: self.config,
+            on_feedback=self.memory.learn_from_feedback,
+        )
+
+    def _complete_pinyin_with_active_profile(self, term: str) -> str:
+        try:
+            profile = self.resolve_profile(None)
+        except Exception:
+            return ""
+        has_key = bool(str(profile.get("api_key", "")).strip())
+        is_local = any(h in str(profile.get("base_url", "")) for h in ("127.0.0.1", "localhost"))
+        if not has_key and not is_local:
+            return ""
+        sys_prompt = "将用户输入的中文词条转换为无声调、无空格的小写全拼拼音。只输出纯小写英文字母，不要任何解释或标点。"
+        chunks = []
+        for delta in stream_upstream(profile, sys_prompt, term, timeout=10):
+            chunks.append(delta)
+        return user_memory.normalize_pinyin("".join(chunks))
+
+    def _resolve_data_dir(self) -> Path:
+        base_dir = self.config_path.parent
+        raw = self.config.get("data_dir")
+        if isinstance(raw, str) and raw.strip():
+            p = Path(raw.strip())
+            return p if p.is_absolute() else (base_dir / p).resolve()
+        return base_dir
 
     def reload(self) -> None:
         if not self.config_path.exists():
@@ -385,6 +465,15 @@ class ServerState:
                 raise FileNotFoundError(f"配置文件不存在: {self.config_path}")
         with self.config_path.open("r", encoding="utf-8") as f:
             self.config = json.load(f)
+        self.data_dir = self._resolve_data_dir()
+        if self.memory is not None:
+            self.memory.update_data_dir(self.data_dir)
+        if self.logger is not None:
+            self.logger.update_data_dir(self.data_dir)
+
+    def close(self) -> None:
+        if self.logger is not None:
+            self.logger.close()
 
     def public_profiles(self) -> List[Dict[str, Any]]:
         out = []
@@ -446,12 +535,15 @@ def make_handler(
             self.wfile.flush()
 
         def do_GET(self) -> None:
-            path = self.path.split("?", 1)[0]
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            query = urllib.parse.parse_qs(parsed.query)
+
             if path == "/health":
                 self._send_json(200, {
                     "ok": True,
                     "service": "TypeFlow Host Server",
-                    "version": "0.2.0",
+                    "version": "0.3.0",
                     "active_profile_id": state.config.get("active_profile_id", ""),
                     "profile_count": len(state.config.get("profiles", [])),
                 })
@@ -467,10 +559,64 @@ def make_handler(
                 })
                 return
 
+            if path == "/v1/stats":
+                raw_days = (query.get("days") or ["7"])[0]
+                try:
+                    days = int(raw_days)
+                except ValueError:
+                    self._send_json(400, {"error": "days 必须为整数"})
+                    return
+                stats = state.logger.get_stats(days=days) if state.logger else {}
+                self._send_json(200, stats)
+                return
+
+            if path == "/v1/logs":
+                raw_limit = (query.get("limit") or ["50"])[0]
+                try:
+                    limit = int(raw_limit)
+                except ValueError:
+                    self._send_json(400, {"error": "limit 必须为整数"})
+                    return
+                raw_only_failed = str((query.get("only_failed") or ["false"])[0]).strip().lower()
+                only_failed = raw_only_failed in ("1", "true", "yes")
+                logs = state.logger.get_logs(limit=limit, only_failed=only_failed) if state.logger else []
+                self._send_json(200, {"logs": logs, "count": len(logs)})
+                return
+
+            if path == "/v1/memory":
+                data = state.memory.get_all() if state.memory else {"pinned": [], "learned": []}
+                self._send_json(200, data)
+                return
+
+            self._send_json(404, {"error": f"未知路径: {path}"})
+
+        def do_DELETE(self) -> None:
+            path = urllib.parse.urlsplit(self.path).path
+            if not self._check_auth():
+                return
+
+            if path == "/v1/logs":
+                if state.logger is not None:
+                    state.logger.clear_logs()
+                self._send_json(200, {"ok": True})
+                return
+
+            if path.startswith("/v1/memory/"):
+                entry_id = urllib.parse.unquote(path[len("/v1/memory/"):]).strip()
+                if not entry_id:
+                    self._send_json(400, {"error": "缺少词条 id"})
+                    return
+                deleted = state.memory.delete_entry(entry_id) if state.memory else False
+                if not deleted:
+                    self._send_json(404, {"error": f"未找到词条: {entry_id}"})
+                    return
+                self._send_json(200, {"ok": True, "deleted_id": entry_id})
+                return
+
             self._send_json(404, {"error": f"未知路径: {path}"})
 
         def do_POST(self) -> None:
-            path = self.path.split("?", 1)[0]
+            path = urllib.parse.urlsplit(self.path).path
             if not self._check_auth():
                 return
 
@@ -480,6 +626,10 @@ def make_handler(
                 req_json = json.loads(raw_body.decode("utf-8"))
             except json.JSONDecodeError:
                 self._send_json(400, {"error": "请求体不是有效的 JSON"})
+                return
+
+            if not isinstance(req_json, dict):
+                self._send_json(400, {"error": "请求体必须为 JSON 对象"})
                 return
 
             if path == "/v1/reload":
@@ -494,7 +644,82 @@ def make_handler(
                 self._handle_transform(req_json)
                 return
 
+            if path == "/v1/feedback":
+                self._handle_feedback(req_json)
+                return
+
+            if path == "/v1/memory":
+                self._handle_memory_post(req_json)
+                return
+
             self._send_json(404, {"error": f"未知路径: {path}"})
+
+        def _handle_memory_post(self, req_json: Dict[str, Any]) -> None:
+            if state.memory is None:
+                self._send_json(500, {"error": "个人记忆库未初始化"})
+                return
+
+            promote_id = str(req_json.get("promote_id", "") or "").strip()
+            if not promote_id and str(req_json.get("action", "")).lower() == "promote":
+                promote_id = str(req_json.get("id", "") or "").strip()
+
+            if promote_id:
+                item = state.memory.promote_learned(
+                    promote_id,
+                    pinyin=str(req_json.get("pinyin", "") or ""),
+                    note=str(req_json.get("note", "") or ""),
+                )
+                if item is None:
+                    self._send_json(404, {"error": f"未找到可转正的自动学习词条: {promote_id}"})
+                    return
+                self._send_json(200, {"ok": True, "item": item})
+                return
+
+            term = str(req_json.get("term", "") or "").strip()
+            if not term:
+                self._send_json(400, {"error": "缺少 term 字段"})
+                return
+            try:
+                item = state.memory.add_pinned(
+                    term=term,
+                    pinyin=str(req_json.get("pinyin", "") or ""),
+                    note=str(req_json.get("note", "") or ""),
+                )
+            except ValueError as e:
+                self._send_json(400, {"error": str(e)})
+                return
+            self._send_json(201, {"ok": True, "item": item})
+
+        def _handle_feedback(self, req_json: Dict[str, Any]) -> None:
+            request_id = str(req_json.get("request_id", "")).strip()
+            outcome = str(req_json.get("outcome", "")).strip()
+            if not request_id:
+                self._send_json(400, {"error": "缺少 request_id"})
+                return
+            if outcome not in transform_log.VALID_OUTCOMES:
+                self._send_json(400, {"error": f"不支持的 outcome: {outcome}"})
+                return
+
+            selected_index = req_json.get("selected_index")
+            if selected_index is not None:
+                try:
+                    selected_index = int(selected_index)
+                except (TypeError, ValueError):
+                    self._send_json(400, {"error": "selected_index 必须为整数"})
+                    return
+
+            fb_payload = {
+                "request_id": request_id,
+                "ts": int(time.time()),
+                "outcome": outcome,
+                "selected_index": selected_index,
+                "original": str(req_json.get("original", "") or ""),
+                "rejected": str(req_json.get("rejected", "") or ""),
+                "accepted": str(req_json.get("accepted", "") or ""),
+            }
+            if state.logger is not None:
+                state.logger.enqueue_feedback(fb_payload)
+            self._send_json(200, {"ok": True, "request_id": request_id})
 
         def _handle_transform(self, req_json: Dict[str, Any]) -> None:
             text = str(req_json.get("text", ""))
@@ -506,7 +731,10 @@ def make_handler(
                 self._send_json(400, {"error": "输入文本不能为空"})
                 return
 
-            options = req_json.get("options") if isinstance(req_json.get("options"), dict) else {}
+            raw_options = req_json.get("options") if isinstance(req_json.get("options"), dict) else {}
+            options = dict(raw_options)
+            if "preserve_colloquial" not in options:
+                options["preserve_colloquial"] = bool(state.config.get("preserve_colloquial", True))
             profile_id = req_json.get("profile_id")
             try:
                 profile = state.resolve_profile(profile_id)
@@ -514,7 +742,18 @@ def make_handler(
                 self._send_json(e.status_code, {"error": str(e)})
                 return
 
-            system_prompt = build_system_prompt(action, options)
+            matched_memory: List[Dict[str, Any]] = []
+            if action == "convert" and state.memory is not None:
+                try:
+                    matched_memory = state.memory.match_top_k(text)
+                except Exception as mem_err:
+                    sys.stderr.write(f"[TypeFlowHost] Warning: memory match failed: {mem_err}\n")
+                    matched_memory = []
+
+            injected_terms = [str(m.get("term", "")) for m in matched_memory if m.get("term")]
+            system_prompt = build_system_prompt(action, options, user_text=text, matched_memory=matched_memory)
+            request_id = transform_log.generate_request_id()
+            client_name = str(req_json.get("client", "") or self.headers.get("X-TypeFlow-Client", "") or "unknown").strip()
 
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -536,17 +775,37 @@ def make_handler(
                         self._send_sse_event({"type": "delta", "candidates": partials})
 
                 total_ms = int((time.perf_counter() - start) * 1000)
+                first_ms = ttft_ms if ttft_ms is not None else total_ms
                 final_candidates = parse_candidates(accumulated, text, action, options)
                 if not final_candidates:
                     self._send_sse_event({"type": "error", "message": "模型未返回有效文本"})
                 else:
                     self._send_sse_event({
                         "type": "done",
+                        "request_id": request_id,
                         "candidates": final_candidates,
-                        "ttft_ms": ttft_ms if ttft_ms is not None else total_ms,
+                        "ttft_ms": first_ms,
                         "total_ms": total_ms,
                         "profile_id": profile.get("id", ""),
                     })
+                    if state.logger is not None:
+                        try:
+                            state.logger.enqueue_transform(
+                                request_id=request_id,
+                                ts=int(time.time()),
+                                client=client_name,
+                                profile_id=str(profile.get("id", "")),
+                                action=action,
+                                original_input=text,
+                                raw_output=accumulated,
+                                candidates=final_candidates,
+                                options=options,
+                                first_token_ms=first_ms,
+                                total_ms=total_ms,
+                                injected_memory=injected_terms,
+                            )
+                        except Exception as log_err:
+                            sys.stderr.write(f"[TypeFlowHost] Warning: failed to enqueue transform log: {log_err}\n")
             except UpstreamError as e:
                 self._send_sse_event({"type": "error", "message": str(e)})
             except BrokenPipeError:
@@ -580,6 +839,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\nShutting down TypeFlow Host Server...")
         server.server_close()
+        state.close()
 
 
 if __name__ == "__main__":
