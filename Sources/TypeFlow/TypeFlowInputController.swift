@@ -59,15 +59,45 @@ public final class TypeFlowInputController: IMKInputController {
         resetTransientState()
 
         let config = ConfigStore.shared.config
+        var activeAsciiMode = false
         if config.enableLocalRime {
             rimeSessionID = RimeEngine.shared.ensureSession(rimeSessionID)
             if rimeSessionID != 0 {
                 let bundleID = (sender as? IMKTextInput)?.bundleIdentifier()
                 let autoAscii = config.shouldAutoAscii(bundleID: bundleID)
                 RimeEngine.shared.setAsciiMode(autoAscii, sessionID: rimeSessionID)
+                activeAsciiMode = autoAscii
             }
         }
-        Task { @MainActor in
+        let clientRef = sender as? (IMKTextInput & NSObjectProtocol)
+        Task { @MainActor [weak self, weak clientRef] in
+            InputModeStatusBar.shared.onToggleMode = { [weak self, weak clientRef] in
+                guard let self, self.rimeSessionID != 0 else { return }
+                let nextAscii = !RimeEngine.shared.isAsciiMode(sessionID: self.rimeSessionID)
+                RimeEngine.shared.setAsciiMode(nextAscii, sessionID: self.rimeSessionID)
+                InputModeStatusBar.shared.update(isAsciiMode: nextAscii)
+                let rect = clientRef.map { self.caretRect(for: $0) } ?? .zero
+                FloatingCandidatePanel.shared.show(
+                    state: .modeIndicator(isAsciiMode: nextAscii),
+                    near: rect,
+                    autoHideAfter: 0.85
+                )
+            }
+            InputModeStatusBar.shared.onOpenPreferences = {
+                PreferencesWindowController.shared.show()
+            }
+            InputModeStatusBar.shared.onSyncLexicon = {
+                let cfg = ConfigStore.shared.config
+                Task { @MainActor in
+                    await HostSyncClient.shared.syncNow(config: cfg)
+                }
+            }
+            InputModeStatusBar.shared.onRedeployRime = {
+                Task.detached(priority: .utility) {
+                    _ = RimeEngine.shared.redeploy()
+                }
+            }
+            InputModeStatusBar.shared.show(isAsciiMode: activeAsciiMode)
             HostSyncClient.shared.startBackgroundSyncLoop()
         }
     }
@@ -78,6 +108,9 @@ public final class TypeFlowInputController: IMKInputController {
         }
         super.deactivateServer(sender)
         resetTransientState()
+        Task { @MainActor in
+            InputModeStatusBar.shared.scheduleHide()
+        }
     }
 
     public override func commitComposition(_ sender: Any!) {
@@ -200,6 +233,10 @@ public final class TypeFlowInputController: IMKInputController {
         }
 
         let snap = result.snapshot
+        let asciiNow = snap.isAsciiMode
+        Task { @MainActor in
+            InputModeStatusBar.shared.update(isAsciiMode: asciiNow)
+        }
         if snap.isComposing {
             wasComposingInRime = true
             let displayPreedit = snap.preedit.isEmpty ? snap.commitTextPreview : snap.preedit
@@ -276,7 +313,17 @@ public final class TypeFlowInputController: IMKInputController {
                         Task { @MainActor in FloatingCandidatePanel.shared.hide() }
                     }
                     let currentAscii = RimeEngine.shared.isAsciiMode(sessionID: rimeSessionID)
-                    RimeEngine.shared.setAsciiMode(!currentAscii, sessionID: rimeSessionID)
+                    let newAscii = !currentAscii
+                    RimeEngine.shared.setAsciiMode(newAscii, sessionID: rimeSessionID)
+                    let rect = caretRect(for: client)
+                    Task { @MainActor in
+                        InputModeStatusBar.shared.update(isAsciiMode: newAscii)
+                        FloatingCandidatePanel.shared.show(
+                            state: .modeIndicator(isAsciiMode: newAscii),
+                            near: rect,
+                            autoHideAfter: 0.85
+                        )
+                    }
                 }
             } else {
                 leftShiftDownAlone = false
@@ -715,10 +762,46 @@ public final class TypeFlowInputController: IMKInputController {
     }
 
     private func caretRect(for client: IMKTextInput & NSObjectProtocol) -> NSRect {
+        // 1. Primary macOS IMK API (best compatibility across AppKit, Electron/Chromium, browsers, terminals)
+        var lineHeightRect = NSRect.zero
+        _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineHeightRect)
+        if isValidCaretRect(lineHeightRect) {
+            return lineHeightRect
+        }
+
+        // 2. Fallback: firstRect for marked range or selected range
         var actualRange = NSRange(location: NSNotFound, length: 0)
+        let marked = client.markedRange()
         let sel = client.selectedRange()
-        let queryRange = NSRange(location: sel.location == NSNotFound ? 0 : sel.location, length: 0)
-        return client.firstRect(forCharacterRange: queryRange, actualRange: &actualRange)
+        let queryLocation: Int
+        if marked.location != NSNotFound {
+            queryLocation = marked.location
+        } else if sel.location != NSNotFound {
+            queryLocation = sel.location
+        } else {
+            queryLocation = 0
+        }
+        let first = client.firstRect(
+            forCharacterRange: NSRange(location: queryLocation, length: 0),
+            actualRange: &actualRange
+        )
+        if isValidCaretRect(first) {
+            return first
+        }
+
+        return .zero
+    }
+
+    private func isValidCaretRect(_ rect: NSRect) -> Bool {
+        guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.size.width.isFinite, rect.size.height.isFinite else {
+            return false
+        }
+        // Many clients return (0, 0, 0, lineHeight) when caret position is unavailable
+        if abs(rect.origin.x) < 1 && abs(rect.origin.y) < 1 {
+            return false
+        }
+        return NSScreen.screens.contains { $0.frame.insetBy(dx: -120, dy: -120).contains(rect.origin) }
     }
 
     // MARK: - System Input Source Menu

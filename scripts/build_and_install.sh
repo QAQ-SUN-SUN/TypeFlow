@@ -50,7 +50,9 @@ rm -rf "$BUILD_APP"
 mkdir -p "$BUILD_APP/Contents/MacOS" "$BUILD_APP/Contents/Resources/rime" "$BUILD_APP/Contents/Frameworks"
 mv "$BIN_PATH" "$BUILD_APP/Contents/MacOS/${APP_NAME}"
 cp "$ROOT_DIR/Resources/Info.plist" "$BUILD_APP/Contents/Info.plist"
-if [[ -f "$ROOT_DIR/Resources/icon.png" ]]; then
+if [[ -f "$ROOT_DIR/Resources/TypeFlowTemplate.pdf" ]]; then
+  cp "$ROOT_DIR/Resources/TypeFlowTemplate.pdf" "$BUILD_APP/Contents/Resources/TypeFlowTemplate.pdf"
+elif [[ -f "$ROOT_DIR/Resources/icon.png" ]]; then
   cp "$ROOT_DIR/Resources/icon.png" "$BUILD_APP/Contents/Resources/icon.png"
 fi
 
