@@ -46,6 +46,18 @@ public partial class App : System.Windows.Application
         _hud.RevertClicked += () => _engine.RevertFromHud();
         _hud.AutoHidden += () => _engine.NotifyHudAutoHidden();
 
+        TsfIpcServer.Shared.ShowLoading += (action, preview, rect) =>
+            RunOnUi(() => _hud?.ShowLoading(action, preview, rect));
+
+        TsfIpcServer.Shared.ShowReady += session =>
+            RunOnUi(() => _hud?.ShowReady(session, ConfigStore.Shared.Config.CandidateAutoHideSeconds));
+
+        TsfIpcServer.Shared.ShowError += (msg, rect, sec) =>
+            RunOnUi(() => _hud?.ShowError(msg, rect, sec));
+
+        TsfIpcServer.Shared.HideHud += () =>
+            RunOnUi(() => _hud?.HideImmediate());
+
         SetupTrayIcon();
         ConfigStore.Shared.ConfigChanged += () => Dispatcher.Invoke(RebuildTrayMenu);
 
@@ -53,6 +65,22 @@ public partial class App : System.Windows.Application
         _engine.Start();
         ShowPreferences();
         _ = SyncProfilesQuietlyAsync();
+    }
+
+    private void RunOnUi(Action action)
+    {
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+        {
+            return;
+        }
+        try
+        {
+            _ = Dispatcher.InvokeAsync(action);
+        }
+        catch
+        {
+            // Ignore shutdown races.
+        }
     }
 
     private static Icon CreateTrayIcon()

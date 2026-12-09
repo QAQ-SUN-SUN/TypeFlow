@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace typeflow::tsf {
 
@@ -16,6 +17,9 @@ struct TransformResultPayload {
     HWND focusHwnd = nullptr;
     std::wstring originalText;
     std::wstring convertedText;
+    std::vector<std::wstring> candidates;
+    std::string requestId;
+    int latencyMs = 0;
 };
 
 class TextService final
@@ -59,6 +63,15 @@ private:
 
     static LRESULT CALLBACK MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static void NotifyFocusAsync(bool active, HWND focusHwnd, HWND msgHwnd) noexcept;
+    static void SendFeedbackAsync(
+        std::string requestId,
+        std::string outcome,
+        int selectedIndex,
+        std::wstring original,
+        std::wstring rejected,
+        std::wstring accepted
+    ) noexcept;
+    static void NotifyHudStateAsync(std::string action, int selectedIndex = -1) noexcept;
     static HWND GetCurrentFocusHwnd() noexcept;
 
     bool CreateMessageWindow() noexcept;
@@ -70,13 +83,17 @@ private:
     void UninitKeyEventSink() noexcept;
 
     void ResetState() noexcept;
+    void FinalizePendingCandidateSession(bool hideHud) noexcept;
     bool IsAltEnter(WPARAM wParam) const noexcept;
     bool IsUndoEsc(WPARAM wParam) const noexcept;
+    bool TryGetCandidateSwitchIndex(WPARAM wParam, size_t& outIndex) const noexcept;
+    bool TryGetCaretRect(RECT& outRect) noexcept;
 
     void TrackPassthroughKeyDown(WPARAM wParam, LPARAM lParam);
     void StartAsyncTransform(const std::string& action);
     void OnTriggerTransform(WPARAM actionCode);
     void OnApplyTransformResult(TransformResultPayload* rawPayload);
+    void SwitchCandidate(ITfContext* pic, size_t targetIndex);
     void PerformUndo(ITfContext* pic);
     bool RequestReplaceTextAsync(ITfContext* pic, LONG charsToReplace, const std::wstring& replacement);
 
@@ -89,8 +106,12 @@ private:
     uint64_t m_requestSeq;
     std::wstring m_buffer;
     std::wstring m_lastOriginal;
+    std::vector<std::wstring> m_candidates;
+    size_t m_selectedIndex;
+    std::string m_requestId;
     LONG m_lastReplacedLen;
     bool m_canUndo;
+    bool m_feedbackSent;
 };
 
 } // namespace typeflow::tsf

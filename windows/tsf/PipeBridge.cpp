@@ -4,8 +4,10 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace typeflow::tsf {
 namespace {
@@ -144,14 +146,22 @@ void AppendUtf8CodePoint(std::string& out, uint32_t cp) {
     }
 }
 
-// Lightweight parser for flat transform response JSON: {"ok":true,"text":"..."}
+struct ParsedTransformJson {
+    bool ok = false;
+    std::string text;
+    std::vector<std::string> candidates;
+    std::string requestId;
+    int latencyMs = 0;
+};
+
+// Lightweight parser for transform response JSON:
+// {"ok":true,"text":"...","candidates":[...],"requestId":"...","latencyMs":123}
 class ResponseJsonParser final {
 public:
     explicit ResponseJsonParser(const std::string& input) : m_input(input) {}
 
-    bool ParseTransformResponse(bool& outOk, std::string& outText) {
-        outOk = false;
-        outText.clear();
+    bool ParseTransformResponse(ParsedTransformJson& out) {
+        out = ParsedTransformJson{};
 
         SkipWhitespace();
         if (m_pos >= m_input.size() || m_input[m_pos] != '{') {
@@ -181,21 +191,43 @@ public:
 
             if (*key == "ok") {
                 if (MatchLiteral("true")) {
-                    outOk = true;
+                    out.ok = true;
                 } else if (MatchLiteral("false")) {
-                    outOk = false;
+                    out.ok = false;
                 } else {
                     return false;
                 }
             } else if (*key == "text") {
                 if (MatchLiteral("null")) {
-                    outText.clear();
+                    out.text.clear();
                 } else {
                     auto val = ParseString();
                     if (!val.has_value()) {
                         return false;
                     }
-                    outText = std::move(*val);
+                    out.text = std::move(*val);
+                }
+            } else if (*key == "candidates") {
+                if (MatchLiteral("null")) {
+                    out.candidates.clear();
+                } else if (!ParseStringArray(out.candidates)) {
+                    return false;
+                }
+            } else if (*key == "requestId") {
+                if (MatchLiteral("null")) {
+                    out.requestId.clear();
+                } else {
+                    auto val = ParseString();
+                    if (!val.has_value()) {
+                        return false;
+                    }
+                    out.requestId = std::move(*val);
+                }
+            } else if (*key == "latencyMs") {
+                if (MatchLiteral("null")) {
+                    out.latencyMs = 0;
+                } else if (!ParseInt(out.latencyMs)) {
+                    return false;
                 }
             } else {
                 if (!SkipValue(0)) {
@@ -313,6 +345,107 @@ private:
             }
         }
         return std::nullopt;
+    }
+
+    bool ParseStringArray(std::vector<std::string>& out) {
+        out.clear();
+        if (m_pos >= m_input.size() || m_input[m_pos] != '[') {
+            return false;
+        }
+        ++m_pos;
+
+        SkipWhitespace();
+        if (m_pos < m_input.size() && m_input[m_pos] == ']') {
+            ++m_pos;
+            return true;
+        }
+
+        for (;;) {
+            SkipWhitespace();
+            if (m_pos >= m_input.size()) {
+                return false;
+            }
+            if (m_input[m_pos] == '"') {
+                auto val = ParseString();
+                if (!val.has_value()) {
+                    return false;
+                }
+                if (!val->empty()) {
+                    out.push_back(std::move(*val));
+                }
+            } else if (!SkipValue(1)) {
+                return false;
+            }
+
+            SkipWhitespace();
+            if (m_pos < m_input.size() && m_input[m_pos] == ',') {
+                ++m_pos;
+                continue;
+            }
+            if (m_pos < m_input.size() && m_input[m_pos] == ']') {
+                ++m_pos;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    bool ParseInt(int& out) {
+        out = 0;
+        SkipWhitespace();
+        if (m_pos >= m_input.size()) {
+            return false;
+        }
+
+        bool negative = false;
+        if (m_input[m_pos] == '-') {
+            negative = true;
+            ++m_pos;
+        }
+
+        bool hasDigit = false;
+        long long value = 0;
+        while (m_pos < m_input.size() && std::isdigit(static_cast<unsigned char>(m_input[m_pos])) != 0) {
+            hasDigit = true;
+            const int digit = m_input[m_pos] - '0';
+            if (value <= (std::numeric_limits<int>::max)() / 10) {
+                value = value * 10 + digit;
+            }
+            ++m_pos;
+        }
+
+        if (m_pos < m_input.size() && m_input[m_pos] == '.') {
+            ++m_pos;
+            while (m_pos < m_input.size() && std::isdigit(static_cast<unsigned char>(m_input[m_pos])) != 0) {
+                hasDigit = true;
+                ++m_pos;
+            }
+        }
+        if (m_pos < m_input.size() && (m_input[m_pos] == 'e' || m_input[m_pos] == 'E')) {
+            ++m_pos;
+            if (m_pos < m_input.size() && (m_input[m_pos] == '+' || m_input[m_pos] == '-')) {
+                ++m_pos;
+            }
+            while (m_pos < m_input.size() && std::isdigit(static_cast<unsigned char>(m_input[m_pos])) != 0) {
+                ++m_pos;
+            }
+        }
+
+        if (!hasDigit) {
+            return false;
+        }
+
+        if (negative) {
+            value = -value;
+        }
+        if (value > (std::numeric_limits<int>::max)()) {
+            out = (std::numeric_limits<int>::max)();
+        } else if (value < (std::numeric_limits<int>::min)()) {
+            out = (std::numeric_limits<int>::min)();
+        } else {
+            out = static_cast<int>(value);
+        }
+        return true;
     }
 
     bool SkipValue(int depth) {
@@ -575,6 +708,24 @@ bool ReadLineOverlapped(HANDLE hPipe, std::string& outLine, ULONGLONG deadline) 
     return !outLine.empty();
 }
 
+void SendOneWayJson(const std::string& payload) noexcept {
+    try {
+        if (payload.empty() || !PipeBridge::IsDaemonAlive()) {
+            return;
+        }
+
+        ScopedHandle pipe = ConnectPipeWithTimeout(kNotifyConnectTimeoutMs);
+        if (!pipe.IsValid()) {
+            return;
+        }
+
+        const ULONGLONG writeDeadline = GetTickCount64() + kNotifyWriteTimeoutMs;
+        (void)WriteAllOverlapped(pipe.Get(), payload, writeDeadline);
+    } catch (...) {
+        // One-way IPC notifications are best-effort; never throw across thread boundaries.
+    }
+}
+
 } // namespace
 
 bool PipeBridge::IsDaemonAlive() noexcept {
@@ -596,11 +747,6 @@ void PipeBridge::NotifyFocus(
             return;
         }
 
-        ScopedHandle pipe = ConnectPipeWithTimeout(kNotifyConnectTimeoutMs);
-        if (!pipe.IsValid()) {
-            return;
-        }
-
         const auto hwndNum = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(focusHwnd));
         const auto msgHwndNum = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(msgHwnd));
         const auto pidNum = static_cast<unsigned long long>(pid);
@@ -617,27 +763,29 @@ void PipeBridge::NotifyFocus(
         payload += std::to_string(pidNum);
         payload += "}\n";
 
-        const ULONGLONG writeDeadline = GetTickCount64() + kNotifyWriteTimeoutMs;
-        (void)WriteAllOverlapped(pipe.Get(), payload, writeDeadline);
+        SendOneWayJson(payload);
     } catch (...) {
         // Focus sync is best-effort; never throw across thread boundaries.
     }
 }
 
-std::wstring PipeBridge::RequestTransform(
+TransformResponse PipeBridge::RequestTransform(
     const std::wstring& text,
     const std::string& action,
     HWND focusHwnd,
+    bool hasCaretRect,
+    RECT caretRect,
     DWORD timeoutMs
 ) noexcept {
+    TransformResponse response{};
     try {
         if (text.empty() || !IsDaemonAlive()) {
-            return {};
+            return response;
         }
 
         const std::string textUtf8 = WideToUtf8(text);
         if (textUtf8.empty()) {
-            return {};
+            return response;
         }
 
         const ULONGLONG deadline = GetTickCount64() + timeoutMs;
@@ -645,41 +793,143 @@ std::wstring PipeBridge::RequestTransform(
 
         ScopedHandle pipe = ConnectPipeWithTimeout(connectTimeout);
         if (!pipe.IsValid()) {
-            return {};
+            return response;
         }
 
         const auto hwndNum = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(focusHwnd));
         const std::string safeAction = action.empty() ? "convert" : action;
 
         std::string request;
-        request.reserve(textUtf8.size() + 128);
+        request.reserve(textUtf8.size() + 192);
         request += "{\"type\":\"transform\",\"action\":";
         request += EscapeJsonString(safeAction);
         request += ",\"text\":";
         request += EscapeJsonString(textUtf8);
         request += ",\"hwnd\":";
         request += std::to_string(hwndNum);
+
+        if (hasCaretRect) {
+            const LONG width = std::max<LONG>(0, caretRect.right - caretRect.left);
+            const LONG height = std::max<LONG>(0, caretRect.bottom - caretRect.top);
+            if (width > 0 || height > 0 || caretRect.left != 0 || caretRect.top != 0) {
+                request += ",\"caretRect\":{\"x\":";
+                request += std::to_string(static_cast<long long>(caretRect.left));
+                request += ",\"y\":";
+                request += std::to_string(static_cast<long long>(caretRect.top));
+                request += ",\"w\":";
+                request += std::to_string(static_cast<long long>(width));
+                request += ",\"h\":";
+                request += std::to_string(static_cast<long long>(height));
+                request += "}";
+            }
+        }
+
         request += "}\n";
 
         if (!WriteAllOverlapped(pipe.Get(), request, deadline)) {
-            return {};
+            return response;
         }
 
         std::string responseLine;
         if (!ReadLineOverlapped(pipe.Get(), responseLine, deadline)) {
-            return {};
+            return response;
         }
 
-        bool ok = false;
-        std::string convertedUtf8;
+        ParsedTransformJson parsed{};
         ResponseJsonParser parser(responseLine);
-        if (!parser.ParseTransformResponse(ok, convertedUtf8) || !ok || convertedUtf8.empty()) {
-            return {};
+        if (!parser.ParseTransformResponse(parsed) || !parsed.ok) {
+            return response;
         }
 
-        return Utf8ToWide(convertedUtf8);
+        response.text = Utf8ToWide(parsed.text);
+        response.candidates.reserve(parsed.candidates.size());
+        for (const auto& candidateUtf8 : parsed.candidates) {
+            std::wstring candidateWide = Utf8ToWide(candidateUtf8);
+            if (!candidateWide.empty()) {
+                response.candidates.push_back(std::move(candidateWide));
+            }
+        }
+
+        if (response.candidates.empty() && !response.text.empty()) {
+            response.candidates.push_back(response.text);
+        }
+        if (response.text.empty() && !response.candidates.empty()) {
+            response.text = response.candidates[0];
+        }
+        if (response.candidates.empty()) {
+            return TransformResponse{};
+        }
+
+        response.ok = true;
+        response.requestId = std::move(parsed.requestId);
+        response.latencyMs = parsed.latencyMs;
+        return response;
     } catch (...) {
-        return {};
+        return TransformResponse{};
+    }
+}
+
+void PipeBridge::SendFeedback(
+    const std::string& requestId,
+    const std::string& outcome,
+    int selectedIndex,
+    const std::wstring& original,
+    const std::wstring& rejected,
+    const std::wstring& accepted
+) noexcept {
+    try {
+        if (outcome.empty() || !IsDaemonAlive()) {
+            return;
+        }
+
+        const std::string originalUtf8 = WideToUtf8(original);
+        const std::string rejectedUtf8 = WideToUtf8(rejected);
+        const std::string acceptedUtf8 = WideToUtf8(accepted);
+
+        std::string payload;
+        payload.reserve(requestId.size() + outcome.size() + originalUtf8.size() + rejectedUtf8.size() + acceptedUtf8.size() + 160);
+        payload += "{\"type\":\"feedback\",\"requestId\":";
+        payload += EscapeJsonString(requestId);
+        payload += ",\"outcome\":";
+        payload += EscapeJsonString(outcome);
+        payload += ",\"selectedIndex\":";
+        payload += std::to_string(selectedIndex);
+        payload += ",\"original\":";
+        payload += EscapeJsonString(originalUtf8);
+        payload += ",\"rejected\":";
+        payload += EscapeJsonString(rejectedUtf8);
+        payload += ",\"accepted\":";
+        payload += EscapeJsonString(acceptedUtf8);
+        payload += "}\n";
+
+        SendOneWayJson(payload);
+    } catch (...) {
+        // Feedback reporting is best-effort; never throw across thread boundaries.
+    }
+}
+
+void PipeBridge::NotifyHudState(
+    const std::string& action,
+    int selectedIndex
+) noexcept {
+    try {
+        if (action.empty() || !IsDaemonAlive()) {
+            return;
+        }
+
+        std::string payload;
+        payload.reserve(64);
+        payload += "{\"type\":\"hud\",\"action\":";
+        payload += EscapeJsonString(action);
+        if (action == "select") {
+            payload += ",\"index\":";
+            payload += std::to_string(selectedIndex);
+        }
+        payload += "}\n";
+
+        SendOneWayJson(payload);
+    } catch (...) {
+        // HUD state sync is best-effort; never throw across thread boundaries.
     }
 }
 

@@ -101,4 +101,95 @@ STDMETHODIMP ReplaceTextEditSession::DoEditSession(TfEditCookie ec) {
     return hr;
 }
 
+GetCaretRectEditSession::GetCaretRectEditSession(
+    ITfContext* pContext,
+    RECT* pOutRect,
+    bool* pOutSucceeded
+) noexcept
+    : m_cRef(1),
+      m_pContext(pContext),
+      m_pOutRect(pOutRect),
+      m_pOutSucceeded(pOutSucceeded) {
+    if (m_pContext != nullptr) {
+        m_pContext->AddRef();
+    }
+}
+
+GetCaretRectEditSession::~GetCaretRectEditSession() noexcept {
+    if (m_pContext != nullptr) {
+        m_pContext->Release();
+        m_pContext = nullptr;
+    }
+}
+
+STDMETHODIMP GetCaretRectEditSession::QueryInterface(REFIID riid, void** ppvObj) {
+    if (ppvObj == nullptr) {
+        return E_INVALIDARG;
+    }
+    *ppvObj = nullptr;
+
+    if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ITfEditSession)) {
+        *ppvObj = static_cast<ITfEditSession*>(this);
+        AddRef();
+        return S_OK;
+    }
+
+    return E_NOINTERFACE;
+}
+
+STDMETHODIMP_(ULONG) GetCaretRectEditSession::AddRef() {
+    return static_cast<ULONG>(InterlockedIncrement(&m_cRef));
+}
+
+STDMETHODIMP_(ULONG) GetCaretRectEditSession::Release() {
+    const LONG count = InterlockedDecrement(&m_cRef);
+    if (count == 0) {
+        delete this;
+    }
+    return static_cast<ULONG>(count);
+}
+
+STDMETHODIMP GetCaretRectEditSession::DoEditSession(TfEditCookie ec) {
+    if (m_pOutSucceeded != nullptr) {
+        *m_pOutSucceeded = false;
+    }
+    if (m_pOutRect != nullptr) {
+        *m_pOutRect = RECT{};
+    }
+    if (m_pContext == nullptr) {
+        return E_FAIL;
+    }
+
+    TF_SELECTION selection{};
+    ULONG fetched = 0;
+    HRESULT hr = m_pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &selection, &fetched);
+    if (FAILED(hr) || fetched == 0 || selection.range == nullptr) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    ITfRange* pRange = selection.range;
+    hr = pRange->Collapse(ec, TF_ANCHOR_END);
+    if (SUCCEEDED(hr)) {
+        ITfContextView* pView = nullptr;
+        hr = m_pContext->GetActiveView(&pView);
+        if (SUCCEEDED(hr) && pView != nullptr) {
+            RECT rc{};
+            BOOL fClipped = FALSE;
+            hr = pView->GetTextExt(ec, pRange, &rc, &fClipped);
+            pView->Release();
+            if (SUCCEEDED(hr)) {
+                if (m_pOutRect != nullptr) {
+                    *m_pOutRect = rc;
+                }
+                if (m_pOutSucceeded != nullptr) {
+                    *m_pOutSucceeded = true;
+                }
+            }
+        }
+    }
+
+    pRange->Release();
+    return hr;
+}
+
 } // namespace typeflow::tsf
