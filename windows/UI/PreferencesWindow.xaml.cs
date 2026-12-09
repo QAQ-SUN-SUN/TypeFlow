@@ -62,6 +62,8 @@ public partial class PreferencesWindow : Window
             TermsTextBox.Text = string.Join(", ", cfg.ProtectedTerms);
             TermsCountText.Text = $"当前已保护 {cfg.ProtectedTerms.Count} 个词汇";
             PlayModelLabel.Text = $"当前模型：{cfg.GetActiveProfileDisplayName()}";
+            AutoCheckUpdatesCheck.IsChecked = cfg.AutoCheckUpdates;
+            VersionStatusText.Text = $"当前版本：v{UpdateManager.CurrentVersion}";
         }
         finally
         {
@@ -113,6 +115,41 @@ public partial class PreferencesWindow : Window
         {
             ConfigStore.Shared.Update(cfg => cfg.SelectedProfileId = prof.Id);
             PlayModelLabel.Text = $"当前模型：{prof.Name}";
+        }
+    }
+
+    private void AutoCheckUpdatesCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_loadingUi) return;
+        ConfigStore.Shared.Update(cfg => cfg.AutoCheckUpdates = AutoCheckUpdatesCheck.IsChecked == true);
+    }
+
+    private async void CheckUpdateBtn_Click(object sender, RoutedEventArgs e)
+    {
+        CheckUpdateBtn.IsEnabled = false;
+        VersionStatusText.Text = "正在检查更新…";
+        try
+        {
+            var res = await UpdateManager.Shared.CheckForUpdatesAsync(ConfigStore.Shared.Config, force: true);
+            if (!res.HasUpdate)
+            {
+                VersionStatusText.Text = $"当前已是最新版本（v{UpdateManager.CurrentVersion}）";
+                return;
+            }
+
+            VersionStatusText.Text = $"发现新版本 v{res.LatestVersion}（当前 v{res.CurrentVersion}）";
+            if (System.Windows.Application.Current is App app)
+            {
+                await app.CheckAndPromptUpdateAsync(interactive: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            VersionStatusText.Text = $"检查更新失败：{ex.Message}";
+        }
+        finally
+        {
+            CheckUpdateBtn.IsEnabled = true;
         }
     }
 

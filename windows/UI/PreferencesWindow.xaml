@@ -73,9 +73,16 @@
                         </ListBox.ItemTemplate>
                     </ListBox>
 
-                    <TextBlock Grid.Row="3"
-                               Text="提示：在主机端 server/config.json 中管理各模型的 API Key 与接口配置，客户端只需点击「拉取主机模型列表」即可切换。"
-                               Foreground="#6B7280" FontSize="11.5" Margin="2,8,0,0" TextWrapping="Wrap"/>
+                    <DockPanel Grid.Row="3" Margin="2,8,0,0">
+                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+                            <CheckBox x:Name="AutoCheckUpdatesCheck" Content="自动检查更新" VerticalAlignment="Center" Margin="0,0,10,0"
+                                      Checked="AutoCheckUpdatesCheck_Changed" Unchecked="AutoCheckUpdatesCheck_Changed"/>
+                            <Button x:Name="CheckUpdateBtn" Content="检查更新" Padding="10,4" Click="CheckUpdateBtn_Click"/>
+                        </StackPanel>
+                        <TextBlock x:Name="VersionStatusText"
+                                   Text="客户端版本：v0.4.0"
+                                   Foreground="#6B7280" FontSize="11.5" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                    </DockPanel>
                 </Grid>
             </TabItem>
 

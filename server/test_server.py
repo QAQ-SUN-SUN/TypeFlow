@@ -661,6 +661,155 @@ class TypeFlowServerTests(unittest.TestCase):
                 httpd.server_close()
                 state.close()
 
+    def test_update_manager_semver_and_all_platforms(self):
+        import update_manager
+
+        self.assertEqual(update_manager.compare_versions("0.4.0", "0.3.9"), 1)
+        self.assertEqual(update_manager.compare_versions("v0.4.0", "0.4.0"), 0)
+        self.assertEqual(update_manager.compare_versions("0.4.0-beta.1", "0.4.0"), -1)
+
+        fake_release = {
+            "tag_name": "v0.5.0",
+            "html_url": "https://github.com/QAQ-SUN-SUN/TypeFlow/releases/tag/v0.5.0",
+            "body": "Release notes for v0.5.0",
+            "published_at": "2026-12-09T10:00:00Z",
+            "prerelease": False,
+            "tarball_url": "https://api.github.com/repos/QAQ-SUN-SUN/TypeFlow/tarball/v0.5.0",
+            "assets": [
+                {"name": "TypeFlow.exe", "browser_download_url": "https://example.com/TypeFlow.exe", "size": 1000},
+                {"name": "TypeFlow-Windows-TSF-x64.zip", "browser_download_url": "https://example.com/TypeFlow-Windows-TSF-x64.zip", "size": 500},
+                {"name": "TypeFlow-macOS-universal.dmg", "browser_download_url": "https://example.com/TypeFlow-macOS-universal.dmg", "size": 2000},
+                {"name": "TypeFlow-iOS-unsigned.ipa", "browser_download_url": "https://example.com/TypeFlow-iOS-unsigned.ipa", "size": 3000},
+                {"name": "update-manifest.json", "browser_download_url": "https://example.com/update-manifest.json", "size": 200},
+            ],
+        }
+        fake_manifest = {
+            "latest_version": "0.5.0",
+            "min_supported_version": "0.2.0",
+            "mandatory": False,
+            "platforms": {
+                "windows": {
+                    "assets": {
+                        "app_exe": {"sha256": "aaa111"},
+                        "tsf_package": {"sha256": "bbb222", "tsf_dll_sha256": "ccc333"},
+                    }
+                },
+                "macos": {"sparkle_appcast_url": "https://example.com/appcast.xml"},
+                "ios": {"altstore_source_url": "https://example.com/altstore.json"},
+            },
+        }
+
+        calls = []
+
+        def fake_fetcher(url, headers, timeout):
+            calls.append(url)
+            if url.endswith("update-manifest.json"):
+                return fake_manifest
+            return fake_release
+
+        mgr = update_manager.UpdateManager(config={}, http_get_json=fake_fetcher)
+
+        win = mgr.check_update("windows", current_version="0.3.0", arch="x64")
+        self.assertTrue(win["has_update"])
+        self.assertFalse(win["mandatory"])
+        self.assertEqual(win["download_url"], "https://example.com/TypeFlow.exe")
+        self.assertEqual(win["sha256"], "aaa111")
+        self.assertEqual(win["assets"]["tsf_package"]["tsf_dll_sha256"], "ccc333")
+
+        # Below min_supported_version => mandatory=True
+        win_old = mgr.check_update("windows", current_version="0.1.0", arch="x64")
+        self.assertTrue(win_old["mandatory"])
+
+        # macOS & iOS reserved interfaces
+        mac = mgr.check_update("macos", current_version="0.4.0", arch="arm64")
+        self.assertEqual(mac["install_strategy"], "macos-dmg-or-sparkle")
+        self.assertEqual(mac["download_url"], "https://example.com/TypeFlow-macOS-universal.dmg")
+        self.assertEqual(mac["sparkle_appcast_url"], "https://example.com/appcast.xml")
+
+        ios = mgr.check_update("ios", current_version="0.5.0", arch="arm64")
+        self.assertFalse(ios["has_update"])
+        self.assertEqual(ios["install_strategy"], "ios-sideload-ipa")
+        self.assertEqual(ios["download_url"], "https://example.com/TypeFlow-iOS-unsigned.ipa")
+        self.assertEqual(ios["altstore_source_url"], "https://example.com/altstore.json")
+
+        # Cache should avoid duplicate GitHub fetches
+        self.assertEqual(len(calls), 2)
+
+        with self.assertRaises(ValueError):
+            mgr.check_update("android", current_version="0.1.0")
+
+    def test_updates_http_endpoints_auth_and_routing(self):
+        import update_manager
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            cfg_path.write_text(json.dumps({
+                "access_token": "updtok",
+                "active_profile_id": "p1",
+                "profiles": [{"id": "p1", "name": "P1", "provider": "openai", "base_url": "http://127.0.0.1:9", "api_key": "k", "model": "m"}],
+            }), encoding="utf-8")
+
+            state = srv.ServerState(cfg_path)
+            fake_release = {
+                "tag_name": "v0.6.0",
+                "html_url": "https://github.com/QAQ-SUN-SUN/TypeFlow/releases/tag/v0.6.0",
+                "body": "v0.6.0",
+                "published_at": "2026-12-09T12:00:00Z",
+                "prerelease": False,
+                "tarball_url": "https://example.com/v0.6.0.tar.gz",
+                "assets": [
+                    {"name": "TypeFlow.exe", "browser_download_url": "https://example.com/TypeFlow.exe", "size": 1234},
+                ],
+            }
+            state.updater = update_manager.UpdateManager(
+                config=state.config,
+                http_get_json=lambda url, h, t: fake_release,
+            )
+
+            handler_cls = srv.make_handler(state, upstream_streamer=lambda p, s, u: iter(["ok"]))
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                # 1. Unauthorized check returns 401
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/updates/check?platform=windows&current_version=0.2.0")
+                self.assertEqual(ctx.exception.code, 401)
+
+                # 2. Authorized check returns 200
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/updates/check?platform=windows&current_version=0.2.0",
+                    headers={"Authorization": "Bearer updtok"},
+                )
+                with urllib.request.urlopen(req) as r:
+                    data = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(data["has_update"])
+                self.assertEqual(data["latest_version"], "0.6.0")
+
+                # 3. Manifest endpoint returns all 4 platforms
+                req_m = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/updates/manifest",
+                    headers={"Authorization": "Bearer updtok"},
+                )
+                with urllib.request.urlopen(req_m) as r:
+                    manifest = json.loads(r.read().decode("utf-8"))
+                for plat in ("windows", "macos", "ios", "server"):
+                    self.assertIn(plat, manifest["platforms"])
+
+                # 4. Unsupported platform returns 400
+                req_bad = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/updates/check?platform=unknown",
+                    headers={"Authorization": "Bearer updtok"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    urllib.request.urlopen(req_bad)
+                self.assertEqual(ctx2.exception.code, 400)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                state.close()
+
 
 if __name__ == "__main__":
     unittest.main()
