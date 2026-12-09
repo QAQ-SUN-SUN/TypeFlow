@@ -613,6 +613,7 @@ class ServerState:
             config_getter=lambda: self.config,
             pinyin_completer=pinyin_completer or self._complete_pinyin_with_active_profile,
             on_auto_sync=self._on_memory_auto_sync,
+            on_pinned_sync=self._on_memory_pinned_sync,
         )
         self.logger = transform_log.TransformLogger(
             data_dir=self.data_dir,
@@ -620,6 +621,21 @@ class ServerState:
             on_feedback=self.memory.learn_from_feedback,
         )
         self.updater = update_manager.UpdateManager(config=self.config)
+
+    def _on_memory_pinned_sync(self, pinned_item: Dict[str, Any]) -> None:
+        if self.lexicon is None:
+            return
+        term = str(pinned_item.get("term", "") or "").strip()
+        if not term:
+            return
+        self.lexicon.upsert_entry(
+            term=term,
+            pinyin=str(pinned_item.get("pinyin", "") or ""),
+            weight=500,
+            source="pinned",
+            note=str(pinned_item.get("note", "") or ""),
+            device_id="host-memory",
+        )
 
     def _on_memory_auto_sync(self, learned_item: Dict[str, Any]) -> None:
         if self.lexicon is None:
@@ -1046,15 +1062,6 @@ def make_handler(
                 if item is None:
                     self._send_json(404, {"error": f"未找到可转正的自动学习词条: {promote_id}"})
                     return
-                if state.lexicon is not None:
-                    state.lexicon.upsert_entry(
-                        term=str(item.get("term", "")),
-                        pinyin=str(item.get("pinyin", "")),
-                        weight=500,
-                        source="pinned",
-                        note=str(item.get("note", "")),
-                        device_id="host-memory",
-                    )
                 self._send_json(200, {"ok": True, "item": item})
                 return
 
@@ -1071,15 +1078,6 @@ def make_handler(
             except ValueError as e:
                 self._send_json(400, {"error": str(e)})
                 return
-            if state.lexicon is not None:
-                state.lexicon.upsert_entry(
-                    term=str(item.get("term", "")),
-                    pinyin=str(item.get("pinyin", "")),
-                    weight=500,
-                    source="pinned",
-                    note=str(item.get("note", "")),
-                    device_id="host-memory",
-                )
             self._send_json(201, {"ok": True, "item": item})
 
         def _handle_feedback(self, req_json: Dict[str, Any]) -> None:

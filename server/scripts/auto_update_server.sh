@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # TypeFlow Host Server 自动更新脚本（带单元测试校验 + /health 自检 + 失败自动回滚）
-# 绝不修改或覆盖 config.json、user_memory.json、logs/ 与 egress_guard.py。
+# 绝不修改或覆盖 config.json、user_memory.json、lexicon_sync.json、logs/ 与 egress_guard.py。
 #
 # 用法：
 #   sudo ./auto_update_server.sh
@@ -24,6 +24,7 @@ DEPLOY_FILES=(
   "typeflow_server.py"
   "transform_log.py"
   "user_memory.py"
+  "lexicon_sync.py"
   "update_manager.py"
 )
 TEST_FILES=(
@@ -83,10 +84,14 @@ fi
 
 # 1. 语法编译检查与单元测试验证（在临时目录执行，零污染线上）
 log "Running py_compile and unit tests on staged files ..."
-python3 -m py_compile "${TMP_DIR}/typeflow_server.py" "${TMP_DIR}/transform_log.py" "${TMP_DIR}/user_memory.py" "${TMP_DIR}/update_manager.py"
+COMPILE_TARGETS=()
+for f in "${DEPLOY_FILES[@]}"; do
+  COMPILE_TARGETS+=("${TMP_DIR}/${f}")
+done
+python3 -m py_compile "${COMPILE_TARGETS[@]}"
 python3 -m unittest discover -s "${TMP_DIR}" -p "test_*.py" -v
 
-# 2. 备份现有文件（只备份要替换的 .py，不动 config.json / egress_guard.py）
+# 2. 备份现有文件（只备份要替换的 .py，不动 config.json / user_memory.json / lexicon_sync.json / egress_guard.py）
 STAMP="$(date -u '+%Y%m%d%H%M%S')"
 BACKUP_DIR="${INSTALL_DIR}/.update-backup-${STAMP}"
 mkdir -p "${BACKUP_DIR}"

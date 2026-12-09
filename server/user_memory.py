@@ -121,11 +121,13 @@ class UserMemoryStore:
         config_getter: Callable[[], Dict[str, Any]],
         pinyin_completer: Optional[Callable[[str], str]] = None,
         on_auto_sync: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_pinned_sync: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self._data_dir = Path(data_dir)
         self._config_getter = config_getter
         self._pinyin_completer = pinyin_completer
         self._on_auto_sync = on_auto_sync
+        self._on_pinned_sync = on_pinned_sync
         self._lock = threading.Lock()
         self._data: Dict[str, List[Dict[str, Any]]] = {"pinned": [], "learned": []}
         self._load_locked()
@@ -226,10 +228,20 @@ class UserMemoryStore:
                 item_copy = dict(item)
                 need_complete = not py_clean
 
+        self._emit_pinned_sync(item_copy)
+
         if need_complete and self._pinyin_completer is not None and self._memory_cfg().get("auto_complete_pinyin", True):
             self._spawn_pinyin_completion(item_copy["id"], term_clean)
 
         return item_copy
+
+    def _emit_pinned_sync(self, item: Dict[str, Any]) -> None:
+        if self._on_pinned_sync is None:
+            return
+        try:
+            self._on_pinned_sync(dict(item))
+        except Exception as e:
+            sys.stderr.write(f"[TypeFlowHost] Warning: pinned-sync callback failed: {e}\n")
 
     def _spawn_pinyin_completion(self, item_id: str, term: str) -> None:
         completer = self._pinyin_completer
@@ -241,12 +253,16 @@ class UserMemoryStore:
                 completed = normalize_pinyin(completer(term))
                 if not completed:
                     return
+                updated_copy: Optional[Dict[str, Any]] = None
                 with self._lock:
                     for item in self._data["pinned"]:
                         if item.get("id") == item_id and not item.get("pinyin"):
                             item["pinyin"] = completed
                             self._save_locked()
+                            updated_copy = dict(item)
                             break
+                if updated_copy is not None:
+                    self._emit_pinned_sync(updated_copy)
             except Exception as e:
                 sys.stderr.write(f"[TypeFlowHost] Warning: async pinyin completion failed: {e}\n")
 
@@ -276,17 +292,26 @@ class UserMemoryStore:
                     if py and not existing.get("pinyin"):
                         existing["pinyin"] = py
                     self._save_locked()
-                    return dict(existing)
+                    result_copy = dict(existing)
+                    need_complete = not result_copy.get("pinyin")
+                    break
+            else:
+                pinned = {
+                    "id": f"pin_{uuid.uuid4().hex[:8]}",
+                    "term": term,
+                    "pinyin": py,
+                    "note": note_val,
+                }
+                self._data["pinned"].append(pinned)
+                self._save_locked()
+                result_copy = dict(pinned)
+                need_complete = not py
 
-            pinned = {
-                "id": f"pin_{uuid.uuid4().hex[:8]}",
-                "term": term,
-                "pinyin": py,
-                "note": note_val,
-            }
-            self._data["pinned"].append(pinned)
-            self._save_locked()
-            return dict(pinned)
+        self._emit_pinned_sync(result_copy)
+        if need_complete and self._pinyin_completer is not None and self._memory_cfg().get("auto_complete_pinyin", True):
+            self._spawn_pinyin_completion(result_copy["id"], term)
+
+        return result_copy
 
     def pop_entry(self, entry_id: str) -> Optional[Dict[str, Any]]:
         target_id = (entry_id or "").strip()
