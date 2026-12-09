@@ -43,7 +43,13 @@ public final class HostSyncClient: ObservableObject {
 
     private let session: URLSession
     private let versionDefaultsKey = "com.local.inputmethod.TypeFlow.lexiconVersion.v1"
+    private let learningVersionKey = "com.local.inputmethod.TypeFlow.learningVersion.v1"
     private var backgroundTask: Task<Void, Never>?
+    private var idleRedeployTask: Task<Void, Never>?
+    private var pendingEvents: [[String: Any]] = []
+    private var learningVersion: Int = 0
+    private var lastTypingUptime: TimeInterval = 0
+    private let maxPendingEvents = 200
 
     private init() {
         let cfg = URLSessionConfiguration.default
@@ -51,6 +57,150 @@ public final class HostSyncClient: ObservableObject {
         cfg.timeoutIntervalForResource = 20
         self.session = URLSession(configuration: cfg)
         self.lexiconVersion = UserDefaults.standard.integer(forKey: versionDefaultsKey)
+        self.learningVersion = UserDefaults.standard.integer(forKey: learningVersionKey)
+    }
+
+    public func markTypingActivity() {
+        lastTypingUptime = ProcessInfo.processInfo.systemUptime
+    }
+
+    public func recordCommit(
+        code: String,
+        text: String,
+        rank: Int,
+        top1: String,
+        prevText: String,
+        bundleID: String?
+    ) {
+        if LocalPrivacyRedactor.shouldDropEvent(
+            fields: [code, text, top1, prevText],
+            contextHint: prevText,
+            bundleID: bundleID
+        ) {
+            return
+        }
+        LocalCandidateReranker.shared.recordLocalCommit(code: code, text: text, rank: rank, prevText: prevText)
+        let ev: [String: Any] = [
+            "type": "commit",
+            "ts": Int(Date().timeIntervalSince1970),
+            "device": "macos-\(Host.current().localizedName ?? "mac")",
+            "code": code,
+            "text": text,
+            "rank": rank,
+            "top1": top1,
+            "prev_text": prevText
+        ]
+        enqueueLearningEvent(ev)
+    }
+
+    public func recordRetype(
+        abandonedCode: String,
+        finalCode: String,
+        finalText: String,
+        prevText: String,
+        bundleID: String?
+    ) {
+        if LocalPrivacyRedactor.shouldDropEvent(
+            fields: [abandonedCode, finalCode, finalText, prevText],
+            contextHint: prevText,
+            bundleID: bundleID
+        ) {
+            return
+        }
+        let ev: [String: Any] = [
+            "type": "retype",
+            "ts": Int(Date().timeIntervalSince1970),
+            "device": "macos-\(Host.current().localizedName ?? "mac")",
+            "abandoned_code": abandonedCode,
+            "final_code": finalCode,
+            "final_text": finalText
+        ]
+        enqueueLearningEvent(ev)
+    }
+
+    public func recordAIFix(
+        rawCode: String,
+        rejected: String,
+        accepted: String,
+        bundleID: String?
+    ) {
+        if LocalPrivacyRedactor.shouldDropEvent(
+            fields: [rawCode, rejected, accepted],
+            contextHint: rawCode,
+            bundleID: bundleID
+        ) {
+            return
+        }
+        let ev: [String: Any] = [
+            "type": "ai_fix",
+            "ts": Int(Date().timeIntervalSince1970),
+            "device": "macos-\(Host.current().localizedName ?? "mac")",
+            "raw_code": rawCode,
+            "rejected": rejected,
+            "accepted": accepted
+        ]
+        enqueueLearningEvent(ev)
+    }
+
+    private func enqueueLearningEvent(_ event: [String: Any]) {
+        if pendingEvents.count >= maxPendingEvents {
+            pendingEvents.removeFirst(pendingEvents.count - maxPendingEvents + 1)
+        }
+        pendingEvents.append(event)
+        if pendingEvents.count >= 15 {
+            let cfg = ConfigStore.shared.config
+            Task { [weak self] in
+                await self?.flushLearningEvents(config: cfg)
+            }
+        }
+    }
+
+    public func flushLearningEvents(config: TypeFlowConfig) async {
+        guard !pendingEvents.isEmpty,
+              config.enableAutoLexiconSync,
+              let base = normalizedBaseURL(from: config.hostServerURL) else {
+            return
+        }
+        let batch = pendingEvents
+        pendingEvents.removeAll()
+
+        let url = base.appendingPathComponent("v1/learning/events")
+        var req = authorizedRequest(url: url, method: "POST", token: config.hostAccessToken)
+        let payload: [String: Any] = [
+            "device_id": "macos-\(Host.current().localizedName ?? "mac")",
+            "events": batch
+        ]
+        do {
+            req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            let (_, response) = try await session.data(for: req)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                // Re-queue on transient server error
+                if pendingEvents.count + batch.count <= maxPendingEvents {
+                    pendingEvents.insert(contentsOf: batch, at: 0)
+                }
+            }
+        } catch {
+            if pendingEvents.count + batch.count <= maxPendingEvents {
+                pendingEvents.insert(contentsOf: batch, at: 0)
+            }
+        }
+    }
+
+    private func scheduleIdleRedeploy() {
+        idleRedeployTask?.cancel()
+        idleRedeployTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let idle = ProcessInfo.processInfo.systemUptime - self.lastTypingUptime
+                if idle >= 3.0 {
+                    await Task.detached(priority: .utility) {
+                        _ = RimeEngine.shared.redeploy()
+                    }.value
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
     }
 
     public func startBackgroundSyncLoop() {
@@ -79,43 +229,89 @@ public final class HostSyncClient: ObservableObject {
         defer { isSyncing = false }
 
         do {
-            let rimeURL = base.appendingPathComponent("v1/lexicon/sync")
-            var comps = URLComponents(url: rimeURL, resolvingAgainstBaseURL: false)
-            comps?.queryItems = [URLQueryItem(name: "format", value: "rime")]
-            guard let finalURL = comps?.url else { throw HostSyncError.invalidHostURL }
+            await flushLearningEvents(config: config)
 
-            let req = authorizedRequest(url: finalURL, method: "GET", token: config.hostAccessToken)
-            let (data, response) = try await session.data(for: req)
-            guard let http = response as? HTTPURLResponse else {
-                throw HostSyncError.httpError(0, "无响应")
-            }
-            guard (200...299).contains(http.statusCode) else {
-                let body = String(data: data, encoding: .utf8) ?? ""
-                throw HostSyncError.httpError(http.statusCode, body)
-            }
+            // Prefer new unified /v1/learning/bundle endpoint; fallback gracefully to /v1/lexicon/sync
+            let bundleSynced = await syncLearningBundleIfSupported(base: base, config: config)
+            if !bundleSynced {
+                let rimeURL = base.appendingPathComponent("v1/lexicon/sync")
+                var comps = URLComponents(url: rimeURL, resolvingAgainstBaseURL: false)
+                comps?.queryItems = [URLQueryItem(name: "format", value: "rime")]
+                guard let finalURL = comps?.url else { throw HostSyncError.invalidHostURL }
 
-            let remoteVer = Int(http.value(forHTTPHeaderField: "X-TypeFlow-Lexicon-Version") ?? "0") ?? 0
-            let yaml = String(data: data, encoding: .utf8) ?? ""
+                let req = authorizedRequest(url: finalURL, method: "GET", token: config.hostAccessToken)
+                let (data, response) = try await session.data(for: req)
+                guard let http = response as? HTTPURLResponse else {
+                    throw HostSyncError.httpError(0, "无响应")
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    let body = String(data: data, encoding: .utf8) ?? ""
+                    throw HostSyncError.httpError(http.statusCode, body)
+                }
 
-            var redeployed = false
-            if !yaml.isEmpty && (remoteVer > lexiconVersion || remoteVer == 0) {
-                redeployed = try await Task.detached(priority: .utility) {
-                    try RimeEngine.shared.updateUserDictionary(yamlContent: yaml)
-                }.value
-                lexiconVersion = remoteVer
-                UserDefaults.standard.set(remoteVer, forKey: versionDefaultsKey)
+                let remoteVer = Int(http.value(forHTTPHeaderField: "X-TypeFlow-Lexicon-Version") ?? "0") ?? 0
+                let yaml = String(data: data, encoding: .utf8) ?? ""
+
+                if !yaml.isEmpty && (remoteVer > lexiconVersion || remoteVer == 0) {
+                    try await Task.detached(priority: .utility) {
+                        try RimeEngine.shared.writeUserLearningFiles(userDictYAML: yaml, typoPatchYAML: nil)
+                    }.value
+                    scheduleIdleRedeploy()
+                    lexiconVersion = remoteVer
+                    UserDefaults.standard.set(remoteVer, forKey: versionDefaultsKey)
+                }
             }
 
             try await fetchEntries(config: config)
             let timeStr = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short)
-            lastSyncStatus = redeployed
-                ? "已同步 v\(remoteVer) 并更新本地词库（\(timeStr)）"
-                : "词库已是最新 v\(remoteVer)（\(timeStr)）"
+            lastSyncStatus = "已同步（词库 v\(lexiconVersion) / 学习 v\(learningVersion)，\(timeStr)）"
         } catch {
             if !silent {
                 lastSyncStatus = error.localizedDescription
             }
         }
+    }
+
+    private func syncLearningBundleIfSupported(base: URL, config: TypeFlowConfig) async -> Bool {
+        let bundleURL = base.appendingPathComponent("v1/learning/bundle")
+        var comps = URLComponents(url: bundleURL, resolvingAgainstBaseURL: false)
+        comps?.queryItems = [URLQueryItem(name: "since", value: "\(learningVersion)")]
+        guard let finalURL = comps?.url else { return false }
+
+        let req = authorizedRequest(url: finalURL, method: "GET", token: config.hostAccessToken)
+        guard let (data, response) = try? await session.data(for: req),
+              let http = response as? HTTPURLResponse else {
+            return false
+        }
+        if http.statusCode == 304 {
+            return true
+        }
+        guard (200...299).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+
+        let remoteVer = json["version"] as? Int ?? learningVersion
+        let unigrams = json["unigram_boost"] as? [String: [[Any]]] ?? [:]
+        let bigrams = json["context_bigrams"] as? [String: [[Any]]] ?? [:]
+        LocalCandidateReranker.shared.applySyncedBundle(
+            version: remoteVer,
+            unigramBoost: unigrams,
+            contextBigrams: bigrams
+        )
+
+        let dictYAML = json["rime_user_dict_yaml"] as? String
+        let typoYAML = json["rime_typo_custom_yaml"] as? String
+        if (dictYAML != nil || typoYAML != nil) && (remoteVer > learningVersion || remoteVer == 0) {
+            try? await Task.detached(priority: .utility) {
+                try RimeEngine.shared.writeUserLearningFiles(userDictYAML: dictYAML, typoPatchYAML: typoYAML)
+            }.value
+            scheduleIdleRedeploy()
+        }
+
+        learningVersion = remoteVer
+        UserDefaults.standard.set(remoteVer, forKey: learningVersionKey)
+        return true
     }
 
     public func fetchEntries(config: TypeFlowConfig) async throws {

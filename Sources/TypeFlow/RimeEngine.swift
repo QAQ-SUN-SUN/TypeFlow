@@ -156,18 +156,31 @@ public final class RimeEngine {
     }
 
     public func updateUserDictionary(yamlContent: String) throws -> Bool {
+        try writeUserFile(named: "typeflow_user.dict.yaml", content: yamlContent)
+        return redeploy()
+    }
+
+    public func writeUserLearningFiles(userDictYAML: String?, typoPatchYAML: String?) throws {
         ensureStarted()
+        if let dict = userDictYAML, !dict.isEmpty {
+            try writeUserFile(named: "typeflow_user.dict.yaml", content: dict)
+        }
+        if let typo = typoPatchYAML, !typo.isEmpty {
+            try writeUserFile(named: "typeflow_typo.custom.yaml", content: typo)
+        }
+    }
+
+    private func writeUserFile(named fileName: String, content: String) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: userDataDir, withIntermediateDirectories: true)
-        let target = userDataDir.appendingPathComponent("typeflow_user.dict.yaml")
-        let tmp = userDataDir.appendingPathComponent(".typeflow_user.dict.yaml.tmp")
-        try yamlContent.write(to: tmp, atomically: true, encoding: .utf8)
+        let target = userDataDir.appendingPathComponent(fileName)
+        let tmp = userDataDir.appendingPathComponent(".\(fileName).tmp")
+        try content.write(to: tmp, atomically: true, encoding: .utf8)
         if fm.fileExists(atPath: target.path) {
             _ = try fm.replaceItemAt(target, withItemAt: tmp)
         } else {
             try fm.moveItem(at: tmp, to: target)
         }
-        return redeploy()
     }
 
     public func createSession() -> TFRimeSessionId {
