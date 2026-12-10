@@ -202,6 +202,9 @@ def is_event_sensitive(
         (str(event.get("raw_code", "") or ""), prev_text),
         (str(event.get("rejected", "") or ""), prev_text),
         (str(event.get("accepted", "") or ""), prev_text),
+        (str(event.get("original_code", "") or ""), prev_text),
+        (str(event.get("original_text", "") or ""), prev_text),
+        (str(event.get("kept_text", "") or ""), prev_text),
     ]
     for value, hint in fields_to_check:
         if not value:

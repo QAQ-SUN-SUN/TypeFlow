@@ -40,6 +40,49 @@ _TOMBSTONE_TTL_SECONDS = 90.0 * 86400.0
 _VALID_CODE_RE = re.compile(r"^[a-z]{1,32}$")
 _CJK_OR_WORD_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9_\-]{1,16}$")
 
+_PINYIN_INITIALS = (
+    "zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l",
+    "g", "k", "h", "j", "q", "x", "r", "z", "c", "s", "y", "w",
+)
+_PINYIN_FINALS = {
+    "a", "o", "e", "i", "u", "v", "ai", "ei", "ui", "ao", "ou", "iu", "ie", "ve", "ue", "er",
+    "an", "en", "in", "un", "vn", "ang", "eng", "ing", "ong",
+    "ia", "iao", "ian", "iang", "iong", "ua", "uo", "uai", "uan", "uang", "van",
+}
+
+
+def _is_valid_pinyin_syllable(s: str) -> bool:
+    if s in _PINYIN_FINALS:
+        return True
+    for ini in _PINYIN_INITIALS:
+        if s.startswith(ini) and s[len(ini):] in _PINYIN_FINALS:
+            return True
+    return False
+
+
+def infer_prefix_pinyin(full_code: str, total_chars: int, kept_chars: int) -> Optional[str]:
+    if not (0 < kept_chars < total_chars):
+        return None
+    clean = re.sub(r"[^a-z]", "", (full_code or "").lower())
+    if not clean:
+        return None
+    syllables: List[str] = []
+    pos = 0
+    while pos < len(clean):
+        matched = None
+        for length in range(min(6, len(clean) - pos), 0, -1):
+            cand = clean[pos : pos + length]
+            if _is_valid_pinyin_syllable(cand):
+                matched = cand
+                break
+        if matched is None:
+            return None
+        syllables.append(matched)
+        pos += len(matched)
+    if len(syllables) != total_chars:
+        return None
+    return "".join(syllables[:kept_chars])
+
 
 def _qwerty_distance(a: str, b: str) -> float:
     pa = _QWERTY_POS.get(a.lower())
@@ -222,6 +265,8 @@ class ContinuousLearningStore:
                     changed = self._process_retype_locked(ev, ev_ts)
                 elif ev_type == "ai_fix":
                     changed = self._process_ai_fix_locked(ev, ev_ts)
+                elif ev_type == "trim_commit":
+                    changed = self._process_trim_commit_locked(ev, ev_ts)
                 elif ev_type == "explicit":
                     changed = self._process_explicit_locked(ev, ev_ts)
                 else:
@@ -405,6 +450,58 @@ class ContinuousLearningStore:
                 "last_ts": now,
                 "source": "ai_learned",
             }
+        return True
+
+    def _process_trim_commit_locked(self, ev: Dict[str, Any], now: float) -> bool:
+        """
+        处理「以词定字」信号（例如输入 ciyu 选「词语」后立刻 Backspace 删「语」留「词」→ 提权 ci -> 词）。
+        """
+        orig_code = str(ev.get("original_code", "") or "").strip().lower().replace(" ", "")
+        orig_text = str(ev.get("original_text", "") or "").strip()
+        kept_text = str(ev.get("kept_text", "") or "").strip()
+        if not (orig_code and orig_text and kept_text):
+            return False
+        if len(kept_text) >= len(orig_text) or not orig_text.startswith(kept_text):
+            return False
+        if not _CJK_OR_WORD_RE.match(kept_text):
+            return False
+
+        kept_code = infer_prefix_pinyin(orig_code, len(orig_text), len(kept_text))
+        if not kept_code or not _VALID_CODE_RE.match(kept_code):
+            return False
+        if self._is_blocked_locked(kept_code, kept_text):
+            return False
+
+        ukey = f"{kept_code}\t{kept_text}"
+        unigrams = self._state["unigrams"]
+        item = unigrams.get(ukey)
+        if item:
+            decayed = _decay(float(item.get("score", 0.0)), float(item.get("last_ts", now)), now)
+            item["score"] = round(decayed + 1.5, 4)
+            item["count"] = int(item.get("count", 0)) + 1
+            item["non_top1_count"] = int(item.get("non_top1_count", 0)) + 1
+            item["last_ts"] = now
+        else:
+            item = {
+                "code": kept_code,
+                "text": kept_text,
+                "count": 1,
+                "non_top1_count": 1,
+                "score": 1.5,
+                "last_ts": now,
+                "source": "trim_learned",
+            }
+            unigrams[ukey] = item
+
+        if self._on_lexicon_upsert and (item["non_top1_count"] >= 2 or item["score"] >= 2.5):
+            self._on_lexicon_upsert(
+                term=kept_text,
+                pinyin=kept_code,
+                weight=min(1000, 140 + int(item["score"] * 40)),
+                source="trim_learned",
+                note="以词定字自动学习",
+                device_id=str(ev.get("device", "") or "learning-engine"),
+            )
         return True
 
     def _process_explicit_locked(self, ev: Dict[str, Any], now: float) -> bool:
