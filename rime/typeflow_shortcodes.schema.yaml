@@ -1,0 +1,11 @@
+# Rime schema
+# encoding: utf-8
+# 编译一级简码词典所需的依赖方案，不加入方案列表。
+
+schema:
+  schema_id: typeflow_shortcodes
+  name: TypeFlow 一级简码
+  version: "1.0.0"
+
+translator:
+  dictionary: typeflow_shortcodes
