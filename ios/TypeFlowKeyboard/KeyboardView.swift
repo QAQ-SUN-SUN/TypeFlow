@@ -11,6 +11,7 @@ final class KeyboardViewModel: ObservableObject {
     }
 
     @Published var barState: BarState = .idle
+    @Published var previewEnabled = false
     @Published var isShifted: Bool = false
     @Published var isSymbolsPage: Bool = false
     @Published var activeModelName: String = ConfigStore.shared.config.activeProfileDisplayName
@@ -91,6 +92,7 @@ final class KeyboardViewModel: ObservableObject {
             barState = .idle
         }
         controller?.textDocumentProxy.insertText(text)
+        controller?.didEditText()
         if isShifted && !isSymbolsPage {
             isShifted = false
         }
@@ -102,6 +104,7 @@ final class KeyboardViewModel: ObservableObject {
             barState = .idle
         }
         controller?.textDocumentProxy.deleteBackward()
+        controller?.didEditText()
     }
 
     func nextKeyboard() {
@@ -158,6 +161,11 @@ struct KeyboardView: View {
                 actionPill("转", tint: .blue) { vm.trigger(.convert) }
                 actionPill("润", tint: .purple) { vm.trigger(.polish) }
                 actionPill("译", tint: .teal) { vm.trigger(.translate) }
+
+                Button("预计算") { vm.controller?.togglePreview() }
+                    .font(.system(size: 11))
+                    .foregroundStyle(vm.previewEnabled ? Color.blue : Color.secondary)
+                    .accessibilityLabel(vm.previewEnabled ? "关闭本文档的主机预计算" : "开启本文档的主机预计算")
 
                 Spacer(minLength: 4)
 

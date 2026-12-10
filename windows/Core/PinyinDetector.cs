@@ -239,9 +239,8 @@ public static class PinyinDetector
                 continue;
             }
 
-            // Reject camelCase or PascalCase code identifiers (e.g. useState, MyClass).
-            // Only allow sentence-initial capitalization (first token, first char uppercase, rest lowercase).
-            if (IsCamelOrCodeCasing(token, allowInitialCapital: tIdx == 0))
+            // Capitalized and camelCase words stay literal during automatic conversion.
+            if (token.Any(char.IsUpper))
             {
                 return Reject($"Code-style casing detected: {token}");
             }
@@ -386,26 +385,6 @@ public static class PinyinDetector
         }
         syllables.Reverse();
         return true;
-    }
-
-    private static bool IsCamelOrCodeCasing(string token, bool allowInitialCapital)
-    {
-        for (int i = 0; i < token.Length; i++)
-        {
-            char c = token[i];
-            if (char.IsUpper(c))
-            {
-                if (i > 0)
-                {
-                    return true;
-                }
-                if (!allowInitialCapital)
-                {
-                    return true;
-                }
-            }
-        }
-        return false;
     }
 
     private static bool IsAllAsciiLetters(string s)
