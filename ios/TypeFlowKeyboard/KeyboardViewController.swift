@@ -32,6 +32,7 @@ final class KeyboardViewController: UIInputViewController {
 
     @MainActor
     func triggerTransform(action: TransformAction) {
+        guard textDocumentProxy.isSecureTextEntry != true else { return }
         guard hasFullAccess else {
             viewModel.barState = .error(message: "请在系统设置中为 TypeFlow 开启「允许完全访问」")
             return
@@ -45,6 +46,10 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
 
+        if LocalPrivacyRedactor.isSensitive(text: grabbed.text, contextHint: textDocumentProxy.documentContextBeforeInput ?? "") {
+            viewModel.barState = .error(message: "内容受本地隐私保护")
+            return
+        }
         let config = ConfigStore.shared.config
         viewModel.barState = .loading(action: action, preview: "")
 

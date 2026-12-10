@@ -543,7 +543,10 @@ public sealed class TsfIpcServer : IDisposable
         var actionName = GetStringProperty(root, "action");
         var action = ParseAction(actionName);
         var caretRect = ParseCaretRect(root);
-        var appCategory = WindowsAppCategory.ForWindow(GetHandleProperty(root, "hwnd"));
+        var sourceWindow = GetHandleProperty(root, "hwnd");
+        if (await Task.Run(() => LocalPrivacyGate.BlocksForeground(sourceWindow), ct).ConfigureAwait(false))
+            return SerializeError("当前输入框受本地隐私保护");
+        var appCategory = WindowsAppCategory.ForWindow(sourceWindow);
         var triggerTimestamp = GetTimestampProperty(root, "triggerTimestamp");
         var now = Stopwatch.GetTimestamp();
         var timing = triggerTimestamp > 0 && triggerTimestamp <= now &&

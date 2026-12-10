@@ -700,6 +700,10 @@ public sealed class InputEngine : IDisposable
         var caretRect = Win32Api.GetCaretScreenRect();
         var config = ConfigStore.Shared.Config.Clone();
 
+        if (await Task.Run(() => LocalPrivacyGate.BlocksForeground(targetWindow)) ||
+            Win32Api.GetForegroundWindow() != targetWindow || _inputRevision != inputRevision)
+            return;
+
         string? grabbedText = null;
         bool fromSelection = false;
 

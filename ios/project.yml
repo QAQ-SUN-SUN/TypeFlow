@@ -19,6 +19,7 @@ targets:
     sources:
       - path: TypeFlowApp
       - path: Shared
+      - path: ../Sources/TypeFlow/LocalPrivacyRedactor.swift
     info:
       path: TypeFlowApp/Info.plist
     entitlements:
@@ -37,6 +38,7 @@ targets:
     sources:
       - path: TypeFlowKeyboard
       - path: Shared
+      - path: ../Sources/TypeFlow/LocalPrivacyRedactor.swift
     info:
       path: TypeFlowKeyboard/Info.plist
     entitlements:
