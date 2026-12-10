@@ -159,6 +159,8 @@ def is_sensitive(
         return True, "email"
 
     # OTP / Verification code
+    if re.search(r"(?:验证码|动态码|校验码|verification code|otp)\s*[:：]?\s*[a-z0-9]{4,8}", s, re.I):
+        return True, "otp"
     if _PURE_OTP_RE.match(s):
         return True, "otp"
     if ctx and _OTP_CONTEXT_RE.search(ctx) and _OTP_TOKEN_RE.match(s) and any(c.isdigit() for c in s):

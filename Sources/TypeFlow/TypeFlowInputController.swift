@@ -34,6 +34,7 @@ public final class TypeFlowInputController: IMKInputController {
     private var rimeSessionID: TFRimeSessionId = 0
     private var wasComposingInRime = false
     private var literalEnglish = false
+    private var literalAddress = false
     private var calculatorInput: String?
     private var leftShiftDownAlone = false
 
@@ -172,6 +173,7 @@ public final class TypeFlowInputController: IMKInputController {
         drafts.removeAll()
         deletingDraft = false
         literalEnglish = false
+        literalAddress = false
         calculatorInput = nil
         abandonedPreeditCode = ""
         lastCommittedWord = ""
@@ -191,6 +193,13 @@ public final class TypeFlowInputController: IMKInputController {
             return false
         }
         lastClient = client
+        guard RimeEngine.shared.beginTyping() else { return false }
+        defer { RimeEngine.shared.endTyping() }
+        if LocalPrivacyRedactor.shouldDropEvent(fields: [], bundleID: client.bundleIdentifier()) {
+            flushRimeCompositionIfNeeded(client: client, commit: false)
+            resetTransientState()
+            return false
+        }
 
         if event.type == .flagsChanged {
             return handleFlagsChanged(event, client: client)
@@ -253,13 +262,6 @@ public final class TypeFlowInputController: IMKInputController {
             Task { @MainActor in HostSyncClient.shared.markTypingActivity() }
 
             let bundleID = client.bundleIdentifier()
-            if LocalPrivacyRedactor.isSecureInputActive() || LocalPrivacyRedactor.isSensitiveApp(bundleID: bundleID) {
-                lastCommittedWord = ""
-                drafts.removeAll()
-                abandonedPreeditCode = ""
-                clearRecentTrimCommit()
-            }
-
             // Track Backspace-trim right after committing a multi-char word (when not composing)
             if !wasComposingInRime && event.keyCode == 51 && flags.isEmpty {
                 let now = ProcessInfo.processInfo.systemUptime
@@ -304,6 +306,23 @@ public final class TypeFlowInputController: IMKInputController {
                         client.setMarkedText("=", selectionRange: NSRange(location: 1, length: 0), replacementRange: range)
                         return true
                     }
+                    let prefix = wasComposingInRime ? activePreeditCode.replacingOccurrences(of: " ", with: "") : ""
+                    let startsAddress = (key == ":" && ["http", "https", "ftp", "mailto", "file"].contains(prefix.lowercased()))
+                        || (key == "." && prefix.lowercased() == "www") || (key == "@" && !prefix.isEmpty)
+                        || (key == "/" && prefix.isEmpty) || (key == "\\" && prefix.isEmpty)
+                    if plain && key.utf8.count == 1 && key.utf8.allSatisfy({ (33...126).contains($0) })
+                        && (literalAddress || startsAddress) {
+                        literalAddress = true
+                        if wasComposingInRime {
+                            flushRimeCompositionIfNeeded(client: client, commit: false)
+                            client.insertText(prefix + key, replacementRange: range)
+                            Task { @MainActor in FloatingCandidatePanel.shared.hide() }
+                            return true
+                        }
+                        updateShadowBuffer(with: event)
+                        return false
+                    }
+                    literalAddress = false
                     let letter = key.count == 1 && key.utf8.allSatisfy { (65...90).contains($0) || (97...122).contains($0) }
                     if plain && letter && (literalEnglish || key != key.lowercased()) {
                         if wasComposingInRime {
@@ -332,7 +351,7 @@ public final class TypeFlowInputController: IMKInputController {
                 }
                 if event.keyCode != 51 { deletingDraft = false }
                 // Capture potential retype signal on Backspace while composing
-                if wasComposingInRime && event.keyCode == 51 && flags.isEmpty {
+                if wasComposingInRime && (event.keyCode == 51 || event.keyCode == 53) && flags.isEmpty {
                     let clean = activePreeditCode.replacingOccurrences(of: " ", with: "")
                     let now = ProcessInfo.processInfo.systemUptime
                     if !deletingDraft && (4...128).contains(clean.count) &&
@@ -540,10 +559,11 @@ public final class TypeFlowInputController: IMKInputController {
                 currentHighlightedDisplayIndex = 0
             }
 
-            let utf16Len = (displayPreedit as NSString).length
+            let cursorBytes = displayPreedit.utf8.prefix(max(0, snap.cursorPos))
+            let caretOffset = String(decoding: cursorBytes, as: UTF8.self).utf16.count
             client.setMarkedText(
                 displayPreedit,
-                selectionRange: NSRange(location: utf16Len, length: 0),
+                selectionRange: NSRange(location: caretOffset, length: 0),
                 replacementRange: NSRange(location: NSNotFound, length: 0)
             )
             refreshComposingHUD(client: client)

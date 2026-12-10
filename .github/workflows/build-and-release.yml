@@ -18,7 +18,7 @@ permissions:
 jobs:
   test-macos-input:
     name: macOS input and offline queue tests
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - run: swift test
@@ -72,6 +72,8 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
+      - name: Verify outbound privacy gate
+        run: dotnet run --project Tests/WindowsPrivacy --configuration Release
       - name: Publish single-file TypeFlow.exe
         shell: pwsh
         run: ./windows/scripts/build_windows.ps1 -SelfContained

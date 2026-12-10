@@ -132,7 +132,7 @@ punctuator:
 key_binder:
   import_preset: default
   bindings:
-    - { when: composing, accept: Tab, send: Shift+Right }
+    - { when: composing, accept: Tab, send: Control+Right }
     - { when: paging, accept: minus, send: Page_Up }
     - { when: has_menu, accept: equal, send: Page_Down }
 

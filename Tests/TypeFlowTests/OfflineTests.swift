@@ -36,6 +36,16 @@ final class OfflineTests: XCTestCase {
         XCTAssertEqual(OfflineProtocol.bodies.first, OfflineProtocol.bodies.last)
     }
 
+    func testPrivateFieldsStayLocal() {
+        for field in ["123456", "验证码 345678", "test@example.org", "13800138000",
+                      "4111 1111 1111 1111", "11010519491231002X", "望京路8号楼",
+                      "sk-0123456789abcdefghijkl", "aB1!eF3#gH5$jK7%"] {
+            XCTAssertTrue(LocalPrivacyRedactor.isSensitive(text: field), field)
+        }
+        XCTAssertTrue(LocalPrivacyRedactor.isSensitive(text: "example", contextHint: "密码"))
+        XCTAssertFalse(LocalPrivacyRedactor.isSensitive(text: "我们明天见"))
+    }
+
     func testCalculator() {
         XCTAssertEqual(OfflineTools.calculate("2+3*4"), "14")
         XCTAssertEqual(OfflineTools.calculate("-8/2-3"), "-7")

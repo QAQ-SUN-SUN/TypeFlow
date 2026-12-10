@@ -271,17 +271,17 @@ public final class HostSyncClient: ObservableObject {
         }
     }
 
-    private func scheduleIdleRedeploy() {
+    func scheduleIdleRedeploy() {
         idleRedeployTask?.cancel()
         idleRedeployTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
                 let idle = ProcessInfo.processInfo.systemUptime - self.lastTypingUptime
                 if idle >= 3.0 {
-                    await Task.detached(priority: .utility) {
-                        _ = RimeEngine.shared.redeploy()
+                    let deployed = await Task.detached(priority: .utility) {
+                        RimeEngine.shared.redeploy(whenIdle: true)
                     }.value
-                    return
+                    if deployed || !RimeEngine.shared.isAvailable { return }
                 }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
