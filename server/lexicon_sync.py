@@ -22,6 +22,7 @@ import transform_log
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _NON_PINYIN_TOKEN_RE = re.compile(r"[^a-z\s]+")
+LEARNING_TOMBSTONE_TTL = 90 * 86400
 
 # Standard Mandarin pinyin syllables (longest-match segmentation for compact pinyin -> Rime spaced pinyin)
 _MANDARIN_SYLLABLES = frozenset({
@@ -191,11 +192,17 @@ class LexiconSyncStore:
         existing = self._find_by_term_locked(term_clean)
         if existing is not None:
             existing_ts = int(existing.get("updated_at", 0))
+            if int(existing.get("learning_blocked_until", 0)) > time.time():
+                return None
             # Tombstone guard: ignore stale offline upsert older than a recorded delete
             if existing.get("deleted") and updated_at is not None and now_ts < existing_ts:
                 return None
 
             self._version += 1
+            if existing.pop("learning_blocked_until", None) is not None:
+                existing["weight"] = 0
+                existing["source"] = source_clean
+                existing["note"] = ""
             existing["deleted"] = False
             if rime_py:
                 existing["pinyin"] = rime_py
@@ -294,6 +301,27 @@ class LexiconSyncStore:
             if deleted is not None:
                 self._save_locked()
             return deleted
+
+    def block_learning_term(self, term: str, code: str, device_id: str, deleted_at: int) -> None:
+        with self._lock:
+            entry = self._find_by_term_locked(term)
+            if code and (entry is None or entry.get("compact_pinyin") != code):
+                return
+            if entry is None:
+                entry = self._upsert_locked(term, device_id=device_id, updated_at=deleted_at)
+                if entry is None:
+                    return
+                entry = self._entries[entry["id"]]
+            expires = deleted_at + LEARNING_TOMBSTONE_TTL
+            if int(entry.get("learning_blocked_until", 0)) >= expires:
+                return
+            self._version += 1
+            entry.update(
+                deleted=True, device_id=device_id, version=self._version,
+                updated_at=max(deleted_at, int(entry.get("updated_at", 0))),
+                learning_blocked_until=expires,
+            )
+            self._save_locked()
 
     def list_entries(self, include_deleted: bool = False) -> Dict[str, Any]:
         with self._lock:

@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 import lexicon_sync
+import learning_engine
 import typeflow_server as srv
 import transform_log
 import user_memory
@@ -1309,6 +1310,69 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
             flagged, cat = privacy_redactor.is_sensitive(text, context_hint=ctx)
             self.assertFalse(flagged, f"False positive for {text!r}: {cat}")
 
+    def test_multi_retype_learns_only_changed_spans(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = learning_engine.ContinuousLearningStore(Path(tmpdir))
+            event = {
+                "type": "multi_retype",
+                "drafts": [
+                    {"text": "请打开主机地朱查看配置", "code": "qing da kai zhu ji di zhu cha kan pei zhi"},
+                    {"text": "请打开主机地纸查看配置", "code": "qing da kai zhu ji di zhi cha kan pei zhi"},
+                    {"text": "明天上午参加会议", "code": "ming tian shang wu can jia hui yi"},
+                ],
+                "final_text": "请打开主机地址查看配置",
+                "final_code": "qing da kai zhu ji di zhi cha kan pei zhi",
+            }
+            first = store.ingest_events([event])
+            self.assertEqual(first["accepted"], 1)
+            self.assertEqual(store.export_bundle()["stats"]["unigram_count"], 1)
+            self.assertEqual(store.export_bundle()["stats"]["typo_count"], 1)
+            self.assertEqual(store.export_bundle()["unigram_boost"], {})
+            store.ingest_events([event])
+            bundle = store.export_bundle()
+            self.assertEqual(set(bundle["unigram_boost"]), {"zhi"})
+            self.assertEqual(bundle["unigram_boost"]["zhi"][0][0], "址")
+            self.assertIn("址\tzhu\t", bundle["rime_user_dict_yaml"])
+            self.assertNotIn(event["final_text"], bundle["rime_user_dict_yaml"])
+            invalid = dict(event, drafts=[event["drafts"][0], {"text": "拼音对不上", "code": "shi"}])
+            self.assertEqual(store.ingest_events([invalid])["bundle_version"], bundle["version"])
+
+    def test_new_learning_events_recheck_nested_privacy(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = learning_engine.ContinuousLearningStore(
+                Path(tmpdir), config_getter=lambda: {"sensitive_terms": ["内部项目", "privatecode"]},
+            )
+            common = {
+                "type": "multi_retype", "final_text": "请查看文件",
+                "final_code": "qing cha kan wen jian", "drafts": [],
+            }
+            events = [
+                dict(common, drafts=[{"text": "内部项目", "code": "nei bu xiang mu"}]),
+                dict(common, drafts=[{"text": "请查看问题", "code": "privatecode"}]),
+                dict(common, final_text="北京市朝阳区望京路8号楼2单元301室"),
+                dict(common, final_code="sk-1234567890abcdefghijklmnop"),
+                {"type": "delete_entry", "text": "13800138000"},
+                {"type": "delete_entry", "text": "普通词", "code": "privatecode"},
+            ]
+            result = store.ingest_events(events)
+            self.assertEqual(result["dropped_sensitive"], len(events))
+            self.assertEqual(result["bundle_version"], 0)
+            self.assertFalse(store.file_path.exists())
+
+    def test_tombstones_expire_and_version_the_expiry(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = learning_engine.ContinuousLearningStore(Path(tmpdir))
+            deleted_at = int(time.time())
+            store.ingest_events([{"type": "delete_entry", "text": "误词", "ts": deleted_at}])
+            version = store.export_bundle()["version"]
+            with mock.patch("learning_engine.time.time", return_value=deleted_at + 90 * 86400):
+                bundle = store.export_bundle(since=version)
+                self.assertGreater(bundle["version"], version)
+                self.assertEqual(bundle["tombstones"], [])
+                result = store.ingest_events([{"type": "commit", "code": "wuci", "text": "误词", "rank": 2}] * 2)
+                self.assertEqual(result["accepted"], 2)
+                self.assertIn("wuci", store.export_bundle()["unigram_boost"])
+
     def test_learning_events_http_bundle_and_tombstone(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg_path = Path(tmpdir) / "config.json"
@@ -1371,6 +1435,9 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
                             # 3. Retype typo: zhujidizhu -> zhujidizhi (主机地址, twice)
                             {"type": "retype", "abandoned_code": "zhujidizhu", "final_code": "zhujidizhi", "final_text": "主机地址"},
                             {"type": "retype", "abandoned_code": "zhujidizhu", "final_code": "zhujidizhi", "final_text": "主机地址"},
+                            # 3b. Trim-commit ("以词定字"): ciyu (词语) -> backspace 语 -> 词 (twice)
+                            {"type": "trim_commit", "original_code": "ciyu", "original_text": "词语", "kept_text": "词", "deleted_count": 1},
+                            {"type": "trim_commit", "original_code": "ciyu", "original_text": "词语", "kept_text": "词", "deleted_count": 1},
                             # 4. Sensitive events (must be dropped!)
                             {"type": "commit", "code": "123456", "text": "123456", "rank": 1, "prev_text": "验证码"},
                             {"type": "commit", "code": "key", "text": "sk-1234567890abcdefghijklmnop", "rank": 1},
@@ -1379,7 +1446,7 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
                     },
                 )
                 self.assertEqual(status, 200)
-                self.assertEqual(res["accepted"], 6)
+                self.assertEqual(res["accepted"], 8)
                 self.assertEqual(res["dropped_sensitive"], 3)
                 ver = res["bundle_version"]
                 self.assertGreater(ver, 0)
@@ -1390,6 +1457,9 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
                 self.assertEqual(bundle["version"], ver)
                 self.assertIn("da", bundle["unigram_boost"])
                 self.assertEqual(bundle["unigram_boost"]["da"][0][0], "打")
+                self.assertIn("ci", bundle["unigram_boost"])
+                self.assertEqual(bundle["unigram_boost"]["ci"][0][0], "词")
+                self.assertIn("词\tci\t", bundle["rime_user_dict_yaml"])
                 self.assertIn("主机", bundle["context_bigrams"])
                 self.assertEqual(bundle["context_bigrams"]["主机"][0][0], "地址")
                 self.assertIn("主机地址\tzhujidizhu", bundle["rime_user_dict_yaml"])
@@ -1419,6 +1489,44 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
                 _, bundle2 = req("GET", "/v1/learning/bundle?since=0")
                 self.assertNotIn("da", bundle2["unigram_boost"])
                 self.assertIn("da\t打", bundle2["deleted_ids"])
+
+                # Candidate shortcut deletes the term under every code and removes it from the
+                # separate synced lexicon, including when it has never been synced before.
+                when = int(time.time())
+                delete = {"type": "delete_entry", "text": "地址", "ts": when}
+                status, ack = req("POST", "/v1/learning/events", {"events": [
+                    delete, {"type": "delete_entry", "text": "误词", "ts": when},
+                    {"type": "commit", "code": "dz", "text": "地址", "rank": 2, "prev_text": "主机"},
+                    {"type": "commit", "code": "dz", "text": "地址", "rank": 2, "prev_text": "主机"},
+                    {"type": "explicit", "op": "pin", "code": "dizhi", "text": "地址"},
+                ]})
+                self.assertEqual(status, 200)
+                self.assertTrue(ack["supports_delete_entry"])
+                status, delta = req("GET", f"/v1/learning/bundle?since={bundle2['version']}")
+                self.assertEqual(status, 200)
+                self.assertIn({"id": "地址", "deleted_at": when}, delta["tombstones"])
+                self.assertNotIn("dz", delta["unigram_boost"])
+                self.assertNotIn("主机", delta["context_bigrams"])
+                self.assertNotIn("\n地址\t", delta["rime_user_dict_yaml"])
+                _, lexicon_ack = req("POST", "/v1/lexicon/sync", {
+                    "device_id": "offline", "upserts": [
+                        {"term": "地址", "pinyin": "di zhi"},
+                        {"term": "误词", "pinyin": "wu ci"},
+                    ],
+                })
+                self.assertEqual(lexicon_ack["applied_upserts"], 0)
+                _, entries = req("GET", "/v1/lexicon/entries")
+                self.assertTrue({"地址", "误词"}.isdisjoint(e["term"] for e in entries["entries"]))
+                _, repeated = req("POST", "/v1/learning/events", {"events": [delete]})
+                self.assertEqual(repeated["bundle_version"], delta["version"])
+
+                trim = {
+                    "type": "trim_commit", "original_code": "ci yu", "original_text": "词语",
+                    "kept_text": "语", "edge": "last",
+                }
+                req("POST", "/v1/learning/events", {"events": [trim, trim]})
+                _, bundle3 = req("GET", "/v1/learning/bundle")
+                self.assertEqual(bundle3["unigram_boost"]["yu"][0][0], "语")
             finally:
                 httpd.shutdown()
                 httpd.server_close()
