@@ -54,6 +54,7 @@ public partial class PreferencesWindow : Window
             CapsLockDoubleTapCheck.IsEnabled = cfg.EnableCapsLockTrigger;
 
             int autoPauseMs = Math.Clamp(cfg.AutoPauseDelayMs, 250, 1500);
+            PausePreviewCheck.IsChecked = cfg.EnablePausePreview;
             AutoPauseTriggerCheck.IsChecked = cfg.EnableAutoPauseTrigger;
             AutoPauseDelaySlider.Value = autoPauseMs;
             AutoPauseDelaySlider.IsEnabled = cfg.EnableAutoPauseTrigger;
@@ -177,6 +178,7 @@ public partial class PreferencesWindow : Window
             cfg.EnableDoubleTapRightShift = DoubleRightShiftCheck.IsChecked == true;
             cfg.EnableCapsLockTrigger = capsEnabled;
             cfg.EnableCapsLockDoubleTapAction = CapsLockDoubleTapCheck.IsChecked == true;
+            cfg.EnablePausePreview = PausePreviewCheck.IsChecked == true;
             cfg.EnableAutoPauseTrigger = autoPauseEnabled;
             cfg.EnableAutoBoundaryTrigger = AutoBoundaryTriggerCheck.IsChecked == true;
             cfg.SuppressTrailingPeriod = SuppressPeriodCheck.IsChecked == true;

@@ -824,6 +824,20 @@ void TextService::OnTriggerTransform(WPARAM actionCode, LPARAM triggerTimestamp)
     if (m_buffer.empty() || !PipeBridge::IsDaemonAlive()) {
         return;
     }
+    if (actionCode == 3) {
+        if (m_buffer.size() < 6) return;
+        const HWND focus = GetCurrentFocusHwnd();
+        DllAddRef();
+        try {
+            std::thread([text = m_buffer, focus]() {
+                DllRefGuard guard;
+                PipeBridge::RequestTransform(text, "preview", focus, 0);
+            }).detach();
+        } catch (...) {
+            DllRelease();
+        }
+        return;
+    }
     StartAsyncTransform(
         ActionCodeToName(actionCode),
         triggerTimestamp > 0 ? static_cast<int64_t>(triggerTimestamp) : MonotonicTimestamp()

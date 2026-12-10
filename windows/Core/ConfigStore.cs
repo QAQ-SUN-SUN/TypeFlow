@@ -85,6 +85,7 @@ public sealed class TypeFlowConfig
     public bool EnableCapsLockTrigger { get; set; } = true;
     public bool EnableCapsLockDoubleTapAction { get; set; } = false;
     public bool EnableDoubleTapRightShift { get; set; } = true;
+    public bool EnablePausePreview { get; set; }
     public bool EnableAutoPauseTrigger { get; set; } = false;
     public int AutoPauseDelayMs { get; set; } = 500;
     public bool EnableAutoBoundaryTrigger { get; set; } = false;
@@ -147,6 +148,7 @@ public sealed class TypeFlowConfig
         EnableCapsLockTrigger = EnableCapsLockTrigger,
         EnableCapsLockDoubleTapAction = EnableCapsLockDoubleTapAction,
         EnableDoubleTapRightShift = EnableDoubleTapRightShift,
+        EnablePausePreview = EnablePausePreview,
         EnableAutoPauseTrigger = EnableAutoPauseTrigger,
         AutoPauseDelayMs = Math.Clamp(AutoPauseDelayMs, 250, 1500),
         EnableAutoBoundaryTrigger = EnableAutoBoundaryTrigger,

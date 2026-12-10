@@ -8,6 +8,8 @@ server/user_memory.json
 server/logs/
 windows/bin/
 windows/obj/
+Tests/WindowsPrivacy/bin/
+Tests/WindowsPrivacy/obj/
 windows/dist/
 ios/build/
 ios/dist/

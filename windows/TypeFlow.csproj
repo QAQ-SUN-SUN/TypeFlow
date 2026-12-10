@@ -14,4 +14,7 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
   </PropertyGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="WindowsPrivacy" />
+  </ItemGroup>
 </Project>

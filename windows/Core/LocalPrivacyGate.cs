@@ -14,7 +14,7 @@ internal static class LocalPrivacyGate
 
     internal static bool IsSensitive(string value)
     {
-        if (Sensitive.IsMatch(value.Trim())) return true;
+        if (value.Length > 16384 || Sensitive.IsMatch(value.Trim())) return true;
         foreach (Match match in Tokens.Matches(value))
         {
             var token = match.Value;
