@@ -10,9 +10,15 @@
   - **整句模型**：挂载本地 n-gram 模型（`wanxiang-lts-zh-hans.gram`）
   - **中英混输**：挂载 `melt_eng`，无需频繁切换中英文输入法即可直接打出常见英文词与技术术语
   - **盲打容错**：内置简拼、常见邻键/倒置拼写（如 `gn/ng`、`oa/ao`、`ign/ing`）及轻度模糊音容错
+  - **一级简码**：输入单个小写字母时，优先显示 `typeflow_shortcodes` 中的对应单字，例如 `d → 的`。
+  - **数字标点**：半角模式下，`.`、`:`、`,` 在数字后可作为分隔符，例如 `3.14`、`12:30`、`1,000`。连按两次同一分隔符可输入中文标点。该配置由 librime 1.13 及以上版本支持。
   - **个人同步词库**：以较高初始权重（`initial_quality: 2.0`）挂载 `typeflow_user`
 - `typeflow_pinyin.custom.yaml`：用户个性化覆写模板。
 - `typeflow_user.dict.yaml`：跨设备个人词库模板；各端同步时会用主机 `GET /v1/lexicon/sync?format=rime` 的最新导出覆盖此文件。
+- `typeflow_shortcodes.dict.yaml`：26 键一级简码。当前全拼方案没有将 `i`、`u`、`v` 用作反查、混输或符号前缀，分别分配为「以」「有」「为」。
+- `typeflow_shortcodes.schema.yaml`：随全拼部署编译简码词典的依赖方案。
+
+在项目根目录运行 `python3 scripts/test_rime_config.py -v` 可检查配置及一级简码词典（需要 PyYAML）。
 
 ## 依赖的外部静态资源（各端打包或首次初始化时下载）
 

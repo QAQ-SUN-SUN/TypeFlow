@@ -6,7 +6,7 @@
 schema:
   schema_id: typeflow_pinyin
   name: TypeFlow 全拼
-  version: "1.0.0"
+  version: "1.0.1"
   author:
     - TypeFlow
   description: |
@@ -14,9 +14,11 @@ schema:
     - 离线 <10ms 出字（基于雾凇拼音词库 rime_ice + 本地 n-gram 整句模型）
     - 原生中英混输（melt_eng），减少频繁切换中英文输入法
     - 内置常见盲打错拼容错与简拼支持
+    - 26 键单字母一级简码
     - 自动挂载跨端同步个人词库（typeflow_user.dict.yaml）
   dependencies:
     - melt_eng
+    - typeflow_shortcodes
 
 switches:
   - name: ascii_mode
@@ -44,6 +46,8 @@ engine:
     - fallback_segmentor
   translators:
     - punct_translator
+    # 让简码和全拼候选优先比较，单键时由简码权重决定首选。
+    - table_translator@typeflow_shortcodes
     - script_translator
     - table_translator@melt_eng
     - table_translator@typeflow_user
@@ -116,8 +120,17 @@ typeflow_user:
   enable_user_dict: false
   initial_quality: 2.0
 
+# 一级简码只匹配完整编码，排名优先级独立于全拼用户词典。
+typeflow_shortcodes:
+  dictionary: typeflow_shortcodes
+  enable_sentence: false
+  enable_completion: false
+  enable_user_dict: false
+  initial_quality: 4.0
+
 punctuator:
   import_preset: default
+  digit_separators: ".,:"
 
 key_binder:
   import_preset: default

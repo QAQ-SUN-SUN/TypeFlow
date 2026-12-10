@@ -1,0 +1,35 @@
+# Rime dictionary
+# encoding: utf-8
+# TypeFlow 全拼的一级简码；i、u、v 在本方案中没有专用前缀。
+---
+name: typeflow_shortcodes
+version: "1.0.0"
+sort: original
+use_preset_vocabulary: false
+...
+啊	a	100
+不	b	100
+才	c	100
+的	d	100
+而	e	100
+发	f	100
+个	g	100
+好	h	100
+以	i	100
+就	j	100
+可	k	100
+了	l	100
+没	m	100
+你	n	100
+哦	o	100
+怕	p	100
+去	q	100
+人	r	100
+是	s	100
+他	t	100
+有	u	100
+为	v	100
+我	w	100
+想	x	100
+也	y	100
+在	z	100
