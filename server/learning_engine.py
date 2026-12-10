@@ -2,7 +2,7 @@
 """
 TypeFlow Continuous Learning Engine — 打字全过程自动学习与跨端同步引擎（纯 Python 3 零依赖）
 
-接收客户端脱敏后上报的 4 类结构化打字行为事件（commit / retype / ai_fix / explicit），
+接收客户端脱敏后上报的结构化打字行为事件，
 并执行服务端二次隐私兜底，异步聚合产出 3 份带版本号的跨端个人习惯资产：
   1. typeflow_user.dict.yaml   — 个人选词提权 + 专有名词 + 高频手滑错拼直出
   2. typeflow_context.json     — 个人上下文 Bigram 重排表 + 个人选词 Unigram 偏置表
@@ -17,10 +17,12 @@ import os
 import re
 import threading
 import time
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import privacy_redactor
+from lexicon_sync import LEARNING_TOMBSTONE_TTL, compact_pinyin, segment_pinyin_syllables
 
 # QWERTY 物理键位坐标（用于判定高置信度邻键手滑）
 _QWERTY_POS: Dict[str, Tuple[float, float]] = {}
@@ -35,7 +37,9 @@ _MAX_BIGRAMS = 5000
 _MAX_BIGRAMS_PER_PREV = 8
 _MAX_TYPOS = 3000
 _MAX_TYPO_RULES = 12
-_TOMBSTONE_TTL_SECONDS = 90.0 * 86400.0
+_MAX_DRAFTS = 6
+_HAN_SENTENCE_RE = re.compile(r"[\u3400-\u9fff]{4,80}")
+_DRAFT_CODE_RE = re.compile(r"[a-z]+(?:[ ']+[a-z]+)*")
 
 _VALID_CODE_RE = re.compile(r"^[a-z]{1,32}$")
 _CJK_OR_WORD_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9_\-]{1,16}$")
@@ -63,9 +67,20 @@ def _is_valid_pinyin_syllable(s: str) -> bool:
 def infer_prefix_pinyin(full_code: str, total_chars: int, kept_chars: int) -> Optional[str]:
     if not (0 < kept_chars < total_chars):
         return None
+    syllables = _aligned_syllables(full_code, total_chars)
+    return "".join(syllables[:kept_chars]) if syllables else None
+
+
+def _aligned_syllables(full_code: str, total_chars: int) -> Optional[List[str]]:
+    tokens = full_code.replace("'", " ").lower().split()
+    if len(tokens) == total_chars and all(_is_valid_pinyin_syllable(t) for t in tokens):
+        return tokens
     clean = re.sub(r"[^a-z]", "", (full_code or "").lower())
     if not clean:
         return None
+    segmented = segment_pinyin_syllables(clean)
+    if segmented and len(segmented) == total_chars:
+        return segmented
     syllables: List[str] = []
     pos = 0
     while pos < len(clean):
@@ -81,7 +96,7 @@ def infer_prefix_pinyin(full_code: str, total_chars: int, kept_chars: int) -> Op
         pos += len(matched)
     if len(syllables) != total_chars:
         return None
-    return "".join(syllables[:kept_chars])
+    return syllables
 
 
 def _qwerty_distance(a: str, b: str) -> float:
@@ -169,12 +184,14 @@ class ContinuousLearningStore:
         config_getter: Optional[Callable[[], Dict[str, Any]]] = None,
         on_lexicon_upsert: Optional[Callable[..., Any]] = None,
         lexicon_exporter: Optional[Callable[[], Tuple[int, str]]] = None,
+        on_lexicon_block: Optional[Callable[..., Any]] = None,
     ):
         self.data_dir = Path(data_dir)
         self.file_path = self.data_dir / "learning_state.json"
         self._config_getter = config_getter
         self._on_lexicon_upsert = on_lexicon_upsert
         self._lexicon_exporter = lexicon_exporter
+        self._on_lexicon_block = on_lexicon_block
         self._lock = threading.RLock()
         self._state: Dict[str, Any] = self._empty_state()
         self._load()
@@ -239,10 +256,10 @@ class ContinuousLearningStore:
         accepted = 0
         dropped_sensitive = 0
         dropped_invalid = 0
-        mutated = False
         now = time.time()
 
         with self._lock:
+            mutated = self._expire_tombstones_locked(now)
             for ev in events:
                 if not isinstance(ev, dict):
                     dropped_invalid += 1
@@ -255,8 +272,12 @@ class ContinuousLearningStore:
                     continue
 
                 ev_type = str(ev.get("type", "") or "").strip().lower()
-                ev_ts = float(ev.get("ts") or now)
-                if ev_ts <= 0 or abs(ev_ts - now) > 86400 * 365:
+                try:
+                    ev_ts = float(ev.get("ts") or now)
+                except (TypeError, ValueError, OverflowError):
+                    dropped_invalid += 1
+                    continue
+                if not math.isfinite(ev_ts) or ev_ts <= 0 or abs(ev_ts - now) > 86400 * 365:
                     ev_ts = now
 
                 if ev_type == "commit":
@@ -267,6 +288,17 @@ class ContinuousLearningStore:
                     changed = self._process_ai_fix_locked(ev, ev_ts)
                 elif ev_type == "trim_commit":
                     changed = self._process_trim_commit_locked(ev, ev_ts)
+                elif ev_type == "multi_retype":
+                    changed = self._process_multi_retype_locked(ev, ev_ts)
+                elif ev_type in ("delete_entry", "tombstone"):
+                    text = ev.get("text")
+                    if not isinstance(text, str) or not 0 < len(text.strip()) <= 120 or re.search(r"[\t\r\n]", text):
+                        dropped_invalid += 1
+                        continue
+                    deleted_at = min(ev_ts, now)
+                    changed = deleted_at > now - LEARNING_TOMBSTONE_TTL and self.block_item(
+                        code="", text=text, now=deleted_at, save=False, device_id=device_id,
+                    )
                 elif ev_type == "explicit":
                     changed = self._process_explicit_locked(ev, ev_ts)
                 else:
@@ -287,6 +319,7 @@ class ContinuousLearningStore:
                 "accepted": accepted,
                 "dropped_sensitive": dropped_sensitive,
                 "dropped_invalid": dropped_invalid,
+                "supports_delete_entry": True,
                 "bundle_version": int(self._state.get("version", 0)),
             }
 
@@ -347,7 +380,7 @@ class ContinuousLearningStore:
             and 1 <= len(text) <= 6
             and _CJK_OR_WORD_RE.match(prev_text)
             and _CJK_OR_WORD_RE.match(text)
-            and not self._is_blocked_locked("", text)
+            and not self._is_blocked_locked(code, text)
             and not self._is_blocked_locked("", prev_text)
         ):
             bkey = f"{prev_text}\t{text}"
@@ -377,7 +410,8 @@ class ContinuousLearningStore:
 
         if not (abandoned and final_code and final_text):
             return False
-        if not _CJK_OR_WORD_RE.match(final_text) or self._is_blocked_locked(abandoned, final_text):
+        if (not _CJK_OR_WORD_RE.match(final_text) or self._is_blocked_locked(abandoned, final_text)
+                or self._is_blocked_locked(final_code, final_text)):
             return False
 
         is_typo, pattern_sig = analyze_typo_pair(abandoned, final_code)
@@ -456,17 +490,23 @@ class ContinuousLearningStore:
         """
         处理「以词定字」信号（例如输入 ciyu 选「词语」后立刻 Backspace 删「语」留「词」→ 提权 ci -> 词）。
         """
-        orig_code = str(ev.get("original_code", "") or "").strip().lower().replace(" ", "")
+        orig_code = str(ev.get("original_code", "") or "").strip().lower()
         orig_text = str(ev.get("original_text", "") or "").strip()
         kept_text = str(ev.get("kept_text", "") or "").strip()
         if not (orig_code and orig_text and kept_text):
             return False
-        if len(kept_text) >= len(orig_text) or not orig_text.startswith(kept_text):
+        edge = ev.get("edge", "first")
+        if len(kept_text) >= len(orig_text) or edge not in ("first", "last"):
+            return False
+        if not (orig_text.endswith(kept_text) if edge == "last" else orig_text.startswith(kept_text)):
             return False
         if not _CJK_OR_WORD_RE.match(kept_text):
             return False
 
-        kept_code = infer_prefix_pinyin(orig_code, len(orig_text), len(kept_text))
+        syllables = _aligned_syllables(orig_code, len(orig_text))
+        if not syllables or self._is_blocked_locked(compact_pinyin(orig_code), orig_text):
+            return False
+        kept_code = "".join(syllables[-len(kept_text):] if edge == "last" else syllables[:len(kept_text)])
         if not kept_code or not _VALID_CODE_RE.match(kept_code):
             return False
         if self._is_blocked_locked(kept_code, kept_text):
@@ -504,6 +544,65 @@ class ContinuousLearningStore:
             )
         return True
 
+    def _process_multi_retype_locked(self, ev: Dict[str, Any], now: float) -> bool:
+        drafts = ev.get("drafts")
+        if not isinstance(drafts, list) or not 2 <= len(drafts) <= _MAX_DRAFTS:
+            return False
+        final = self._aligned_draft(ev.get("final_text"), ev.get("final_code"))
+        if not final:
+            return False
+        final_text, final_syllables = final
+        if self._is_blocked_locked("".join(final_syllables), final_text):
+            return False
+
+        aligned_drafts = []
+        for draft in drafts:
+            if isinstance(draft, dict):
+                aligned = self._aligned_draft(draft.get("text"), draft.get("code"))
+                if aligned:
+                    aligned_drafts.append(aligned)
+        if len(aligned_drafts) < 2:
+            return False
+
+        corrected_spans = set()
+        typo_pairs = set()
+        for wrong_text, wrong_syllables in aligned_drafts:
+            if wrong_text == final_text:
+                continue
+            diff = SequenceMatcher(None, wrong_text, final_text, autojunk=False)
+            matching = diff.get_matching_blocks()
+            if diff.ratio() < 0.6 or sum(match.size for match in matching) < 3:
+                continue
+            if any(wrong_syllables[i:i + size] != final_syllables[j:j + size] for i, j, size in matching):
+                continue
+            for tag, i, j, k, l in diff.get_opcodes():
+                if tag != "replace" or not (1 <= j - i <= 4 and 1 <= l - k <= 4):
+                    continue
+                term = final_text[k:l]
+                right_code = "".join(final_syllables[k:l])
+                wrong_code = "".join(wrong_syllables[i:j])
+                corrected_spans.add((right_code, term))
+                if analyze_typo_pair(wrong_code, right_code)[0]:
+                    typo_pairs.add((wrong_code, right_code, term))
+
+        changed = False
+        for code, text in sorted(corrected_spans):
+            changed |= self._process_commit_locked({"code": code, "text": text, "rank": 2}, now)
+        for wrong_code, right_code, text in sorted(typo_pairs):
+            changed |= self._process_retype_locked({
+                "abandoned_code": wrong_code, "final_code": right_code, "final_text": text,
+            }, now)
+        return changed
+
+    @staticmethod
+    def _aligned_draft(text: Any, code: Any) -> Optional[Tuple[str, List[str]]]:
+        if not isinstance(text, str) or not _HAN_SENTENCE_RE.fullmatch(text):
+            return None
+        if not isinstance(code, str) or len(code) > 560 or not _DRAFT_CODE_RE.fullmatch(code):
+            return None
+        syllables = _aligned_syllables(code, len(text))
+        return (text, syllables) if syllables else None
+
     def _process_explicit_locked(self, ev: Dict[str, Any], now: float) -> bool:
         op = str(ev.get("op", "") or "").strip().lower()
         code = str(ev.get("code", "") or "").strip().lower().replace(" ", "")
@@ -515,8 +614,8 @@ class ContinuousLearningStore:
             if not code or not _VALID_CODE_RE.match(code):
                 return False
             ukey = f"{code}\t{text}"
-            self._state["blocked"].pop(ukey, None)
-            self._state["blocked"].pop(text, None)
+            if self._is_blocked_locked(code, text):
+                return False
             self._state["unigrams"][ukey] = {
                 "code": code,
                 "text": text,
@@ -542,24 +641,38 @@ class ContinuousLearningStore:
 
         return False
 
-    def block_item(self, code: str, text: str, now: Optional[float] = None, save: bool = True) -> bool:
+    def block_item(
+        self, code: str, text: str, now: Optional[float] = None, save: bool = True,
+        device_id: str = "learning-block",
+    ) -> bool:
         now_ts = now if now is not None else time.time()
         c = (code or "").strip().lower().replace(" ", "")
         t = (text or "").strip()
-        if not t:
+        if (not t or len(t) > 120 or re.search(r"[\t\r\n]", t)
+                or (c and not _VALID_CODE_RE.fullmatch(c))
+                or privacy_redactor.is_event_sensitive(
+                    {"code": c, "text": t}, custom_terms=self._custom_sensitive_terms(),
+                )[0]):
             return False
 
         with self._lock:
             bkey = f"{c}\t{t}" if c else t
-            self._state["blocked"][bkey] = {"id": bkey, "deleted_at": int(now_ts)}
-            self._state["tombstones"].append({"id": bkey, "deleted_at": int(now_ts)})
+            previous = self._state["blocked"].get(bkey)
+            if previous and previous["deleted_at"] >= int(now_ts):
+                return False
+            if self._on_lexicon_block:
+                self._on_lexicon_block(term=t, code=c, device_id=device_id, deleted_at=int(now_ts))
+            tombstone = {"id": bkey, "deleted_at": int(now_ts)}
+            self._state["blocked"][bkey] = tombstone
+            self._state["tombstones"] = [item for item in self._state["tombstones"] if item["id"] != bkey]
+            self._state["tombstones"].append(tombstone)
 
             # Remove matching entries from unigrams, typos, and bigrams
             for store_name in ("unigrams", "typos"):
                 store = self._state[store_name]
                 to_del = [
                     k for k, v in store.items()
-                    if v.get("text") == t and (not c or v.get("code") == c or v.get("wrong_code") == c)
+                    if v.get("text") == t and (not c or c in (v.get("code"), v.get("wrong_code"), v.get("right_code")))
                 ]
                 for k in to_del:
                     store.pop(k, None)
@@ -569,6 +682,9 @@ class ContinuousLearningStore:
                 to_del_b = [k for k, v in bigrams.items() if v.get("prev") == t or v.get("next") == t]
                 for k in to_del_b:
                     bigrams.pop(k, None)
+                for key, pattern in list(self._state["typo_patterns"].items()):
+                    if t in pattern.get("examples", []):
+                        self._state["typo_patterns"].pop(key)
 
             if save:
                 self._bump_version_locked(now_ts)
@@ -606,11 +722,16 @@ class ContinuousLearningStore:
             )
             self._state["typos"] = dict(ordered[:_MAX_TYPOS])
 
-        # Prune expired tombstones (> 90 days)
-        cutoff = now - _TOMBSTONE_TTL_SECONDS
-        self._state["tombstones"] = [
-            t for t in self._state.get("tombstones", []) if float(t.get("deleted_at", 0)) >= cutoff
-        ]
+    def _expire_tombstones_locked(self, now: float) -> bool:
+        cutoff = now - LEARNING_TOMBSTONE_TTL
+        blocked = self._state["blocked"]
+        expired = [key for key, item in blocked.items() if item.get("deleted_at", 0) <= cutoff]
+        if not expired:
+            return False
+        for key in expired:
+            del blocked[key]
+        self._state["tombstones"] = [item for item in self._state["tombstones"] if item["id"] in blocked]
+        return True
 
     def _build_rime_user_dict_yaml_locked(self, now: float) -> str:
         # Start from lexicon_sync export if provided, then merge learned unigrams & typo shortcuts
@@ -663,7 +784,10 @@ class ContinuousLearningStore:
             "...",
         ]
         sorted_entries = sorted(base_lines.items(), key=lambda kv: (-kv[1], kv[0][0], kv[0][1]))
-        body = [f"{term}\t{code}\t{wt}" for (term, code), wt in sorted_entries]
+        body = [
+            f"{term}\t{code}\t{wt}" for (term, code), wt in sorted_entries
+            if not self._is_blocked_locked(compact_pinyin(code), term)
+        ]
         return "\n".join(header + body) + "\n"
 
     def _build_rime_typo_custom_yaml_locked(self) -> str:
@@ -708,6 +832,9 @@ class ContinuousLearningStore:
         """
         now = time.time()
         with self._lock:
+            if self._expire_tombstones_locked(now):
+                self._bump_version_locked(now)
+                self._save_locked()
             ver = int(self._state.get("version", 0))
             if since > 0 and ver <= since:
                 return {
@@ -754,6 +881,7 @@ class ContinuousLearningStore:
                 "context_bigrams": context_bigrams,
                 "unigram_boost": unigram_boost,
                 "deleted_ids": deleted_ids,
+                "tombstones": self._state["tombstones"].copy(),
                 "stats": {
                     "unigram_count": len(self._state["unigrams"]),
                     "bigram_count": len(self._state["bigrams"]),
