@@ -156,18 +156,31 @@ public final class RimeEngine {
     }
 
     public func updateUserDictionary(yamlContent: String) throws -> Bool {
+        try writeUserFile(named: "typeflow_user.dict.yaml", content: yamlContent)
+        return redeploy()
+    }
+
+    public func writeUserLearningFiles(userDictYAML: String?, typoPatchYAML: String?) throws {
         ensureStarted()
+        if let dict = userDictYAML, !dict.isEmpty {
+            try writeUserFile(named: "typeflow_user.dict.yaml", content: dict)
+        }
+        if let typo = typoPatchYAML, !typo.isEmpty {
+            try writeUserFile(named: "typeflow_typo.custom.yaml", content: typo)
+        }
+    }
+
+    private func writeUserFile(named fileName: String, content: String) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: userDataDir, withIntermediateDirectories: true)
-        let target = userDataDir.appendingPathComponent("typeflow_user.dict.yaml")
-        let tmp = userDataDir.appendingPathComponent(".typeflow_user.dict.yaml.tmp")
-        try yamlContent.write(to: tmp, atomically: true, encoding: .utf8)
+        let target = userDataDir.appendingPathComponent(fileName)
+        let tmp = userDataDir.appendingPathComponent(".\(fileName).tmp")
+        try content.write(to: tmp, atomically: true, encoding: .utf8)
         if fm.fileExists(atPath: target.path) {
             _ = try fm.replaceItemAt(target, withItemAt: tmp)
         } else {
             try fm.moveItem(at: tmp, to: target)
         }
-        return redeploy()
     }
 
     public func createSession() -> TFRimeSessionId {
@@ -249,6 +262,19 @@ public final class RimeEngine {
             return RimeKeyResult(handled: false, committedText: nil, snapshot: .empty)
         }
         let handled = tf_rime_select_candidate_on_page(sessionID, Int32(index))
+        let committed = takeCommitLocked(sessionID: sessionID)
+        let snapshot = getSnapshotLocked(sessionID: sessionID)
+        return RimeKeyResult(handled: handled, committedText: committed, snapshot: snapshot)
+    }
+
+    public func turnPage(next: Bool, sessionID: TFRimeSessionId) -> RimeKeyResult {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable, sessionID != 0 else {
+            return RimeKeyResult(handled: false, committedText: nil, snapshot: .empty)
+        }
+        let keycode: Int32 = next ? 0xff56 : 0xff55 // Page_Down / Page_Up
+        let handled = tf_rime_process_key(sessionID, keycode, 0)
         let committed = takeCommitLocked(sessionID: sessionID)
         let snapshot = getSnapshotLocked(sessionID: sessionID)
         return RimeKeyResult(handled: handled, committedText: committed, snapshot: snapshot)

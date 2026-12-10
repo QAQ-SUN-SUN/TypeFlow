@@ -34,6 +34,25 @@ public final class TypeFlowInputController: IMKInputController {
     private var wasComposingInRime = false
     private var leftShiftDownAlone = false
 
+    // Continuous learning & local reranking state (strictly filtered by LocalPrivacyRedactor)
+    private var lastCommittedWord: String = ""
+    private var activePreeditCode: String = ""
+    private var activeOriginalTop1: String = ""
+    private var currentRerankedIndexMap: [Int] = []
+    private var currentDisplayedCandidates: [RimeCandidateItem] = []
+    private var currentHighlightedDisplayIndex: Int = 0
+    private var lastRimeSnapshot: RimeSnapshot = .empty
+    private var abandonedPreeditCode: String = ""
+    private var abandonedPreeditTime: TimeInterval = 0
+    private var pendingSelectedRank: Int = 1
+
+    // Trim-commit ("以词定字") tracking: e.g., commit "词语" then Backspace "语" -> learn ci -> "词"
+    private var recentCommitText: String = ""
+    private var recentCommitCode: String = ""
+    private var recentCommitPrevText: String = ""
+    private var recentCommitTime: TimeInterval = 0
+    private var recentCommitDeletedChars: Int = 0
+
     // Double-tap Right Shift detection
     private var rightShiftDownAlone = false
     private var lastRightShiftTapTime: TimeInterval = 0
@@ -212,8 +231,94 @@ public final class TypeFlowInputController: IMKInputController {
 
         // 4. Local Rime fast path (<10ms offline typing + CN/EN mixed input)
         if config.enableLocalRime && RimeEngine.shared.isAvailable {
+            Task { @MainActor in HostSyncClient.shared.markTypingActivity() }
+
+            let bundleID = client.bundleIdentifier()
+            if LocalPrivacyRedactor.isSecureInputActive() || LocalPrivacyRedactor.isSensitiveApp(bundleID: bundleID) {
+                lastCommittedWord = ""
+                abandonedPreeditCode = ""
+                clearRecentTrimCommit()
+            }
+
+            // Track Backspace-trim right after committing a multi-char word (when not composing)
+            if !wasComposingInRime && event.keyCode == 51 && flags.isEmpty {
+                let now = ProcessInfo.processInfo.systemUptime
+                if recentCommitText.count >= 2 && (now - recentCommitTime) <= 3.5 {
+                    recentCommitDeletedChars += 1
+                    recentCommitTime = now
+                } else {
+                    clearRecentTrimCommit()
+                }
+            } else if !wasComposingInRime && recentCommitDeletedChars > 0 {
+                flushPendingTrimCommit(bundleID: bundleID)
+            }
+
             rimeSessionID = RimeEngine.shared.ensureSession(rimeSessionID)
             if rimeSessionID != 0 {
+                // Capture potential retype signal on Backspace while composing
+                if wasComposingInRime && event.keyCode == 51 && flags.isEmpty {
+                    let clean = activePreeditCode.replacingOccurrences(of: " ", with: "")
+                    if clean.count >= 4 && abandonedPreeditCode.isEmpty {
+                        abandonedPreeditCode = clean
+                        abandonedPreeditTime = ProcessInfo.processInfo.systemUptime
+                    }
+                }
+
+                // Honor arrow keys & reranked candidate order when composing
+                if wasComposingInRime && flags.isEmpty && !currentRerankedIndexMap.isEmpty {
+                    // Right (124) or Down (125): move highlight forward (or turn to next page)
+                    if event.keyCode == 124 || event.keyCode == 125 {
+                        if currentHighlightedDisplayIndex + 1 < currentDisplayedCandidates.count {
+                            currentHighlightedDisplayIndex += 1
+                            refreshComposingHUD(client: client)
+                            return true
+                        } else if !lastRimeSnapshot.isLastPage {
+                            let pageRes = RimeEngine.shared.turnPage(next: true, sessionID: rimeSessionID)
+                            currentHighlightedDisplayIndex = 0
+                            _ = applyRimeKeyResult(pageRes, client: client)
+                            return true
+                        }
+                        return true
+                    }
+
+                    // Left (123) or Up (126): move highlight backward (or turn to previous page)
+                    if event.keyCode == 123 || event.keyCode == 126 {
+                        if currentHighlightedDisplayIndex > 0 {
+                            currentHighlightedDisplayIndex -= 1
+                            refreshComposingHUD(client: client)
+                            return true
+                        } else if lastRimeSnapshot.pageNo > 0 {
+                            let pageRes = RimeEngine.shared.turnPage(next: false, sessionID: rimeSessionID)
+                            _ = applyRimeKeyResult(pageRes, client: client)
+                            if !currentDisplayedCandidates.isEmpty {
+                                currentHighlightedDisplayIndex = currentDisplayedCandidates.count - 1
+                                refreshComposingHUD(client: client)
+                            }
+                            return true
+                        }
+                        return true
+                    }
+
+                    var displayChoice: Int? = nil
+                    if event.keyCode == 49 { // Space -> pick currently highlighted candidate
+                        displayChoice = min(max(0, currentHighlightedDisplayIndex), currentRerankedIndexMap.count - 1)
+                    } else if let chars = event.charactersIgnoringModifiers,
+                              let digit = Int(chars),
+                              digit >= 1 && digit <= currentRerankedIndexMap.count {
+                        displayChoice = digit - 1
+                    }
+
+                    if let choice = displayChoice {
+                        let origIdx = currentRerankedIndexMap[choice]
+                        pendingSelectedRank = origIdx + 1
+                        let selRes = RimeEngine.shared.selectCandidate(index: origIdx, sessionID: rimeSessionID)
+                        if applyRimeKeyResult(selRes, client: client) {
+                            return true
+                        }
+                    }
+                }
+
+                pendingSelectedRank = 1
                 let result = RimeEngine.shared.processEvent(event, sessionID: rimeSessionID)
                 if applyRimeKeyResult(result, client: client) {
                     return true
@@ -230,6 +335,63 @@ public final class TypeFlowInputController: IMKInputController {
         if let committed = result.committedText, !committed.isEmpty {
             client.insertText(committed, replacementRange: NSRange(location: NSNotFound, length: 0))
             shadowBuffer = ""
+
+            // Record non-sensitive commit & retype events locally and queue for VPS sync
+            let bundleID = client.bundleIdentifier()
+            let codeUsed = activePreeditCode.replacingOccurrences(of: " ", with: "")
+            let top1Used = activeOriginalTop1
+            let rankUsed = pendingSelectedRank
+            let prevUsed = lastCommittedWord
+            let now = ProcessInfo.processInfo.systemUptime
+            let abandoned = (now - abandonedPreeditTime <= 4.0) ? abandonedPreeditCode : ""
+
+            if LocalPrivacyRedactor.shouldDropEvent(
+                fields: [committed, codeUsed, prevUsed],
+                contextHint: prevUsed,
+                bundleID: bundleID
+            ) {
+                lastCommittedWord = ""
+                abandonedPreeditCode = ""
+            } else {
+                flushPendingTrimCommit(bundleID: bundleID)
+                lastCommittedWord = committed
+                if committed.count >= 2 && committed.count <= 4 && !codeUsed.isEmpty {
+                    recentCommitText = committed
+                    recentCommitCode = codeUsed
+                    recentCommitPrevText = prevUsed
+                    recentCommitTime = now
+                    recentCommitDeletedChars = 0
+                } else {
+                    clearRecentTrimCommit()
+                }
+                Task { @MainActor in
+                    if !codeUsed.isEmpty {
+                        HostSyncClient.shared.recordCommit(
+                            code: codeUsed,
+                            text: committed,
+                            rank: rankUsed,
+                            top1: top1Used,
+                            prevText: prevUsed,
+                            bundleID: bundleID
+                        )
+                    }
+                    if !abandoned.isEmpty && !codeUsed.isEmpty && abandoned != codeUsed {
+                        HostSyncClient.shared.recordRetype(
+                            abandonedCode: abandoned,
+                            finalCode: codeUsed,
+                            finalText: committed,
+                            prevText: prevUsed,
+                            bundleID: bundleID
+                        )
+                    }
+                }
+                abandonedPreeditCode = ""
+            }
+            activePreeditCode = ""
+            activeOriginalTop1 = ""
+            currentRerankedIndexMap = []
+            currentDisplayedCandidates = []
+            pendingSelectedRank = 1
         }
 
         let snap = result.snapshot
@@ -238,40 +400,42 @@ public final class TypeFlowInputController: IMKInputController {
             InputModeStatusBar.shared.update(isAsciiMode: asciiNow)
         }
         if snap.isComposing {
+            let preeditOrPageChanged = (snap.preedit != activePreeditCode) || (snap.pageNo != lastRimeSnapshot.pageNo) || !wasComposingInRime
             wasComposingInRime = true
             let displayPreedit = snap.preedit.isEmpty ? snap.commitTextPreview : snap.preedit
+            activePreeditCode = snap.preedit
+            activeOriginalTop1 = snap.candidates.first?.text ?? ""
+            lastRimeSnapshot = snap
+
+            let reranked = LocalCandidateReranker.shared.rerank(
+                candidates: snap.candidates,
+                code: snap.preedit,
+                prevText: lastCommittedWord
+            )
+            currentDisplayedCandidates = reranked.items
+            currentRerankedIndexMap = reranked.indexMap
+            if preeditOrPageChanged || currentHighlightedDisplayIndex >= reranked.items.count {
+                currentHighlightedDisplayIndex = 0
+            }
+
             let utf16Len = (displayPreedit as NSString).length
             client.setMarkedText(
                 displayPreedit,
                 selectionRange: NSRange(location: utf16Len, length: 0),
                 replacementRange: NSRange(location: NSNotFound, length: 0)
             )
-            let rect = caretRect(for: client)
-            Task { @MainActor [weak self, weak client] in
-                let hud = FloatingCandidatePanel.shared
-                hud.model.onSelectCandidate = { idx in
-                    guard let self, let client, self.rimeSessionID != 0 else { return }
-                    let selRes = RimeEngine.shared.selectCandidate(index: idx, sessionID: self.rimeSessionID)
-                    _ = self.applyRimeKeyResult(selRes, client: client)
-                }
-                hud.show(
-                    state: .composing(
-                        preedit: displayPreedit,
-                        candidates: snap.candidates,
-                        highlightedIndex: snap.highlightedIndex,
-                        pageNo: snap.pageNo,
-                        isLastPage: snap.isLastPage,
-                        isAsciiMode: snap.isAsciiMode
-                    ),
-                    near: rect,
-                    autoHideAfter: nil
-                )
-            }
+            refreshComposingHUD(client: client)
             return true
         }
 
         if wasComposingInRime {
             wasComposingInRime = false
+            activePreeditCode = ""
+            activeOriginalTop1 = ""
+            currentRerankedIndexMap = []
+            currentDisplayedCandidates = []
+            currentHighlightedDisplayIndex = 0
+            lastRimeSnapshot = .empty
             if result.committedText == nil {
                 client.setMarkedText(
                     "",
@@ -285,6 +449,71 @@ public final class TypeFlowInputController: IMKInputController {
         }
 
         return result.handled
+    }
+
+    private func clearRecentTrimCommit() {
+        recentCommitText = ""
+        recentCommitCode = ""
+        recentCommitPrevText = ""
+        recentCommitTime = 0
+        recentCommitDeletedChars = 0
+    }
+
+    private func flushPendingTrimCommit(bundleID: String?) {
+        defer { clearRecentTrimCommit() }
+        guard recentCommitDeletedChars > 0,
+              recentCommitText.count >= 2,
+              recentCommitDeletedChars < recentCommitText.count else {
+            return
+        }
+        let keptCount = recentCommitText.count - recentCommitDeletedChars
+        let keptText = String(recentCommitText.prefix(keptCount))
+        let origCode = recentCommitCode
+        let origText = recentCommitText
+        let delCount = recentCommitDeletedChars
+        let prev = recentCommitPrevText
+        lastCommittedWord = keptText
+        Task { @MainActor in
+            HostSyncClient.shared.recordTrimCommit(
+                originalCode: origCode,
+                originalText: origText,
+                keptText: keptText,
+                deletedCount: delCount,
+                prevText: prev,
+                bundleID: bundleID
+            )
+        }
+    }
+
+    private func refreshComposingHUD(client: IMKTextInput & NSObjectProtocol) {
+        let snap = lastRimeSnapshot
+        let displayPreedit = snap.preedit.isEmpty ? snap.commitTextPreview : snap.preedit
+        let rect = caretRect(for: client)
+        let displayItems = currentDisplayedCandidates
+        let idxMap = currentRerankedIndexMap
+        let highlighted = min(max(0, currentHighlightedDisplayIndex), max(0, displayItems.count - 1))
+        Task { @MainActor [weak self, weak client] in
+            let hud = FloatingCandidatePanel.shared
+            hud.model.onSelectCandidate = { displayIdx in
+                guard let self, let client, self.rimeSessionID != 0 else { return }
+                let origIdx = (displayIdx >= 0 && displayIdx < idxMap.count) ? idxMap[displayIdx] : displayIdx
+                self.pendingSelectedRank = origIdx + 1
+                let selRes = RimeEngine.shared.selectCandidate(index: origIdx, sessionID: self.rimeSessionID)
+                _ = self.applyRimeKeyResult(selRes, client: client)
+            }
+            hud.show(
+                state: .composing(
+                    preedit: displayPreedit,
+                    candidates: displayItems,
+                    highlightedIndex: highlighted,
+                    pageNo: snap.pageNo,
+                    isLastPage: snap.isLastPage,
+                    isAsciiMode: snap.isAsciiMode
+                ),
+                near: rect,
+                autoHideAfter: nil
+            )
+        }
     }
 
     private func handleFlagsChanged(_ event: NSEvent, client: IMKTextInput & NSObjectProtocol) -> Bool {
