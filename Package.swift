@@ -25,6 +25,7 @@ let package = Package(
                 .linkedFramework("InputMethodKit"),
                 .linkedFramework("Carbon")
             ]
-        )
+        ),
+        .testTarget(name: "TypeFlowTests", dependencies: ["TypeFlow"])
     ]
 )

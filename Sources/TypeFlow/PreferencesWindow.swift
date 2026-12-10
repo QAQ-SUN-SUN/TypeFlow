@@ -472,6 +472,9 @@ private struct PlaygroundTabView: View {
 }
 
 private struct LocalSyncTabView: View {
+    @AppStorage("typeflow.programmerPunctuation") private var programmerPunctuation = false
+    @AppStorage("typeflow.strictPinyin") private var strictPinyin = false
+    @AppStorage("typeflow.aiPreview") private var aiPreview = false
     @ObservedObject var store: ConfigStore
     @ObservedObject private var syncClient = HostSyncClient.shared
     @State private var newTerm: String = ""
@@ -485,6 +488,10 @@ private struct LocalSyncTabView: View {
                 GroupBox("本地 Rime 极速内核（<10ms 离线全拼 · 中英混输）") {
                     VStack(alignment: .leading, spacing: 8) {
                         Toggle("启用本地 Rime 全拼引擎（雾凇词库 + 错拼容错）", isOn: $store.config.enableLocalRime)
+                        Toggle("程序员半角标点", isOn: $programmerPunctuation)
+                        Toggle("严格拼音（关闭模糊音与倒置容错）", isOn: $strictPinyin)
+                            .onChange(of: strictPinyin) { _ in Task.detached { _ = RimeEngine.shared.redeploy() } }
+                        Toggle("停打后预先发送长拼音到 AI 主机", isOn: $aiPreview)
                         Toggle("终端与 IDE 自动切换英文直通（免频繁切换输入法）", isOn: $store.config.enableAutoAsciiForDevApps)
                         Text("自动英文直通覆盖：Terminal、iTerm2、Warp、Kitty、Ghostty、VS Code、Cursor、Xcode、JetBrains 等。")
                             .font(.system(size: 11))

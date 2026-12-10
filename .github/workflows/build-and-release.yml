@@ -16,6 +16,13 @@ permissions:
   contents: write
 
 jobs:
+  test-macos-input:
+    name: macOS input and offline queue tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test
+
   test-host-server:
     name: Host Server Unit Tests
     runs-on: ubuntu-latest

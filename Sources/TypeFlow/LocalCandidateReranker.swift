@@ -109,7 +109,8 @@ public final class LocalCandidateReranker {
         let bMap = cleanPrev.isEmpty ? nil : contextBigrams[cleanPrev]
         lock.unlock()
 
-        if uMap == nil && bMap == nil {
+        let initials = cleanCode.count >= 2 && cleanCode.allSatisfy { "bcdfghjklmnpqrstvwxyz".contains($0) }
+        if uMap == nil && bMap == nil && !initials {
             return (candidates, Array(0..<candidates.count))
         }
 
@@ -120,7 +121,7 @@ public final class LocalCandidateReranker {
             // Require meaningful learned signal before overtaking base Rime rank
             let effectiveU = uBoost >= 2.0 ? min(6.0, uBoost * 0.45) : 0.0
             let effectiveB = bBoost >= 1.5 ? min(6.0, bBoost * 0.55) : 0.0
-            return (idx, item, base + effectiveU + effectiveB)
+            return (idx, item, base + effectiveU + effectiveB + (initials && item.text.count == cleanCode.count ? 2.5 : 0))
         }
 
         let sorted = scored.sorted { lhs, rhs in

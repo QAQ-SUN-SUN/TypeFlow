@@ -1,0 +1,68 @@
+import XCTest
+@testable import TypeFlow
+
+final class OfflineTests: XCTestCase {
+    func testOfflinePressureAndOverlappingAcknowledgement() {
+        var queue = LearningEventQueue<Int>(capacity: 200)
+        for i in 0..<100_000 {
+            queue.append(i)
+            if i.isMultiple(of: 75) {
+                // Simulate a disconnected uploader taking a batch and failing before acknowledgement.
+                XCTAssertEqual(queue.snapshot().events.last, i)
+            }
+            XCTAssertLessThanOrEqual(queue.count, 200)
+        }
+        let retry = queue.snapshot()
+        XCTAssertEqual(retry.events, Array(99_800..<100_000))
+        for i in 100_000..<100_150 { queue.append(i) }
+        queue.acknowledge(through: retry.lastID)
+        XCTAssertEqual(queue.snapshot().events, Array(100_000..<100_150))
+    }
+
+    @MainActor
+    func testNetworkFailureRetriesIdenticalPayload() async {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [OfflineProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        var settings = TypeFlowConfig.default
+        settings.enableAutoLexiconSync = true
+        settings.hostServerURL = "https://offline.invalid"
+        let client = HostSyncClient(session: session)
+        client.enqueueLearningEvent(["type": "commit", "text": "词"])
+        OfflineProtocol.bodies = []
+        for _ in 0..<3 { await client.flushLearningEvents(config: settings) }
+        XCTAssertEqual(OfflineProtocol.bodies.count, 2)
+        XCTAssertEqual(OfflineProtocol.bodies.first, OfflineProtocol.bodies.last)
+    }
+
+    func testCalculator() {
+        XCTAssertEqual(OfflineTools.calculate("2+3*4"), "14")
+        XCTAssertEqual(OfflineTools.calculate("-8/2-3"), "-7")
+        XCTAssertNil(OfflineTools.calculate("1/0"))
+        XCTAssertNil(OfflineTools.calculate("1+"))
+    }
+}
+
+private final class OfflineProtocol: URLProtocol {
+    static var bodies: [String] = []
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard let data = request.httpBody,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let events = object["events"] as? [[String: String]], let text = events.first?["text"] else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotDecodeRawData))
+            return
+        }
+        Self.bodies.append(text)
+        if Self.bodies.count == 1 {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+        } else {
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200,
+                httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+    override func stopLoading() {}
+}

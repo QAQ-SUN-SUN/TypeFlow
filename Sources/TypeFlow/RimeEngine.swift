@@ -142,6 +142,7 @@ public final class RimeEngine {
         guard isAvailable else { return false }
 
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.0"
+        prepareDirectoriesAndConfigs()
         let ok = sharedDataDir.path.withCString { sharedC in
             userDataDir.path.withCString { userC in
                 logDir.path.withCString { logC in
@@ -363,12 +364,26 @@ public final class RimeEngine {
             ("default.custom.yaml", false),
             ("typeflow_pinyin.schema.yaml", true),
             ("typeflow_pinyin.custom.yaml", false),
+            ("typeflow_shortcodes.dict.yaml", false),
             ("typeflow_user.dict.yaml", false)
         ]
         for (name, overwrite) in seedFiles {
             let src = bundledRime.appendingPathComponent(name)
             let dst = userDataDir.appendingPathComponent(name)
             guard fm.fileExists(atPath: src.path) else { continue }
+            if name == "typeflow_pinyin.schema.yaml", var schema = try? String(contentsOf: src, encoding: .utf8),
+               let start = schema.range(of: "    # 常见盲打"), let end = schema.range(of: "# 主翻译器") {
+                if UserDefaults.standard.bool(forKey: "typeflow.strictPinyin") {
+                    schema.removeSubrange(start.lowerBound..<end.lowerBound)
+                } else if let patch = try? String(contentsOf: userDataDir.appendingPathComponent("typeflow_typo.custom.yaml"), encoding: .utf8) {
+                    let rules = patch.components(separatedBy: .newlines).filter {
+                        $0.range(of: #"^    - derive/[a-z]+\$?/[a-z]+/$"#, options: .regularExpression) != nil
+                    }
+                    schema.insert(contentsOf: rules.joined(separator: "\n") + "\n", at: end.lowerBound)
+                }
+                try? schema.write(to: dst, atomically: true, encoding: .utf8)
+                continue
+            }
             if overwrite && fm.fileExists(atPath: dst.path) {
                 try? fm.removeItem(at: dst)
             }

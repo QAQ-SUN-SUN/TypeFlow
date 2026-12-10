@@ -27,11 +27,14 @@ private struct ActiveReplacementSession {
 public final class TypeFlowInputController: IMKInputController {
     private var shadowBuffer: String = ""
     private var activeSession: ActiveReplacementSession?
+    private var preview: (code: String, config: TypeFlowConfig, task: Task<LLMStreamResult, Error>)?
     private var inFlightTask: Task<Void, Never>?
 
     // Local Rime session state (<10ms offline typing)
     private var rimeSessionID: TFRimeSessionId = 0
     private var wasComposingInRime = false
+    private var literalEnglish = false
+    private var calculatorInput: String?
     private var leftShiftDownAlone = false
 
     // Continuous learning & local reranking state (strictly filtered by LocalPrivacyRedactor)
@@ -43,6 +46,8 @@ public final class TypeFlowInputController: IMKInputController {
     private var currentHighlightedDisplayIndex: Int = 0
     private var lastRimeSnapshot: RimeSnapshot = .empty
     private var abandonedPreeditCode: String = ""
+    private var drafts: [(code: String, time: TimeInterval)] = []
+    private var deletingDraft = false
     private var abandonedPreeditTime: TimeInterval = 0
     private var pendingSelectedRank: Int = 1
 
@@ -83,7 +88,8 @@ public final class TypeFlowInputController: IMKInputController {
             rimeSessionID = RimeEngine.shared.ensureSession(rimeSessionID)
             if rimeSessionID != 0 {
                 let bundleID = (sender as? IMKTextInput)?.bundleIdentifier()
-                let autoAscii = config.shouldAutoAscii(bundleID: bundleID)
+                let remembered = bundleID.flatMap { UserDefaults.standard.object(forKey: "typeflow.ascii." + $0) as? Bool }
+                let autoAscii = remembered ?? config.shouldAutoAscii(bundleID: bundleID)
                 RimeEngine.shared.setAsciiMode(autoAscii, sessionID: rimeSessionID)
                 activeAsciiMode = autoAscii
             }
@@ -94,6 +100,7 @@ public final class TypeFlowInputController: IMKInputController {
                 guard let self, self.rimeSessionID != 0 else { return }
                 let nextAscii = !RimeEngine.shared.isAsciiMode(sessionID: self.rimeSessionID)
                 RimeEngine.shared.setAsciiMode(nextAscii, sessionID: self.rimeSessionID)
+                if let id = clientRef?.bundleIdentifier() { UserDefaults.standard.set(nextAscii, forKey: "typeflow.ascii." + id) }
                 InputModeStatusBar.shared.update(isAsciiMode: nextAscii)
                 let rect = clientRef.map { self.caretRect(for: $0) } ?? .zero
                 FloatingCandidatePanel.shared.show(
@@ -156,10 +163,19 @@ public final class TypeFlowInputController: IMKInputController {
     }
 
     private func resetTransientState() {
+        preview?.task.cancel()
+        preview = nil
         inFlightTask?.cancel()
         inFlightTask = nil
         activeSession = nil
         shadowBuffer = ""
+        drafts.removeAll()
+        deletingDraft = false
+        literalEnglish = false
+        calculatorInput = nil
+        abandonedPreeditCode = ""
+        lastCommittedWord = ""
+        clearRecentTrimCommit()
         rightShiftDownAlone = false
         leftShiftDownAlone = false
         wasComposingInRime = false
@@ -229,6 +245,9 @@ public final class TypeFlowInputController: IMKInputController {
             return true
         }
 
+        preview?.task.cancel()
+        preview = nil
+
         // 4. Local Rime fast path (<10ms offline typing + CN/EN mixed input)
         if config.enableLocalRime && RimeEngine.shared.isAvailable {
             Task { @MainActor in HostSyncClient.shared.markTypingActivity() }
@@ -236,6 +255,7 @@ public final class TypeFlowInputController: IMKInputController {
             let bundleID = client.bundleIdentifier()
             if LocalPrivacyRedactor.isSecureInputActive() || LocalPrivacyRedactor.isSensitiveApp(bundleID: bundleID) {
                 lastCommittedWord = ""
+                drafts.removeAll()
                 abandonedPreeditCode = ""
                 clearRecentTrimCommit()
             }
@@ -255,12 +275,97 @@ public final class TypeFlowInputController: IMKInputController {
 
             rimeSessionID = RimeEngine.shared.ensureSession(rimeSessionID)
             if rimeSessionID != 0 {
+                if !RimeEngine.shared.isAsciiMode(sessionID: rimeSessionID) {
+                    let key = event.characters ?? ""
+                    let plain = flags.subtracting(.shift).isEmpty
+                    let range = NSRange(location: NSNotFound, length: 0)
+                    if let expression = calculatorInput {
+                        var updated = expression
+                        if plain && key.count == 1 && "0123456789.+-*/".contains(key) && expression.count < 100 {
+                            updated += key
+                        } else if flags.isEmpty && event.keyCode == 51 && !expression.isEmpty {
+                            updated.removeLast()
+                        } else {
+                            client.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: range)
+                            calculatorInput = nil
+                            if event.keyCode == 53 || (event.keyCode == 51 && expression.isEmpty) { return true }
+                            let value = OfflineTools.calculate(expression)
+                            client.insertText(value ?? "=" + expression, replacementRange: range)
+                            if flags.isEmpty && [36, 49, 76].contains(event.keyCode) { return true }
+                        }
+                        if calculatorInput != nil {
+                            calculatorInput = updated
+                            client.setMarkedText("=" + updated, selectionRange: NSRange(location: updated.utf16.count + 1, length: 0), replacementRange: range)
+                            return true
+                        }
+                    }
+                    if plain && key == "=" && !wasComposingInRime {
+                        calculatorInput = ""
+                        client.setMarkedText("=", selectionRange: NSRange(location: 1, length: 0), replacementRange: range)
+                        return true
+                    }
+                    let letter = key.count == 1 && key.utf8.allSatisfy { (65...90).contains($0) || (97...122).contains($0) }
+                    if plain && letter && (literalEnglish || key != key.lowercased()) {
+                        if wasComposingInRime {
+                            let prefix = activePreeditCode.replacingOccurrences(of: " ", with: "")
+                            flushRimeCompositionIfNeeded(client: client, commit: false)
+                            client.insertText(prefix + key, replacementRange: range)
+                            Task { @MainActor in FloatingCandidatePanel.shared.hide() }
+                            literalEnglish = true
+                            return true
+                        }
+                        literalEnglish = true
+                        updateShadowBuffer(with: event)
+                        return false
+                    }
+                    literalEnglish = false
+                    if !wasComposingInRime && plain && key.count == 1 {
+                        if UserDefaults.standard.bool(forKey: "typeflow.programmerPunctuation") && "`~/\\|<>[]{}".contains(key) {
+                            return false
+                        }
+                        let position = client.selectedRange()
+                        if ".:,".contains(key), position.length == 0, position.location != NSNotFound, position.location > 0,
+                           client.attributedSubstring(from: NSRange(location: position.location - 1, length: 1))?.string.last?.isNumber == true {
+                            return false
+                        }
+                    }
+                }
+                if event.keyCode != 51 { deletingDraft = false }
                 // Capture potential retype signal on Backspace while composing
                 if wasComposingInRime && event.keyCode == 51 && flags.isEmpty {
                     let clean = activePreeditCode.replacingOccurrences(of: " ", with: "")
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if !deletingDraft && (4...128).contains(clean.count) &&
+                        !LocalPrivacyRedactor.shouldDropEvent(fields: [clean], bundleID: bundleID) {
+                        drafts.removeAll { now - $0.time > 15 || $0.code == clean }
+                        drafts.append((clean, now))
+                        if drafts.count > 8 { drafts.removeFirst() }
+                    }
+                    deletingDraft = true
                     if clean.count >= 4 && abandonedPreeditCode.isEmpty {
                         abandonedPreeditCode = clean
                         abandonedPreeditTime = ProcessInfo.processInfo.systemUptime
+                    }
+                }
+
+                if wasComposingInRime && flags.isEmpty {
+                    let key = event.characters ?? ""
+                    let literal: String?
+                    if event.keyCode == 36 || event.keyCode == 76 {
+                        literal = activePreeditCode.replacingOccurrences(of: " ", with: "")
+                    } else if (key == "[" || key == "]"), currentDisplayedCandidates.indices.contains(currentHighlightedDisplayIndex) {
+                        let word = currentDisplayedCandidates[currentHighlightedDisplayIndex].text
+                        literal = (key == "[" ? word.first : word.last).map { String($0) }
+                    } else {
+                        literal = nil
+                    }
+                    if let literal, !literal.isEmpty {
+                        flushRimeCompositionIfNeeded(client: client, commit: false)
+                        client.insertText(literal, replacementRange: NSRange(location: NSNotFound, length: 0))
+                        shadowBuffer = literal
+                        abandonedPreeditCode = ""
+                        Task { @MainActor in FloatingCandidatePanel.shared.hide() }
+                        return true
                     }
                 }
 
@@ -310,6 +415,13 @@ public final class TypeFlowInputController: IMKInputController {
 
                     if let choice = displayChoice {
                         let origIdx = currentRerankedIndexMap[choice]
+                        if origIdx == -1 {
+                            let text = currentDisplayedCandidates[choice].text
+                            flushRimeCompositionIfNeeded(client: client, commit: false)
+                            client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+                            Task { @MainActor in FloatingCandidatePanel.shared.hide() }
+                            return true
+                        }
                         pendingSelectedRank = origIdx + 1
                         let selRes = RimeEngine.shared.selectCandidate(index: origIdx, sessionID: rimeSessionID)
                         if applyRimeKeyResult(selRes, client: client) {
@@ -343,6 +455,9 @@ public final class TypeFlowInputController: IMKInputController {
             let rankUsed = pendingSelectedRank
             let prevUsed = lastCommittedWord
             let now = ProcessInfo.processInfo.systemUptime
+            let capturedDrafts = drafts.filter { now - $0.time <= 15 }.map(\.code)
+            let segmentedCode = activePreeditCode
+            drafts.removeAll()
             let abandoned = (now - abandonedPreeditTime <= 4.0) ? abandonedPreeditCode : ""
 
             if LocalPrivacyRedactor.shouldDropEvent(
@@ -375,7 +490,10 @@ public final class TypeFlowInputController: IMKInputController {
                             bundleID: bundleID
                         )
                     }
-                    if !abandoned.isEmpty && !codeUsed.isEmpty && abandoned != codeUsed {
+                    if capturedDrafts.count > 1 || (codeUsed.count >= 12 && !capturedDrafts.isEmpty) {
+                        HostSyncClient.shared.recordMultiRetype(drafts: capturedDrafts, segmentedCode: segmentedCode,
+                                                              text: committed, bundleID: bundleID)
+                    } else if !abandoned.isEmpty && !codeUsed.isEmpty && abandoned != codeUsed {
                         HostSyncClient.shared.recordRetype(
                             abandonedCode: abandoned,
                             finalCode: codeUsed,
@@ -414,7 +532,11 @@ public final class TypeFlowInputController: IMKInputController {
             )
             currentDisplayedCandidates = reranked.items
             currentRerankedIndexMap = reranked.indexMap
-            if preeditOrPageChanged || currentHighlightedDisplayIndex >= reranked.items.count {
+            if snap.pageNo == 0, let value = OfflineTools.calendar(snap.preedit.replacingOccurrences(of: " ", with: "")) {
+                currentDisplayedCandidates.insert(RimeCandidateItem(id: -1, text: value, comment: ""), at: 0)
+                currentRerankedIndexMap.insert(-1, at: 0)
+            }
+            if preeditOrPageChanged || currentHighlightedDisplayIndex >= currentDisplayedCandidates.count {
                 currentHighlightedDisplayIndex = 0
             }
 
@@ -425,6 +547,21 @@ public final class TypeFlowInputController: IMKInputController {
                 replacementRange: NSRange(location: NSNotFound, length: 0)
             )
             refreshComposingHUD(client: client)
+            let code = snap.preedit.replacingOccurrences(of: " ", with: "")
+            let cfg = ConfigStore.shared.config
+            if UserDefaults.standard.bool(forKey: "typeflow.aiPreview"), cfg.useHostServer, !cfg.hostServerURL.isEmpty,
+               (12...128).contains(code.count), code.allSatisfy({ $0.isASCII && $0.isLetter }),
+               !LocalPrivacyRedactor.shouldDropEvent(fields: [code], bundleID: client.bundleIdentifier()) {
+                preview?.task.cancel()
+                let task = Task { @MainActor in
+                    try await Task.sleep(nanoseconds: 600_000_000)
+                    guard !LocalPrivacyRedactor.shouldDropEvent(fields: [code], bundleID: client.bundleIdentifier()) else {
+                        throw LLMError.sensitiveInput
+                    }
+                    return try await LLMClient.shared.streamTransform(input: code, action: .convert, config: cfg) { _ in }
+                }
+                preview = (code, cfg, task)
+            }
             return true
         }
 
@@ -497,6 +634,12 @@ public final class TypeFlowInputController: IMKInputController {
             hud.model.onSelectCandidate = { displayIdx in
                 guard let self, let client, self.rimeSessionID != 0 else { return }
                 let origIdx = (displayIdx >= 0 && displayIdx < idxMap.count) ? idxMap[displayIdx] : displayIdx
+                if origIdx == -1, displayItems.indices.contains(displayIdx) {
+                    self.flushRimeCompositionIfNeeded(client: client, commit: false)
+                    client.insertText(displayItems[displayIdx].text, replacementRange: NSRange(location: NSNotFound, length: 0))
+                    hud.hide()
+                    return
+                }
                 self.pendingSelectedRank = origIdx + 1
                 let selRes = RimeEngine.shared.selectCandidate(index: origIdx, sessionID: self.rimeSessionID)
                 _ = self.applyRimeKeyResult(selRes, client: client)
@@ -544,6 +687,7 @@ public final class TypeFlowInputController: IMKInputController {
                     let currentAscii = RimeEngine.shared.isAsciiMode(sessionID: rimeSessionID)
                     let newAscii = !currentAscii
                     RimeEngine.shared.setAsciiMode(newAscii, sessionID: rimeSessionID)
+                    if let id = client.bundleIdentifier() { UserDefaults.standard.set(newAscii, forKey: "typeflow.ascii." + id) }
                     let rect = caretRect(for: client)
                     Task { @MainActor in
                         InputModeStatusBar.shared.update(isAsciiMode: newAscii)
@@ -672,6 +816,8 @@ public final class TypeFlowInputController: IMKInputController {
         inFlightTask?.cancel()
         activeSession = nil
 
+        guard !LocalPrivacyRedactor.shouldDropEvent(fields: [], bundleID: client.bundleIdentifier()) else { return }
+
         // If user invokes AI Convert while composing in local Rime, rescue the current raw preedit directly!
         if action == .convert && wasComposingInRime && rimeSessionID != 0 {
             let snap = RimeEngine.shared.snapshot(sessionID: rimeSessionID)
@@ -709,24 +855,32 @@ public final class TypeFlowInputController: IMKInputController {
             )
         }
 
+        let reusable = action == .convert && preview?.code == segment.text && preview?.config == config ? preview?.task : nil
+        if reusable == nil { preview?.task.cancel() }
+        preview = nil
         inFlightTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let result = try await LLMClient.shared.streamTransform(
-                    input: segment.text,
-                    action: action,
-                    config: config
-                ) { partials in
-                    let primary = partials.first ?? ""
-                    Task { @MainActor in
-                        FloatingCandidatePanel.shared.show(
-                            state: .loading(action: action, preview: primary),
-                            near: rect,
-                            autoHideAfter: nil
-                        )
+                let result: LLMStreamResult
+                if let reusable {
+                    result = try await reusable.value
+                } else {
+                    result = try await LLMClient.shared.streamTransform(
+                        input: segment.text,
+                        action: action,
+                        config: config
+                    ) { partials in
+                        let primary = partials.first ?? ""
+                        Task { @MainActor in
+                            FloatingCandidatePanel.shared.show(
+                                state: .loading(action: action, preview: primary),
+                                near: rect,
+                                autoHideAfter: nil
+                            )
+                        }
                     }
-                }
 
+                }
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     self.applyTransformResult(
@@ -741,6 +895,7 @@ public final class TypeFlowInputController: IMKInputController {
                 return
             } catch {
                 await MainActor.run {
+                    guard !Task.isCancelled else { return }
                     self.inFlightTask = nil
                     FloatingCandidatePanel.shared.show(
                         state: .error(message: error.localizedDescription),
