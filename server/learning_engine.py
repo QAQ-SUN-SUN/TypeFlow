@@ -20,6 +20,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from difflib import SequenceMatcher
+
 import privacy_redactor
 
 # QWERTY 物理键位坐标（用于判定高置信度邻键手滑）
@@ -263,6 +265,8 @@ class ContinuousLearningStore:
                     changed = self._process_commit_locked(ev, ev_ts)
                 elif ev_type == "retype":
                     changed = self._process_retype_locked(ev, ev_ts)
+                elif ev_type == "multi_retype":
+                    changed = self._process_multi_retype_locked(ev, ev_ts)
                 elif ev_type == "ai_fix":
                     changed = self._process_ai_fix_locked(ev, ev_ts)
                 elif ev_type == "trim_commit":
@@ -368,6 +372,41 @@ class ContinuousLearningStore:
                 }
             changed = True
 
+        return changed
+
+    def _process_multi_retype_locked(self, ev: Dict[str, Any], now: float) -> bool:
+        syllables = re.split(r"[ '\u2019]+", str(ev.get("final_code") or "").strip().lower())
+        final = "".join(syllables)
+        text = str(ev.get("final_text") or "")
+        drafts = ev.get("drafts")
+        if (not isinstance(drafts, list) or not 1 <= len(drafts) <= 8 or len(final) > 128
+                or len(syllables) != len(text) or not re.fullmatch(r"[a-z]+", final)):
+            return False
+        changed = False
+        learned = set()
+        for draft in drafts:
+            if not isinstance(draft, str) or not re.fullmatch(r"[a-z]{3,128}", draft):
+                continue
+            matcher = SequenceMatcher(None, final, draft, autojunk=False)
+            if matcher.ratio() < 0.65:
+                continue
+            # Align the syllable boundaries against unchanged letter runs.
+            boundaries = {}
+            for block in matcher.get_matching_blocks():
+                for offset in range(block.size + 1):
+                    boundaries[block.a + offset] = block.b + offset
+            boundaries.update({0: 0, len(final): len(draft)})
+            start = 0
+            for char, right in zip(text, syllables):
+                end = start + len(right)
+                if start in boundaries and end in boundaries:
+                    wrong = draft[boundaries[start]:boundaries[end]]
+                    key = (wrong, right, char)
+                    if wrong != right and key not in learned:
+                        learned.add(key)
+                        changed |= self._process_retype_locked(
+                            {"abandoned_code": wrong, "final_code": right, "final_text": char}, now)
+                start = end
         return changed
 
     def _process_retype_locked(self, ev: Dict[str, Any], now: float) -> bool:

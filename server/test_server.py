@@ -73,7 +73,9 @@ class TypeFlowServerTests(unittest.TestCase):
 
             state = srv.ServerState(cfg_path)
 
+            upstream_calls = []
             def fake_streamer(profile, sys_prompt, text):
+                upstream_calls.append(text)
                 yield "测试"
                 yield "成功。\n"
                 yield "测验成功"
@@ -129,6 +131,14 @@ class TypeFlowServerTests(unittest.TestCase):
                 done = [e for e in events if e["type"] == "done"]
                 self.assertEqual(len(done), 1)
                 self.assertEqual(done[0]["candidates"], ["测试成功", "测验成功"])
+                with urllib.request.urlopen(treq) as cached:
+                    self.assertIn(b'"done"', cached.read())
+                self.assertEqual(upstream_calls, ["ceshi chenggong"])
+                treq.data = json.dumps({"text": "123456"}).encode()
+                with self.assertRaises(urllib.error.HTTPError) as blocked:
+                    urllib.request.urlopen(treq)
+                self.assertEqual(blocked.exception.code, 422)
+                self.assertEqual(upstream_calls, ["ceshi chenggong"])
             finally:
                 httpd.shutdown()
                 httpd.server_close()
@@ -1371,6 +1381,9 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
                             # 3. Retype typo: zhujidizhu -> zhujidizhi (主机地址, twice)
                             {"type": "retype", "abandoned_code": "zhujidizhu", "final_code": "zhujidizhi", "final_text": "主机地址"},
                             {"type": "retype", "abandoned_code": "zhujidizhu", "final_code": "zhujidizhi", "final_text": "主机地址"},
+                            *[{"type": "multi_retype", "drafts": ["zhujidizhunihao", "completelyunrelated"],
+                               "final_code": "zhu ji di zhi ni hao", "final_text": "主机地址你好"}] * 2,
+                            {"type": "multi_retype", "drafts": ["123456"], "final_code": "ni hao", "final_text": "你好"},
                             # 3b. Trim-commit ("以词定字"): ciyu (词语) -> backspace 语 -> 词 (twice)
                             {"type": "trim_commit", "original_code": "ciyu", "original_text": "词语", "kept_text": "词", "deleted_count": 1},
                             {"type": "trim_commit", "original_code": "ciyu", "original_text": "词语", "kept_text": "词", "deleted_count": 1},
@@ -1382,8 +1395,8 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
                     },
                 )
                 self.assertEqual(status, 200)
-                self.assertEqual(res["accepted"], 8)
-                self.assertEqual(res["dropped_sensitive"], 3)
+                self.assertEqual(res["accepted"], 10)
+                self.assertEqual(res["dropped_sensitive"], 4)
                 ver = res["bundle_version"]
                 self.assertGreater(ver, 0)
 
@@ -1398,6 +1411,7 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
                 self.assertIn("词\tci\t", bundle["rime_user_dict_yaml"])
                 self.assertIn("主机", bundle["context_bigrams"])
                 self.assertEqual(bundle["context_bigrams"]["主机"][0][0], "地址")
+                self.assertIn("址\tzhu\t", bundle["rime_user_dict_yaml"])
                 self.assertIn("主机地址\tzhujidizhu", bundle["rime_user_dict_yaml"])
                 self.assertNotIn("123456", bundle["rime_user_dict_yaml"])
                 self.assertNotIn("望京路", bundle["rime_user_dict_yaml"])

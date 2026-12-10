@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import collections
+from concurrent.futures import Future
+import hashlib
 import http.client
 import json
 import os
@@ -741,6 +743,46 @@ def make_handler(
     state: ServerState,
     upstream_streamer: Callable[[Dict[str, Any], str, str], Generator[str, None, None]] = stream_upstream,
 ):
+    lock = threading.Lock()
+    flights = {}
+    cache = collections.OrderedDict()
+
+    def shared_stream(profile, prompt, text):
+        key = hashlib.sha256(json.dumps([profile, prompt, text], sort_keys=True).encode()).digest()
+        with lock:
+            now = time.monotonic()
+            while cache and next(iter(cache.values()))[0] <= now:
+                cache.popitem(last=False)
+            cached = cache.get(key)
+            future = flights.get(key)
+            lead = future is None and cached is None
+            if lead:
+                future = flights[key] = Future()
+        if cached is not None:
+            yield cached[1]
+            return
+        if not lead:
+            yield future.result(timeout=60)
+            return
+        chunks = []
+        try:
+            for chunk in upstream_streamer(profile, prompt, text):
+                chunks.append(chunk)
+                yield chunk
+            result = "".join(chunks)
+            with lock:
+                if result and len(result) <= 8192:
+                    cache[key] = (time.monotonic() + 5, result)
+                    if len(cache) > 32:
+                        cache.popitem(last=False)
+            future.set_result(result)
+        except BaseException as exc:
+            future.set_exception(RuntimeError("预计算已取消") if isinstance(exc, GeneratorExit) else exc)
+            raise
+        finally:
+            with lock:
+                flights.pop(key, None)
+
     class TypeFlowRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         disable_nagle_algorithm = True
@@ -1167,6 +1209,9 @@ def make_handler(
                     self._send_json(400, {"error": "selected_index 必须为整数"})
                     return
 
+            if any(privacy_redactor.is_sensitive(str(req_json.get(key) or ""))[0] for key in ("original", "accepted", "rejected")):
+                self._send_json(422, {"error": "敏感内容已拦截"})
+                return
             fb_payload = {
                 "request_id": request_id,
                 "ts": int(time.time()),
@@ -1192,6 +1237,13 @@ def make_handler(
                 return
 
             raw_options = req_json.get("options") if isinstance(req_json.get("options"), dict) else {}
+            terms = raw_options.get("protected_terms") or []
+            if not isinstance(terms, list) or not all(isinstance(term, str) for term in terms):
+                self._send_json(400, {"error": "protected_terms 必须为字符串数组"})
+                return
+            if any(privacy_redactor.is_sensitive(str(field), context_hint=text)[0] for field in [text, *terms]):
+                self._send_json(422, {"error": "敏感内容已拦截"})
+                return
             options = dict(raw_options)
             if "preserve_colloquial" not in options:
                 options["preserve_colloquial"] = bool(state.config.get("preserve_colloquial", True))
@@ -1227,7 +1279,8 @@ def make_handler(
             accumulated = ""
 
             try:
-                for delta in upstream_streamer(profile, system_prompt, text):
+                streamer = shared_stream if action == "convert" else upstream_streamer
+                for delta in streamer(profile, system_prompt, text):
                     if ttft_ms is None:
                         ttft_ms = int((time.perf_counter() - start) * 1000)
                     accumulated += delta

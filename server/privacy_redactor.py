@@ -206,6 +206,9 @@ def is_event_sensitive(
         (str(event.get("original_text", "") or ""), prev_text),
         (str(event.get("kept_text", "") or ""), prev_text),
     ]
+    drafts = event.get("drafts")
+    if isinstance(drafts, list):
+        fields_to_check.extend((draft, prev_text) for draft in drafts if isinstance(draft, str))
     for value, hint in fields_to_check:
         if not value:
             continue
