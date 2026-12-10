@@ -1,0 +1,6 @@
+schema:
+  schema_id: typeflow_shortcodes
+  name: TypeFlow 一级简码
+  version: "1"
+translator:
+  dictionary: typeflow_shortcodes

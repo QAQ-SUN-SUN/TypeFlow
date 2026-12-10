@@ -17,6 +17,8 @@ schema:
     - 自动挂载跨端同步个人词库（typeflow_user.dict.yaml）
   dependencies:
     - melt_eng
+    - typeflow_shortcodes
+    - typeflow_user
 
 switches:
   - name: ascii_mode

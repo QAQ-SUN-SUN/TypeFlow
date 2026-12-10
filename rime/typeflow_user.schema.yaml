@@ -1,0 +1,6 @@
+schema:
+  schema_id: typeflow_user
+  name: TypeFlow 个人词库
+  version: "1"
+translator:
+  dictionary: typeflow_user

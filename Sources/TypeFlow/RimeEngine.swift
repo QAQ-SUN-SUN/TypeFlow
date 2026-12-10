@@ -374,6 +374,8 @@ public final class RimeEngine {
         let bundledRime = URL(fileURLWithPath: resPath).appendingPathComponent("rime", isDirectory: true)
         let seedFiles = [
             ("default.custom.yaml", false),
+            ("typeflow_user.schema.yaml", true),
+            ("typeflow_shortcodes.schema.yaml", true),
             ("typeflow_pinyin.schema.yaml", true),
             ("typeflow_pinyin.custom.yaml", false),
             ("typeflow_shortcodes.dict.yaml", false),
