@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 720" width="960" height="720" role="img" aria-label="TypeFlow 成熟输入法算法与 26 项社区痛点解决全景图">
+  <defs>
+    <style>
+      .bg { fill: #121213; }
+      .card { fill: #1b1b1d; stroke: #333338; stroke-width: 1.2; }
+      .card-hi { fill: #202024; stroke: #404048; stroke-width: 1.25; }
+      .card-sec { fill: #1f191b; stroke: #6e3640; stroke-width: 1.3; }
+      .title-lg { fill: #f5f5f7; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; font-size: 19px; font-weight: 700; text-anchor: middle; }
+      .title-md { fill: #f5f5f7; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; font-size: 15px; font-weight: 700; text-anchor: middle; }
+      .title-sm { fill: #f5f5f7; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; font-size: 13.5px; font-weight: 700; text-anchor: middle; }
+      .sub { fill: #9c9ca6; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; font-size: 11.8px; text-anchor: middle; }
+      .tag-ok { fill: #6ee7b7; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; font-size: 11px; font-weight: 600; text-anchor: middle; }
+      .tag-wip { fill: #fcd34d; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; font-size: 11px; font-weight: 600; text-anchor: middle; }
+      .tag-sec { fill: #fda4af; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; font-size: 11px; font-weight: 600; text-anchor: middle; }
+      .line { fill: none; stroke: #7c7c86; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="960" height="720" rx="16"/>
+
+  <!-- Level 1: Vision -->
+  <rect class="card-hi" x="36" y="24" width="888" height="78" rx="12"/>
+  <text class="title-lg" x="480" y="54">TypeFlow 理想主力输入法全景架构（算法 + 44 项社区痛点全覆盖）</text>
+  <text class="sub" x="480" y="80">Rime 的本地隐私与毫秒极速  +  商业级个人自学习与跨端同步  +  按需自建 AI 救场</text>
+
+  <!-- Arrow 1 -> 2 (1-to-3) -->
+  <path class="line" d="M 480 102 L 480 128 M 180 128 L 780 128"/>
+  <path class="line" d="M 180 128 L 180 152 M 175 146 L 180 152 L 185 146"/>
+  <path class="line" d="M 480 128 L 480 152 M 475 146 L 480 152 L 485 146"/>
+  <path class="line" d="M 780 128 L 780 152 M 775 146 L 780 152 L 785 146"/>
+
+  <!-- Level 2: 3 Input Experience Pillars -->
+  <rect class="card" x="36" y="158" width="288" height="136" rx="12"/>
+  <text class="title-sm" x="180" y="186">A. 编码、简码与单字效率</text>
+  <text class="sub" x="180" y="208">单字母一级简码（d→的 / w→我 / s→是）</text>
+  <text class="sub" x="180" y="226">[ / ] 主动以词定字 + trim_commit 隐式学习</text>
+  <text class="sub" x="180" y="244">DAG + Viterbi + 万象 n-gram + 错音提示</text>
+  <text class="tag-wip" x="180" y="274">● V1 补齐一级简码与 [ / ] 定字</text>
+
+  <rect class="card" x="336" y="158" width="288" height="136" rx="12"/>
+  <text class="title-sm" x="480" y="186">B. 全过程盲打纠错与自学习</text>
+  <text class="sub" x="480" y="208">选词衰减提权（da→打）+ 上下文 Bigram</text>
+  <text class="sub" x="480" y="226">短词 retype + 长句多轮 multi_retype 抠错点</text>
+  <text class="sub" x="480" y="244">QWERTY 邻键模型 + 一键删错词防污染</text>
+  <text class="tag-wip" x="480" y="274">● V1 补齐 multi_retype 与防污染</text>
+
+  <rect class="card" x="636" y="158" width="288" height="136" rx="12"/>
+  <text class="title-sm" x="780" y="186">C. 中英混输、标点与微交互</text>
+  <text class="sub" x="780" y="208">开发 App 自动英文 · melt_eng 混输</text>
+  <text class="sub" x="780" y="226">数字后半角（3.14 / 12:30）· 网址直通</text>
+  <text class="sub" x="780" y="244">横排下置候选 · 方向键切词 · 日期/计算器</text>
+  <text class="tag-ok" x="780" y="274">● 核心已上线，V1 补数字半角/快捷</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <path class="line" d="M 180 294 L 180 318 M 480 294 L 480 318 M 780 294 L 780 318 M 180 318 L 780 318"/>
+  <path class="line" d="M 480 318 L 480 344 M 475 338 L 480 344 L 485 338"/>
+
+  <!-- Level 3: Privacy Gate -->
+  <rect class="card-sec" x="36" y="350" width="888" height="92" rx="12"/>
+  <text class="title-md" x="480" y="380">端侧强制隐私防线（Local Privacy Redaction Gate）</text>
+  <text class="sub" x="480" y="404">Secure Input / 密码框 / 密码管理器硬熔断  ·  验证码 / 银行卡 / 身份证 / 手机号 / API Key / 高熵密码 / 家庭门牌本地拦截丢弃</text>
+  <text class="tag-sec" x="480" y="428">● 已上线 macOS 与服务端二次兜底，后续全端复用同一红线规范</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <path class="line" d="M 480 442 L 480 468 M 475 462 L 480 468 L 485 462"/>
+
+  <!-- Level 4: Sync & AI Hub -->
+  <rect class="card-hi" x="36" y="474" width="888" height="96" rx="12"/>
+  <text class="title-md" x="480" y="504">自建 VPS 中枢（server/ · 零第三方依赖）</text>
+  <text class="sub" x="480" y="528">learning_engine 聚合（词典 / 上下文 / 手滑规则）· /v1/learning/bundle 增量同步 · Tombstone 软删除</text>
+  <text class="sub" x="480" y="548">按需 AI 流式转换 / 润色 / 翻译 · 停顿预计算缓存 · TTFT/P99 观测与 TW/SG 自动热更新</text>
+
+  <!-- Arrow 4 -> 5 -->
+  <path class="line" d="M 480 570 L 480 596 M 475 590 L 480 596 L 485 590"/>
+
+  <!-- Level 5: Cross-Platform Delivery -->
+  <rect class="card" x="36" y="602" width="888" height="92" rx="12"/>
+  <text class="title-md" x="480" y="632">全端开箱即用交付（macOS · Windows · iOS · Android）</text>
+  <text class="sub" x="480" y="656">macOS CI 自动打包（含 librime + 词库） · Windows 接入 librime + 同步 · iOS 离线内核 · Android 规划</text>
+  <text class="tag-ok" x="480" y="680">● 一次养成习惯，全设备无感同步，彻底告别折腾与隐私焦虑</text>
+</svg>
