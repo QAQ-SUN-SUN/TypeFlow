@@ -1241,7 +1241,7 @@ def make_handler(
             if not isinstance(terms, list) or not all(isinstance(term, str) for term in terms):
                 self._send_json(400, {"error": "protected_terms 必须为字符串数组"})
                 return
-            if any(privacy_redactor.is_sensitive(str(field), context_hint=text)[0] for field in [text, *terms]):
+            if any(privacy_redactor.is_sensitive(str(field))[0] for field in [text, *terms]):
                 self._send_json(422, {"error": "敏感内容已拦截"})
                 return
             options = dict(raw_options)

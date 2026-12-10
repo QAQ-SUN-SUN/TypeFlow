@@ -651,7 +651,7 @@ public sealed class InputEngine : IDisposable
                 if (tsfWindow != IntPtr.Zero)
                 {
                     if (cfg.EnablePausePreview && TsfIpcServer.Shared.TryGetActiveTsfMsgHwnd(out var active) && active == tsfWindow)
-                        Win32Api.PostMessage(active, Win32Api.WM_TYPEFLOW_TRIGGER, (IntPtr)3, IntPtr.Zero);
+                        Win32Api.PostMessage(active, Win32Api.WM_TYPEFLOW_PREVIEW, IntPtr.Zero, IntPtr.Zero);
                     return;
                 }
                 if (!cfg.EnableAutoPauseTrigger && !cfg.EnablePausePreview) return;

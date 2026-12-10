@@ -390,6 +390,11 @@ LRESULT CALLBACK TextService::MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         return 0;
     }
 
+    if (msg == WM_TYPEFLOW_PREVIEW) {
+        if (self != nullptr) self->OnTriggerTransform(3, 0);
+        return 0;
+    }
+
     if (msg == WM_TYPEFLOW_TRIGGER) {
         if (self != nullptr) {
             self->OnTriggerTransform(wParam, lParam);

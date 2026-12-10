@@ -48,7 +48,7 @@ public final class LLMClient {
         config: TypeFlowConfig,
         onPartial: @escaping @Sendable ([String]) -> Void
     ) async throws -> LLMStreamResult {
-        guard !LocalPrivacyRedactor.shouldDropEvent(fields: [input] + config.protectedTerms, contextHint: input) else { throw LLMError.sensitiveInput }
+        guard !LocalPrivacyRedactor.shouldDropEvent(fields: [input] + config.protectedTerms) else { throw LLMError.sensitiveInput }
         if config.useHostServer && !config.hostServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return try await streamViaHostServer(input: input, action: action, config: config, onPartial: onPartial)
         }

@@ -7,6 +7,8 @@ string[] privateFields =
     "123456", "验证码 345678", "test@example.org", "13800138000", "4111 1111 1111 1111",
     "11010519491231002X", "望京路8号楼", "sk-0123456789abcdefghijkl", "aB1!eF3#gH5$jK7%", "密码：simple"
 ];
+foreach (string literal in new[] { "WoMen", "GitHub", "TypeFlow", "MacBook" })
+    if (PinyinDetector.Analyze(literal, []).IsHighConfidencePinyin) throw new Exception("Capitalized word was converted");
 if (LocalPrivacyGate.IsSensitive("我们在 GitHub 上讨论 TypeFlow"))
     throw new Exception("Ordinary mixed text was blocked");
 using var listener = new TcpListener(IPAddress.Loopback, 0);

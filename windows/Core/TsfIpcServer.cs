@@ -449,7 +449,7 @@ public sealed class TsfIpcServer : IDisposable
                 return HandleFocusMessage(root);
             }
 
-            if (string.Equals(type, "transform", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(type, "transform", StringComparison.OrdinalIgnoreCase) || type == "preview")
             {
                 return await HandleTransformMessageAsync(root, ct).ConfigureAwait(false);
             }
@@ -546,7 +546,7 @@ public sealed class TsfIpcServer : IDisposable
         var sourceWindow = GetHandleProperty(root, "hwnd");
         if (await Task.Run(() => LocalPrivacyGate.BlocksForeground(sourceWindow), ct).ConfigureAwait(false))
             return SerializeError("当前输入框受本地隐私保护");
-        if (actionName == "preview")
+        if (GetStringProperty(root, "type") == "preview")
         {
             var settings = ConfigStore.Shared.Config.Clone();
             if (settings.IsEnabled && settings.EnablePausePreview)

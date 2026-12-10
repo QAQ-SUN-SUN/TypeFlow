@@ -167,7 +167,9 @@ def is_sensitive(
         return True, "otp"
 
     # Password context cue
-    if ctx and _PASSWORD_CONTEXT_RE.search(ctx) and len(s) >= 4:
+    if re.search(r"(?:密码|口令|password|passwd|pwd|secret|token|api[_ ]?key)\s*(?:[:=：]|是)\s*\S+", s, re.I):
+        return True, "password"
+    if ctx and ctx != s and _PASSWORD_CONTEXT_RE.search(ctx) and len(s) >= 4:
         return True, "password"
 
     # High-entropy password / secret string

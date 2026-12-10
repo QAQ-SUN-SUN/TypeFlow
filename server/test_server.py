@@ -143,6 +143,44 @@ class TypeFlowServerTests(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+    def test_concurrent_conversions_share_one_upstream_stream(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        state = mock.Mock(config={}, logger=None, memory=None)
+        state.resolve_profile.return_value = {"id": "test", "model": "offline"}
+        calls = []
+        waiter_arrived = threading.Event()
+
+        class ObservedFuture(srv.Future):
+            def result(self, timeout=None):
+                waiter_arrived.set()
+                return super().result(timeout=timeout)
+
+        def upstream(profile, prompt, text):
+            calls.append(text)
+            if not waiter_arrived.wait(3):
+                raise AssertionError("second request did not join the open stream")
+            yield "你好"
+
+        with mock.patch.object(srv, "Future", ObservedFuture):
+            with ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(state, upstream)) as httpd:
+                threading.Thread(target=httpd.serve_forever, daemon=True).start()
+                try:
+                    def convert():
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{httpd.server_port}/v1/transform",
+                            data=json.dumps({"text": "nihao"}).encode(),
+                            headers={"Content-Type": "application/json"})
+                        with urllib.request.urlopen(req, timeout=5) as response:
+                            return response.read()
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        pending = [pool.submit(convert) for _ in range(2)]
+                        for request in pending:
+                            self.assertIn(b'"done"', request.result())
+                    self.assertEqual(calls, ["nihao"])
+                finally:
+                    httpd.shutdown()
+
     def test_build_upstream_opener_proxy_modes(self):
         def get_proxy_handler(opener):
             for h in opener.handlers:

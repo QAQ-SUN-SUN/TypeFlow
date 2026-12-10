@@ -8,7 +8,7 @@ namespace TypeFlow.Core;
 internal static class LocalPrivacyGate
 {
     private static readonly Regex Sensitive = new(
-        @"(?:\b(?:sk-|gh[pousr]_|AIza|AKIA|xox[baprs]-|tf_|AQ\.|eyJ)[\w.-]{12,}|Bearer\s+\S+|-----BEGIN [A-Z ]*PRIVATE KEY|(?<!\d)(?:\d[ -]?){15,19}(?!\d)|(?<!\d)1[3-9]\d{9}(?!\d)|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|^\d{4,8}$|(?:验证码|校验码|动态码|verification code|otp)\s*[:：]?\s*[a-z0-9]{4,8}|(?:密码|口令|password|passwd|pwd|secret|api_key|token)\s*[:=：]\s*\S+|(?:省|市|区|县|路|街|小区|公寓).{0,80}(?:\d+|[一二三四五六七八九十]+)\s*(?:号|栋|幢|室|单元))",
+        @"(?:\b(?:sk-|gh[pousr]_|AIza|AKIA|xox[baprs]-|tf_|AQ\.|eyJ)[\w.-]{12,}|Bearer\s+\S+|-----BEGIN [A-Z ]*PRIVATE KEY|(?<!\d)(?:\d[ -]?){15,19}(?!\d)|(?<!\d)1[3-9]\d{9}(?!\d)|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|^\d{4,8}$|(?:验证码|校验码|动态码|verification code|otp)\s*[:：]?\s*[a-z0-9]{4,8}|(?:密码|口令|password|passwd|pwd|secret|api_key|token)\s*(?:[:=：]|是)\s*\S+|(?:省|市|区|县|路|街|小区|公寓).{0,80}(?:\d+|[一二三四五六七八九十]+)\s*(?:号|栋|幢|室|单元))",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex Tokens = new(@"[!-~]{12,}");
 

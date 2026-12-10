@@ -52,6 +52,7 @@ public final class HostSyncClient: ObservableObject {
     private var lastTypingUptime: TimeInterval = 0
     private var flushScheduled = false
     private var flushInFlight = false
+    private var nextAutomaticFlush: TimeInterval = 0
 
     init(session: URLSession? = nil) {
         let cfg = URLSessionConfiguration.default
@@ -234,7 +235,7 @@ public final class HostSyncClient: ObservableObject {
 
     func enqueueLearningEvent(_ event: [String: Any]) {
         pendingEvents.append(event)
-        if pendingEvents.count >= 15 && !flushScheduled && !flushInFlight {
+        if pendingEvents.count >= 15 && !flushScheduled && !flushInFlight && ProcessInfo.processInfo.systemUptime >= nextAutomaticFlush {
             flushScheduled = true
             let cfg = ConfigStore.shared.config
             Task { [weak self] in
@@ -250,6 +251,7 @@ public final class HostSyncClient: ObservableObject {
               let base = normalizedBaseURL(from: config.hostServerURL) else {
             return
         }
+        nextAutomaticFlush = ProcessInfo.processInfo.systemUptime + 5
         flushInFlight = true
         defer { flushInFlight = false }
         let batch = pendingEvents.snapshot()
@@ -265,6 +267,7 @@ public final class HostSyncClient: ObservableObject {
             let (_, response) = try await session.data(for: req)
             if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
                 pendingEvents.acknowledge(through: batch.lastID)
+                nextAutomaticFlush = 0
             }
         } catch {
             // Offline: the ring retains the newest events for the next scheduled flush.

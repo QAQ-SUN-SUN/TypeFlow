@@ -7,6 +7,12 @@ final class KeyboardViewController: UIInputViewController {
     private var preview: (text: String, config: TypeFlowConfig, task: Task<HostStreamResult, Error>)?
     private var hostingController: UIHostingController<KeyboardView>?
 
+    private var privateField: Bool {
+        let trait = textDocumentProxy.textContentType
+        return textDocumentProxy.isSecureTextEntry == true || trait == .password || trait == .newPassword ||
+            trait == .oneTimeCode || trait == .creditCardNumber
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         viewModel.controller = self
@@ -53,7 +59,7 @@ final class KeyboardViewController: UIInputViewController {
     func togglePreview() {
         if viewModel.previewEnabled {
             stopPreview()
-        } else if hasFullAccess && textDocumentProxy.isSecureTextEntry != true {
+        } else if hasFullAccess && !privateField {
             previewDocument = textDocumentProxy.documentIdentifier
             viewModel.previewEnabled = true
             didEditText()
@@ -66,14 +72,14 @@ final class KeyboardViewController: UIInputViewController {
         preview = nil
         let document = textDocumentProxy.documentIdentifier
         guard previewDocument == document, viewModel.previewEnabled else { stopPreview(); return }
-        guard hasFullAccess, textDocumentProxy.isSecureTextEntry != true, textDocumentProxy.selectedText == nil,
+        guard hasFullAccess, !privateField, textDocumentProxy.selectedText == nil,
               let segment = grabSegment(for: .convert), (6...128).contains(segment.text.count),
               segment.text.utf8.allSatisfy({ (97...122).contains($0) }) else { return }
         let config = ConfigStore.shared.config
         let task = Task { @MainActor [weak self] in
             try await Task.sleep(nanoseconds: 600_000_000)
             guard let self, self.hasFullAccess, self.textDocumentProxy.documentIdentifier == document,
-                  self.textDocumentProxy.isSecureTextEntry != true, self.grabSegment(for: .convert)?.text == segment.text,
+                  !self.privateField, self.grabSegment(for: .convert)?.text == segment.text,
                   !LocalPrivacyRedactor.isSensitive(text: segment.text, contextHint: self.textDocumentProxy.documentContextBeforeInput ?? "")
             else { throw CancellationError() }
             return try await HostClient.shared.streamTransform(input: segment.text, action: .convert, config: config) { _ in }
@@ -83,7 +89,7 @@ final class KeyboardViewController: UIInputViewController {
 
     @MainActor
     func triggerTransform(action: TransformAction) {
-        guard textDocumentProxy.isSecureTextEntry != true else { return }
+        guard !privateField else { return }
         guard hasFullAccess else {
             viewModel.barState = .error(message: "请在系统设置中为 TypeFlow 开启「允许完全访问」")
             return

@@ -807,7 +807,7 @@ TransformResponse PipeBridge::RequestTransform(
 
         std::string request;
         request.reserve(textUtf8.size() + 192);
-        request += "{\"type\":\"transform\",\"action\":";
+        request += safeAction == "preview" ? "{\"type\":\"preview\",\"action\":" : "{\"type\":\"transform\",\"action\":";
         request += EscapeJsonString(safeAction);
         request += ",\"text\":";
         request += EscapeJsonString(textUtf8);

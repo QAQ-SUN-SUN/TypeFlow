@@ -93,7 +93,7 @@ public final class HostClient {
         config: TypeFlowConfig,
         onPartial: @escaping @Sendable ([String]) -> Void
     ) async throws -> HostStreamResult {
-        guard !LocalPrivacyRedactor.shouldDropEvent(fields: [input] + config.protectedTerms, contextHint: input) else {
+        guard !LocalPrivacyRedactor.shouldDropEvent(fields: [input] + config.protectedTerms) else {
             throw HostClientError.serverError("内容受本地隐私保护")
         }
         let base = try normalizedBaseURL(config.hostURL)

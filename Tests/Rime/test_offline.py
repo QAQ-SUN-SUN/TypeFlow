@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for source in (root / "rime").glob("*.yaml"):
         shutil.copy(source, work)
     # Only dictionaries are fixtures. Production processors, translators and ranking run unmodified.
-    for name, rows in [("rime_ice", "大\tda\n词\tci\n"), ("melt_eng", "Docker\tdocker\n")]:
+    for name, rows in [("rime_ice", "大\tda\n词\tci\n方案\tfang an\n反感\tfan gan\n"), ("melt_eng", "Docker\tdocker\n")]:
         (work / f"{name}.dict.yaml").write_text(
             f"---\nname: {name}\nversion: '1'\nsort: original\n...\n{rows}", encoding="utf8")
     (work / "melt_eng.schema.yaml").write_text(
@@ -24,4 +24,4 @@ with tempfile.TemporaryDirectory() as tmp:
     assert len(rows) == 26
     cases = [line.split("\t")[1] + " " + line.split("\t")[0] for line in rows]
     subprocess.run([binary, find_library("rime") or "librime.so.1", "/usr/share/rime-data", work],
-                   input="\n".join((cases + ["ci 词", "localhost localhost"]) * 100), text=True, encoding="utf8", check=True)
+                   input="\n".join((cases + ["ci 词", "fang'an 方案", "fan'gan 反感", "docker Docker", "localhost localhost"]) * 100), text=True, encoding="utf8", check=True)

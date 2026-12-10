@@ -10,6 +10,7 @@
 
 namespace typeflow::tsf {
 
+inline constexpr UINT WM_TYPEFLOW_PREVIEW = WM_APP + 0x103;
 inline constexpr UINT WM_TYPEFLOW_TRIGGER = WM_APP + 0x101;
 inline constexpr UINT WM_TYPEFLOW_APPLY_RESULT = WM_APP + 0x102;
 
