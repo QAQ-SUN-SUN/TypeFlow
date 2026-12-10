@@ -129,6 +129,8 @@ public struct TypeFlowConfig: Codable, Equatable {
 
     // Stage 2: Local Rime engine + App-Aware Auto-ASCII + Host Sync
     public var enableLocalRime: Bool
+    public var enableProgrammerPunctuation: Bool
+    public var enableShiftSpaceFullShape: Bool
     public var enableAutoAsciiForDevApps: Bool
     public var asciiAppBundleIDs: [String]
     public var useHostServer: Bool
@@ -216,7 +218,9 @@ public struct TypeFlowConfig: Codable, Equatable {
         hostServerURL: String = "http://127.0.0.1:8765",
         hostAccessToken: String = "",
         hostProfileID: String = "",
-        enableAutoLexiconSync: Bool = true
+        enableAutoLexiconSync: Bool = true,
+        enableProgrammerPunctuation: Bool = false,
+        enableShiftSpaceFullShape: Bool = false
     ) {
         self.profiles = profiles
         self.activeProfileID = activeProfileID
@@ -228,6 +232,8 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.candidateAutoHideSeconds = candidateAutoHideSeconds
         self.protectedTerms = protectedTerms
         self.enableLocalRime = enableLocalRime
+        self.enableProgrammerPunctuation = enableProgrammerPunctuation
+        self.enableShiftSpaceFullShape = enableShiftSpaceFullShape
         self.enableAutoAsciiForDevApps = enableAutoAsciiForDevApps
         self.asciiAppBundleIDs = asciiAppBundleIDs
         self.useHostServer = useHostServer
@@ -250,6 +256,8 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.candidateAutoHideSeconds = try c.decodeIfPresent(Double.self, forKey: .candidateAutoHideSeconds) ?? def.candidateAutoHideSeconds
         self.protectedTerms = try c.decodeIfPresent([String].self, forKey: .protectedTerms) ?? def.protectedTerms
         self.enableLocalRime = try c.decodeIfPresent(Bool.self, forKey: .enableLocalRime) ?? def.enableLocalRime
+        self.enableProgrammerPunctuation = try c.decodeIfPresent(Bool.self, forKey: .enableProgrammerPunctuation) ?? def.enableProgrammerPunctuation
+        self.enableShiftSpaceFullShape = try c.decodeIfPresent(Bool.self, forKey: .enableShiftSpaceFullShape) ?? def.enableShiftSpaceFullShape
         self.enableAutoAsciiForDevApps = try c.decodeIfPresent(Bool.self, forKey: .enableAutoAsciiForDevApps) ?? def.enableAutoAsciiForDevApps
         self.asciiAppBundleIDs = try c.decodeIfPresent([String].self, forKey: .asciiAppBundleIDs) ?? def.asciiAppBundleIDs
         self.useHostServer = try c.decodeIfPresent(Bool.self, forKey: .useHostServer) ?? def.useHostServer

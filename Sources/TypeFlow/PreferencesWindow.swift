@@ -485,6 +485,8 @@ private struct LocalSyncTabView: View {
                 GroupBox("本地 Rime 极速内核（<10ms 离线全拼 · 中英混输）") {
                     VStack(alignment: .leading, spacing: 8) {
                         Toggle("启用本地 Rime 全拼引擎（雾凇词库 + 错拼容错）", isOn: $store.config.enableLocalRime)
+                        Toggle("程序员标点模式", isOn: $store.config.enableProgrammerPunctuation)
+                        Toggle("允许 Shift + 空格切换全角", isOn: $store.config.enableShiftSpaceFullShape)
                         Toggle("终端与 IDE 自动切换英文直通（免频繁切换输入法）", isOn: $store.config.enableAutoAsciiForDevApps)
                         Text("自动英文直通覆盖：Terminal、iTerm2、Warp、Kitty、Ghostty、VS Code、Cursor、Xcode、JetBrains 等。")
                             .font(.system(size: 11))

@@ -263,6 +263,25 @@ public final class RimeEngine {
         tf_rime_clear_composition(sessionID)
     }
 
+    func rawInput(sessionID: TFRimeSessionId) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable, let raw = tf_rime_copy_input(sessionID) else { return nil }
+        defer { tf_rime_free_string(raw) }
+        return String(cString: raw)
+    }
+
+    func setFullShape(_ enabled: Bool, sessionID: TFRimeSessionId) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable, sessionID != 0 else { return }
+        "full_shape".withCString { option in
+            if tf_rime_get_option(sessionID, option) != enabled {
+                tf_rime_set_option(sessionID, option, enabled)
+            }
+        }
+    }
+
     public func commitComposition(sessionID: TFRimeSessionId) -> String? {
         lock.lock()
         defer { lock.unlock() }
@@ -271,14 +290,15 @@ public final class RimeEngine {
         return takeCommitLocked(sessionID: sessionID)
     }
 
-    public func processEvent(_ event: NSEvent, sessionID: TFRimeSessionId) -> RimeKeyResult {
+    public func processEvent(_ event: NSEvent, sessionID: TFRimeSessionId, unshiftSpace: Bool = false) -> RimeKeyResult {
         lock.lock()
         defer { lock.unlock() }
         guard isAvailable, sessionID != 0, let mapped = mapNSEventToRimeKey(event) else {
             return RimeKeyResult(handled: false, committedText: nil, snapshot: .empty)
         }
 
-        let handled = tf_rime_process_key(sessionID, mapped.keycode, mapped.mask)
+        let mask = unshiftSpace ? mapped.mask & ~1 : mapped.mask
+        let handled = tf_rime_process_key(sessionID, mapped.keycode, mask)
         let committed = takeCommitLocked(sessionID: sessionID)
         let snapshot = getSnapshotLocked(sessionID: sessionID)
         return RimeKeyResult(handled: handled, committedText: committed, snapshot: snapshot)

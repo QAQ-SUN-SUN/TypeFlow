@@ -6,7 +6,7 @@
 schema:
   schema_id: typeflow_pinyin
   name: TypeFlow 全拼
-  version: "1.0.1"
+  version: "1.0.2"
   author:
     - TypeFlow
   description: |
@@ -26,6 +26,7 @@ switches:
   - name: ascii_punct
     states: [ 。，, ., ]
   - name: full_shape
+    reset: 0
     states: [ 半角, 全角 ]
 
 engine:
@@ -135,8 +136,13 @@ punctuator:
 key_binder:
   import_preset: default
   bindings:
+    - { when: always, accept: Shift+space, send: space }
     - { when: paging, accept: minus, send: Page_Up }
     - { when: has_menu, accept: equal, send: Page_Down }
+
+editor:
+  bindings:
+    Return: commit_raw_input
 
 recognizer:
   import_preset: default

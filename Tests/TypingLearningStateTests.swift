@@ -1,6 +1,77 @@
 import Foundation
 
 struct TypingLearningStateTests {
+    func testCapitalizedWordPassesThroughUntilBoundary() {
+        for boundary in [" ", ".", ",", "[", "\r", "\t"] {
+            var state = CapitalizedWordState()
+            expectEqual(state.handle("M", backspace: false, hasShortcutModifier: false, isComposing: false, rawInput: nil), .start(rawPrefix: nil))
+            for letter in "acBook2" {
+                expectEqual(state.handle(String(letter), backspace: false, hasShortcutModifier: false, isComposing: false, rawInput: nil), .passThrough)
+            }
+            expectEqual(state.handle(boundary, backspace: false, hasShortcutModifier: false, isComposing: false, rawInput: nil), .passThrough)
+            expectEqual(state.handle("w", backspace: false, hasShortcutModifier: false, isComposing: false, rawInput: nil), .rime)
+        }
+    }
+
+    func testCamelCaseUsesRawPrefixAndPreservesShortcuts() {
+        var state = CapitalizedWordState()
+        expectEqual(state.handle("o", backspace: false, hasShortcutModifier: false, isComposing: false, rawInput: nil), .rime)
+        expectEqual(state.handle("H", backspace: false, hasShortcutModifier: false, isComposing: true, rawInput: "git"), .start(rawPrefix: "git"))
+        expectEqual(state.handle("u", backspace: false, hasShortcutModifier: false, isComposing: false, rawInput: nil), .passThrough)
+        expectEqual(state.handle("V", backspace: false, hasShortcutModifier: true, isComposing: false, rawInput: nil), .passThrough)
+        expectEqual(state.handle("w", backspace: false, hasShortcutModifier: false, isComposing: false, rawInput: nil), .rime)
+        expectEqual(state.handle("A", backspace: false, hasShortcutModifier: true, isComposing: false, rawInput: nil), .rime)
+        expectEqual(state.handle("A", backspace: false, hasShortcutModifier: false, isComposing: true, rawInput: "ni'hao"), .rime)
+    }
+
+    func testBackspaceAndModeSwitchEndCapitalizedWord() {
+        var state = CapitalizedWordState()
+        expectEqual(state.handle("A", backspace: false, hasShortcutModifier: false, isComposing: false, rawInput: nil), .start(rawPrefix: nil))
+        expectEqual(state.handle(nil, backspace: true, hasShortcutModifier: false, isComposing: false, rawInput: nil), .passThrough)
+        expectEqual(state.handle("n", backspace: false, hasShortcutModifier: false, isComposing: false, rawInput: nil), .rime)
+        expectEqual(state.handle("A", backspace: false, hasShortcutModifier: false, isComposing: false, rawInput: nil), .start(rawPrefix: nil))
+        state.reset()
+        expectEqual(state.handle("n", backspace: false, hasShortcutModifier: false, isComposing: false, rawInput: nil), .rime)
+    }
+
+    func testRawReturnUsesCompositionAndOriginalASCII() {
+        expect(TypingKeyPolicy.commitsRawOnReturn(isChinese: true, isComposing: true, flags: []))
+        expect(!TypingKeyPolicy.commitsRawOnReturn(isChinese: true, isComposing: false, flags: []))
+        expect(!TypingKeyPolicy.commitsRawOnReturn(isChinese: false, isComposing: true, flags: []))
+        expect(!TypingKeyPolicy.commitsRawOnReturn(isChinese: true, isComposing: true, flags: [.option]))
+        expectEqual(TypingKeyPolicy.rawASCII(input: "localhost", preedit: "lo cal host"), "localhost")
+        expectEqual(TypingKeyPolicy.rawASCII(input: "ni'hao", preedit: "你好"), "ni'hao")
+        expectEqual(TypingKeyPolicy.rawASCII(input: nil, preedit: "ni hao"), "nihao")
+        expectNil(TypingKeyPolicy.rawASCII(input: nil, preedit: "你好"))
+    }
+
+    func testProgrammerPunctuationAndCandidateShortcuts() {
+        for key in "`~/\\|<>[]{}" {
+            expectEqual(TypingKeyPolicy.programmerPunctuation(String(key), enabled: true, hasShortcutModifier: false), String(key))
+            expectNil(TypingKeyPolicy.programmerPunctuation(String(key), enabled: false, hasShortcutModifier: false))
+            expectNil(TypingKeyPolicy.programmerPunctuation(String(key), enabled: true, hasShortcutModifier: true))
+        }
+        for key in ",.?!:、" {
+            expectNil(TypingKeyPolicy.programmerPunctuation(String(key), enabled: true, hasShortcutModifier: false))
+        }
+        expectEqual(TypingKeyPolicy.candidateShortcut("[", keyCode: 33, flags: []), .character(.first))
+        expectEqual(TypingKeyPolicy.candidateShortcut("]", keyCode: 30, flags: []), .character(.last))
+        expectEqual(TypingKeyPolicy.candidateShortcut(nil, keyCode: 51, flags: [.shift]), .delete)
+        expectEqual(TypingKeyPolicy.candidateShortcut(nil, keyCode: 117, flags: [.control]), .delete)
+        expectNil(TypingKeyPolicy.candidateShortcut("{", keyCode: 33, flags: [.shift]))
+        expectNil(TypingKeyPolicy.candidateShortcut("[", keyCode: 33, flags: [.command]))
+    }
+
+    func testTypingOptionsDefaultOffAndRoundTrip() throws {
+        var config = try JSONDecoder().decode(TypeFlowConfig.self, from: Data("{}".utf8))
+        expect(!config.enableProgrammerPunctuation)
+        expect(!config.enableShiftSpaceFullShape)
+        config.enableProgrammerPunctuation = true
+        config.enableShiftSpaceFullShape = true
+        let saved = try JSONEncoder().encode(config)
+        expectEqual(try JSONDecoder().decode(TypeFlowConfig.self, from: saved), config)
+    }
+
     func testCharacterEdgesPreserveGraphemeClusters() {
         expectEqual(CandidateCharacterEdge.first.character(in: "𠮷野"), "𠮷")
         expectEqual(CandidateCharacterEdge.last.character(in: "家👩🏽‍💻"), "👩🏽‍💻")
@@ -101,7 +172,13 @@ enum TypingLearningStateTestRunner {
         tests.testHalfWidthAfterASCIIDigitsAndReset()
         try tests.testTombstonePreservesOriginalIndicesAndRejectsOldBoosts()
         tests.testRetypeDraftsAreBoundedAndExpireWithinFifteenSeconds()
-        print("4 typing learning state tests passed")
+        tests.testCapitalizedWordPassesThroughUntilBoundary()
+        tests.testCamelCaseUsesRawPrefixAndPreservesShortcuts()
+        tests.testBackspaceAndModeSwitchEndCapitalizedWord()
+        tests.testRawReturnUsesCompositionAndOriginalASCII()
+        tests.testProgrammerPunctuationAndCandidateShortcuts()
+        try tests.testTypingOptionsDefaultOffAndRoundTrip()
+        print("10 Swift typing tests passed")
     }
 }
 

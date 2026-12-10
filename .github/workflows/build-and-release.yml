@@ -27,6 +27,27 @@ jobs:
       - name: Run host server tests
         run: python3 -m unittest discover -s server -p "test_*.py" -v
 
+  test-macos-typing:
+    name: macOS Typing Tests and Signed Build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: |
+          brew install librime
+          python3 -m pip install PyYAML
+      - name: Run Swift and Rime tests
+        run: |
+          bash scripts/test_macos_typing.sh
+          TYPEFLOW_TEST_LIBRIME="$(brew --prefix librime)/lib/librime.1.dylib" python3 scripts/test_rime_config.py -v
+      - name: Build and verify app signature
+        run: |
+          TYPEFLOW_MACOS_ARCH="$(uname -m)" bash scripts/build_and_install.sh --build-only
+          codesign --verify --deep --strict --verbose=2 build/TypeFlow.app
+
   trigger-server-update:
     name: Trigger Instant Host Server Update (TW & SG)
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
