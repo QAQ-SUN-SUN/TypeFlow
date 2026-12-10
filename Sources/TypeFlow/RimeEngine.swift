@@ -162,12 +162,41 @@ public final class RimeEngine {
 
     public func writeUserLearningFiles(userDictYAML: String?, typoPatchYAML: String?) throws {
         ensureStarted()
+        lock.lock()
+        defer { lock.unlock() }
         if let dict = userDictYAML, !dict.isEmpty {
-            try writeUserFile(named: "typeflow_user.dict.yaml", content: dict)
+            try writeUserFile(named: "typeflow_user.dict.yaml", content: Self.filterDeletedDictionaryEntries(dict))
         }
         if let typo = typoPatchYAML, !typo.isEmpty {
             try writeUserFile(named: "typeflow_typo.custom.yaml", content: typo)
         }
+    }
+
+    func removeDeletedUserDictionaryEntries() throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let name = "typeflow_user.dict.yaml"
+        let url = userDataDir.appendingPathComponent(name)
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        let original = try String(contentsOf: url, encoding: .utf8)
+        let filtered = Self.filterDeletedDictionaryEntries(original)
+        guard original != filtered else { return false }
+        try writeUserFile(named: name, content: filtered)
+        return true
+    }
+
+    private static func filterDeletedDictionaryEntries(_ yaml: String) -> String {
+        var inBody = false
+        return yaml.components(separatedBy: "\n").filter { line in
+            if line == "..." {
+                inBody = true
+            }
+            guard inBody, !line.hasPrefix("#") else { return true }
+            let fields = line.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+            return fields.count < 2 || !LocalCandidateReranker.shared.isBlocked(
+                code: String(fields[1]), text: String(fields[0])
+            )
+        }.joined(separator: "\n")
     }
 
     private func writeUserFile(named fileName: String, content: String) throws {
