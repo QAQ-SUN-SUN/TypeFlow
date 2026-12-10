@@ -371,7 +371,7 @@ public final class TypeFlowInputController: IMKInputController {
                     let key = event.characters ?? ""
                     let literal: String?
                     if event.keyCode == 36 || event.keyCode == 76 {
-                        literal = activePreeditCode.replacingOccurrences(of: " ", with: "")
+                        literal = RimeEngine.shared.processEvent(event, sessionID: rimeSessionID).committedText
                     } else if (key == "[" || key == "]"), currentDisplayedCandidates.indices.contains(currentHighlightedDisplayIndex) {
                         let word = currentDisplayedCandidates[currentHighlightedDisplayIndex].text
                         literal = (key == "[" ? word.first : word.last).map { String($0) }

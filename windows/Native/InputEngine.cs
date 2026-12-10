@@ -791,7 +791,7 @@ public sealed class InputEngine : IDisposable
 
             if (token.IsCancellationRequested || _inFlightCts != cts) return;
 
-            if (Win32Api.GetForegroundWindow() != targetWindow)
+            if (Win32Api.GetForegroundWindow() != targetWindow || _inputRevision != inputRevision)
             {
                 _inFlightCts = null;
                 HideHud?.Invoke();

@@ -129,6 +129,10 @@ punctuator:
   digit_separators: ".:,"
   import_preset: default
 
+editor:
+  bindings:
+    Return: commit_raw_input
+
 key_binder:
   import_preset: default
   bindings:

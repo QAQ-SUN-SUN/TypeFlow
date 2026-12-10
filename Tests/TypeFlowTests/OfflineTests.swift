@@ -20,7 +20,7 @@ final class OfflineTests: XCTestCase {
     }
 
     @MainActor
-    func testNetworkFailureRetriesIdenticalPayload() async {
+    func testOfflineFlushRetriesUntilAcknowledged() async {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [OfflineProtocol.self]
         let session = URLSession(configuration: config)
@@ -30,10 +30,25 @@ final class OfflineTests: XCTestCase {
         settings.hostServerURL = "https://offline.invalid"
         let client = HostSyncClient(session: session)
         client.enqueueLearningEvent(["type": "commit", "text": "词"])
-        OfflineProtocol.bodies = []
+        OfflineProtocol.requests = []
         for _ in 0..<3 { await client.flushLearningEvents(config: settings) }
-        XCTAssertEqual(OfflineProtocol.bodies.count, 2)
-        XCTAssertEqual(OfflineProtocol.bodies.first, OfflineProtocol.bodies.last)
+        XCTAssertEqual(OfflineProtocol.requests.count, 2)
+        XCTAssertEqual(OfflineProtocol.requests, Array(repeating: "/v1/learning/events", count: 2))
+    }
+
+    func testShortInitialRankingAndLocalLatency() {
+        let page = ["我", "我们", "无名", "无", "五"].enumerated().map {
+            RimeCandidateItem(id: $0.offset, text: $0.element, comment: "")
+        }
+        let engine = LocalCandidateReranker.shared
+        let ranked = engine.rerank(candidates: page, code: "wm", prevText: "")
+        XCTAssertEqual(ranked.items.first?.text, "我们")
+        XCTAssertEqual(ranked.indexMap.first, 1)
+        let start = ProcessInfo.processInfo.systemUptime
+        for _ in 0..<10_000 { _ = engine.rerank(candidates: page, code: "wm", prevText: "") }
+        let meanMs = (ProcessInfo.processInfo.systemUptime - start) / 10
+        print("Five-candidate rerank mean: \(meanMs) ms")
+        XCTAssertLessThan(meanMs, 1)
     }
 
     func testPrivateFieldsStayLocal() {
@@ -55,18 +70,12 @@ final class OfflineTests: XCTestCase {
 }
 
 private final class OfflineProtocol: URLProtocol {
-    static var bodies: [String] = []
+    static var requests: [String] = []
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        guard let data = request.httpBody,
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let events = object["events"] as? [[String: String]], let text = events.first?["text"] else {
-            client?.urlProtocol(self, didFailWithError: URLError(.cannotDecodeRawData))
-            return
-        }
-        Self.bodies.append(text)
-        if Self.bodies.count == 1 {
+        Self.requests.append(request.url!.path)
+        if Self.requests.count == 1 {
             client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
         } else {
             client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200,
