@@ -33,7 +33,9 @@ public partial class FloatingCandidateWindow : Window
         base.OnSourceInitialized(e);
         var hwnd = new WindowInteropHelper(this).Handle;
         int exStyle = Win32Api.GetWindowLong(hwnd, Win32Api.GWL_EXSTYLE);
-        Win32Api.SetWindowLong(hwnd, Win32Api.GWL_EXSTYLE, exStyle | Win32Api.WS_EX_NOACTIVATE | Win32Api.WS_EX_TOOLWINDOW);
+        Win32Api.SetWindowLong(hwnd, Win32Api.GWL_EXSTYLE, exStyle | Win32Api.WS_EX_TOPMOST | Win32Api.WS_EX_NOACTIVATE | Win32Api.WS_EX_TOOLWINDOW);
+        Win32Api.SetWindowPos(hwnd, Win32Api.HWND_TOPMOST, 0, 0, 0, 0,
+            Win32Api.SWP_NOMOVE | Win32Api.SWP_NOSIZE | Win32Api.SWP_NOACTIVATE | Win32Api.SWP_FRAMECHANGED);
     }
 
     internal void ShowComposing(ComposingView view)
@@ -238,6 +240,19 @@ public partial class FloatingCandidateWindow : Window
 
         Left = left;
         Top = top;
+        PromoteTopmost();
+    }
+
+    private void PromoteTopmost()
+    {
+        Topmost = true;
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero) return;
+        Win32Api.SetWindowPos(
+            hwnd,
+            Win32Api.HWND_TOPMOST,
+            0, 0, 0, 0,
+            Win32Api.SWP_NOMOVE | Win32Api.SWP_NOSIZE | Win32Api.SWP_NOACTIVATE | Win32Api.SWP_SHOWWINDOW);
     }
 
     private void RevertHintText_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
