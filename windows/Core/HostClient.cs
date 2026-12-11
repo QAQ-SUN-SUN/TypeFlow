@@ -278,7 +278,7 @@ public sealed partial class HostClient
         string original,
         string rejected,
         string accepted,
-        CancellationToken ct = default)
+        CancellationToken ct = default, ClientLatencySample? timing = null)
     {
         if (new[] { original, rejected, accepted }.Any(value => LocalPrivacyGate.IsSensitive(value ?? "")) || string.IsNullOrWhiteSpace(outcome)) return;
         if (await Task.Run(() => LocalPrivacyGate.BlocksForeground(), ct).ConfigureAwait(false)) return;
@@ -290,6 +290,7 @@ public sealed partial class HostClient
             selected_index = selectedIndex,
             original = original ?? "",
             rejected = rejected ?? "",
+            timing,
             accepted = accepted ?? ""
         }, ct);
     }

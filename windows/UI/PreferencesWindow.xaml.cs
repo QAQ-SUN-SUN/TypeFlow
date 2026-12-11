@@ -56,6 +56,9 @@ public partial class PreferencesWindow : Window
             CapsLockDoubleTapCheck.IsEnabled = cfg.EnableCapsLockTrigger;
 
             int autoPauseMs = Math.Clamp(cfg.AutoPauseDelayMs, 250, 1500);
+            DevAuto.IsChecked = cfg.DisableAutoTriggerInDevApps;
+            DevAscii.IsChecked = cfg.EnableAutoAsciiForDevApps;
+            DevProcesses.Text = cfg.DevProcesses;
             PausePreviewCheck.IsChecked = cfg.EnablePausePreview;
             AutoPauseTriggerCheck.IsChecked = cfg.EnableAutoPauseTrigger;
             AutoPauseDelaySlider.Value = autoPauseMs;
@@ -193,6 +196,9 @@ public partial class PreferencesWindow : Window
             cfg.EnableDoubleTapRightShift = DoubleRightShiftCheck.IsChecked == true;
             cfg.EnableCapsLockTrigger = capsEnabled;
             cfg.EnableCapsLockDoubleTapAction = CapsLockDoubleTapCheck.IsChecked == true;
+            cfg.DisableAutoTriggerInDevApps = DevAuto.IsChecked == true;
+            cfg.EnableAutoAsciiForDevApps = DevAscii.IsChecked == true;
+            cfg.DevProcesses = DevProcesses.Text;
             cfg.EnablePausePreview = PausePreviewCheck.IsChecked == true;
             cfg.EnableAutoPauseTrigger = autoPauseEnabled;
             cfg.EnableAutoBoundaryTrigger = AutoBoundaryTriggerCheck.IsChecked == true;

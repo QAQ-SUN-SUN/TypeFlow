@@ -151,6 +151,10 @@
                         <Border Background="White" CornerRadius="8" Padding="12" BorderBrush="#E2E6EC" BorderThickness="1" Margin="0,0,0,10">
                             <StackPanel>
                                 <TextBlock Text="无感自动触发（0 按键本地拼音检测）" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                                <CheckBox x:Name="DevAuto" Content="开发工具和终端禁用自动触发" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                                <CheckBox x:Name="DevAscii" Content="开发工具和终端默认英文直通" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                                <TextBlock Text="开发工具进程名（逗号分隔）"/>
+                                <TextBox x:Name="DevProcesses" LostFocus="BehaviorControl_Changed"/>
                                 <CheckBox x:Name="PausePreviewCheck" Content="停打 600 ms 后向主机预计算长拼音，按转换键上屏" Margin="0,2,0,0"
                                           Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
                                 <CheckBox x:Name="AutoPauseTriggerCheck" Content="输入停顿自动触发拼音转换" Margin="0,2,0,0"

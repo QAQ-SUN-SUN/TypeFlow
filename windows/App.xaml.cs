@@ -34,6 +34,7 @@ public partial class App : System.Windows.Application
         _hud = new FloatingCandidateWindow();
         _engine = new InputEngine();
 
+        _engine.ModeChanged += mode => _hud.ShowMode(mode);
         _engine.ShowLoading += (action, preview, rect) =>
             Dispatcher.Invoke(() => _hud.ShowLoading(action, preview, rect));
 
@@ -46,8 +47,8 @@ public partial class App : System.Windows.Application
         _engine.HideHud += () =>
             Dispatcher.Invoke(() => _hud.HideImmediate());
 
-        _hud.CandidateClicked += idx => _engine.SelectCandidateFromHud(idx);
-        _hud.RevertClicked += () => _engine.RevertFromHud();
+        _hud.CandidateClicked += idx => { if (!TsfIpcServer.Shared.SendCandidateCommand(idx)) _engine.SelectCandidateFromHud(idx); };
+        _hud.RevertClicked += () => { if (!TsfIpcServer.Shared.SendCandidateCommand(-1)) _engine.RevertFromHud(); };
         _hud.AutoHidden += () => _engine.NotifyHudAutoHidden();
 
         TsfIpcServer.Shared.ShowLoading += (action, preview, rect) =>

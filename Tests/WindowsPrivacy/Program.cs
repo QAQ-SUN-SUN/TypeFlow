@@ -2,6 +2,19 @@ using System.Net;
 using System.Net.Sockets;
 using TypeFlow.Core;
 
+foreach (var terminal in new[] { "WindowsTerminal.exe", "wt", "powershell", "pwsh", "cmd", "wezterm-gui", "mintty", "conhost" })
+{
+    if (TypeFlow.Native.WindowsAppCategory.Classify(terminal) != "terminal" ||
+        !TypeFlow.Native.WindowsAppCategory.IsDevelopmentApp(terminal, TypeFlow.Native.WindowsAppCategory.DefaultDevProcesses))
+        throw new Exception($"Missing terminal {terminal}");
+}
+var previewTiming = new ClientTransformTiming(1);
+previewTiming.RecordRequestSent(2);
+previewTiming.RecordFirstCandidate(3);
+var preview = new PausePreview.PreviewResult(Task.FromResult<HostStreamResult>(null!), "terminal", previewTiming);
+if (preview.AppCategory != "terminal" || preview.Timing.Complete(4) == null)
+    throw new Exception("Missing preview metadata");
+
 string[] privateFields =
 [
     "123456", "验证码 345678", "test@example.org", "13800138000", "4111 1111 1111 1111",

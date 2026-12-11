@@ -214,6 +214,17 @@ public sealed class TsfIpcServer : IDisposable
     /// <summary>
     /// Returns true only when TypeFlow TSF is currently active and its message window handle is valid.
     /// </summary>
+    internal bool SendCandidateCommand(int index)
+    {
+        lock (_stateLock)
+        {
+            if (_activeTsfSession == null || !TryGetActiveTsfMsgHwnd(out var hwnd)) return false;
+            if (index >= -1 && index < _activeTsfSession.Candidates.Count)
+                Win32Api.PostMessage(hwnd, Win32Api.WM_APP + 0x104, (IntPtr)(index + 1), IntPtr.Zero);
+            return true;
+        }
+    }
+
     public bool TryGetActiveTsfMsgHwnd(out IntPtr msgHwnd)
     {
         IntPtr candidate;
@@ -577,7 +588,8 @@ public sealed class TsfIpcServer : IDisposable
         {
             var reused = action == TransformAction.Convert && config.EnablePausePreview
                 ? PausePreview.Shared.Take(text, sourceWindow, "win-tsf") : null;
-            var result = await (reused?.WaitAsync(linkedCts.Token) ?? HostClient.Shared.StreamTimedTransformAsync(
+            if (reused != null) timing = reused.Timing;
+            var result = await (reused?.Result.WaitAsync(linkedCts.Token) ?? HostClient.Shared.StreamTimedTransformAsync(
                 text,
                 action,
                 config,

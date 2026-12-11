@@ -155,6 +155,17 @@ public partial class FloatingCandidateWindow : Window
         }
     }
 
+    public void ShowMode(string mode)
+    {
+        LoadingPanel.Visibility = Visibility.Visible;
+        ReadyPanel.Visibility = ErrorPanel.Visibility = LoadingPreviewText.Visibility = Visibility.Collapsed;
+        LoadingTitleText.Text = mode;
+        PositionAndShow(Win32Api.GetCaretScreenRect());
+        _autoHideTimer.Stop();
+        _autoHideTimer.Interval = TimeSpan.FromSeconds(0.85);
+        _autoHideTimer.Start();
+    }
+
     public void HideImmediate()
     {
         _autoHideTimer.Stop();

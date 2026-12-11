@@ -10,6 +10,7 @@
 
 namespace typeflow::tsf {
 
+inline constexpr UINT WM_TYPEFLOW_CANDIDATE = WM_APP + 0x104;
 inline constexpr UINT WM_TYPEFLOW_PREVIEW = WM_APP + 0x103;
 inline constexpr UINT WM_TYPEFLOW_TRIGGER = WM_APP + 0x101;
 inline constexpr UINT WM_TYPEFLOW_APPLY_RESULT = WM_APP + 0x102;
@@ -88,7 +89,6 @@ private:
     void ResetState() noexcept;
     uint64_t AdvanceRequestSequence() noexcept;
     void FinalizePendingCandidateSession(bool hideHud) noexcept;
-    bool IsAltEnter(WPARAM wParam) const noexcept;
     bool IsUndoEsc(WPARAM wParam) const noexcept;
     bool TryGetCandidateSwitchIndex(WPARAM wParam, size_t& outIndex) const noexcept;
     bool TryGetCaretRect(RECT& outRect) noexcept;

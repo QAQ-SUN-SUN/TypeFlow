@@ -251,11 +251,6 @@ STDMETHODIMP TextService::OnTestKeyDown(
         return S_OK;
     }
 
-    if (IsAltEnter(wParam) && !m_buffer.empty()) {
-        *pfEaten = TRUE;
-        return S_OK;
-    }
-
     if (IsUndoEsc(wParam)) {
         *pfEaten = TRUE;
         return S_OK;
@@ -303,12 +298,6 @@ STDMETHODIMP TextService::OnKeyDown(
 
     // Built-in fuse: degrade immediately to 100% pass-through when daemon is offline.
     if (!PipeBridge::IsDaemonAlive()) {
-        return S_OK;
-    }
-
-    if (IsAltEnter(wParam) && !m_buffer.empty()) {
-        *pfEaten = TRUE;
-        StartAsyncTransform("convert", MonotonicTimestamp());
         return S_OK;
     }
 
@@ -390,6 +379,20 @@ LRESULT CALLBACK TextService::MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         return 0;
     }
 
+    if (msg == WM_TYPEFLOW_CANDIDATE) {
+        if (!self || !self->m_canUndo || !self->m_pThreadMgr || !GetFocus()) return 0;
+        ITfDocumentMgr* document = nullptr;
+        if (SUCCEEDED(self->m_pThreadMgr->GetFocus(&document)) && document) {
+            ITfContext* context = nullptr;
+            if (SUCCEEDED(document->GetTop(&context)) && context) {
+                if (wParam == 0) self->PerformUndo(context);
+                else self->SwitchCandidate(context, wParam - 1);
+                context->Release();
+            }
+            document->Release();
+        }
+        return 0;
+    }
     if (msg == WM_TYPEFLOW_PREVIEW) {
         if (self != nullptr) self->OnTriggerTransform(3, 0);
         return 0;
@@ -657,13 +660,6 @@ void TextService::FinalizePendingCandidateSession(bool hideHud) noexcept {
     m_feedbackSent = false;
 }
 
-bool TextService::IsAltEnter(WPARAM wParam) const noexcept {
-    return wParam == VK_RETURN &&
-           IsKeyDown(VK_MENU) &&
-           !IsKeyDown(VK_CONTROL) &&
-           !IsKeyDown(VK_SHIFT);
-}
-
 bool TextService::IsUndoEsc(WPARAM wParam) const noexcept {
     return wParam == VK_ESCAPE &&
            m_canUndo &&
@@ -683,7 +679,7 @@ bool TextService::TryGetCandidateSwitchIndex(WPARAM wParam, size_t& outIndex) co
         return false;
     }
 
-    if (wParam >= static_cast<WPARAM>('1') && wParam <= static_cast<WPARAM>('3')) {
+    if (wParam >= static_cast<WPARAM>('1') && wParam <= static_cast<WPARAM>('4')) {
         const size_t idx = static_cast<size_t>(wParam - static_cast<WPARAM>('1'));
         if (idx < m_candidates.size()) {
             outIndex = idx;

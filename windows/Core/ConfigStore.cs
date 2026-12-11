@@ -85,6 +85,10 @@ public sealed class TypeFlowConfig
     public bool EnableCapsLockTrigger { get; set; } = true;
     public bool EnableCapsLockDoubleTapAction { get; set; } = false;
     public bool EnableDoubleTapRightShift { get; set; } = true;
+    public bool DisableAutoTriggerInDevApps { get; set; } = true;
+    public bool EnableAutoAsciiForDevApps { get; set; } = true;
+    public string DevProcesses { get; set; } = TypeFlow.Native.WindowsAppCategory.DefaultDevProcesses;
+    public Dictionary<string, bool> AppAsciiModes { get; set; } = new();
     public bool EnablePausePreview { get; set; }
     public bool EnableAutoPauseTrigger { get; set; } = false;
     public int AutoPauseDelayMs { get; set; } = 500;
@@ -149,6 +153,10 @@ public sealed class TypeFlowConfig
         EnableCapsLockTrigger = EnableCapsLockTrigger,
         EnableCapsLockDoubleTapAction = EnableCapsLockDoubleTapAction,
         EnableDoubleTapRightShift = EnableDoubleTapRightShift,
+        DisableAutoTriggerInDevApps = DisableAutoTriggerInDevApps,
+        EnableAutoAsciiForDevApps = EnableAutoAsciiForDevApps,
+        DevProcesses = DevProcesses,
+        AppAsciiModes = new(AppAsciiModes),
         EnablePausePreview = EnablePausePreview,
         EnableAutoPauseTrigger = EnableAutoPauseTrigger,
         AutoPauseDelayMs = Math.Clamp(AutoPauseDelayMs, 250, 1500),
