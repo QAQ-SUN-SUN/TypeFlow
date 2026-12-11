@@ -17,8 +17,14 @@ struct TransformResponse {
     bool timingTracked = false;
 };
 
+struct LocalReply {
+    bool handled = false;
+    std::wstring preedit, commit;
+};
+
 class PipeBridge final {
 public:
+    static LocalReply LocalKey(HWND focus, HWND service, int64_t epoch, int64_t seq, int key, bool afterDigit, RECT caret) noexcept;
     static constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\TypeFlow_TSF_IPC";
 
     // Non-blocking fuse check: returns true if TypeFlow.exe daemon pipe exists.
@@ -32,7 +38,7 @@ public:
         bool active,
         HWND focusHwnd,
         HWND msgHwnd,
-        DWORD pid
+        DWORD pid, int64_t sequence
     ) noexcept;
 
     // Connects to the Named Pipe on a background worker thread, sends a transform

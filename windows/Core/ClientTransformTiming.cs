@@ -30,7 +30,7 @@ internal sealed class ClientTransformTiming(long triggerTimestamp)
         Stopwatch.GetElapsedTime(triggerTimestamp, timestamp).Ticks / TimeSpan.TicksPerMillisecond;
 }
 
-internal sealed record ClientLatencySample(
+public sealed record ClientLatencySample(
     [property: JsonPropertyName("request_sent_ms")] long RequestSentMs,
     [property: JsonPropertyName("first_token_ms")] long FirstTokenMs,
     [property: JsonPropertyName("committed_ms")] long CommittedMs);

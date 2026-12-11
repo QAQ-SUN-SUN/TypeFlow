@@ -32,8 +32,9 @@ public partial class App : System.Windows.Application
         }
 
         _hud = new FloatingCandidateWindow();
-        _engine = new InputEngine();
+        _engine = new InputEngine { CandidateWindow = new System.Windows.Interop.WindowInteropHelper(_hud).EnsureHandle() };
 
+        _engine.ModeChanged += mode => _hud.ShowMode(mode);
         _engine.ShowLoading += (action, preview, rect) =>
             Dispatcher.Invoke(() => _hud.ShowLoading(action, preview, rect));
 
@@ -46,8 +47,8 @@ public partial class App : System.Windows.Application
         _engine.HideHud += () =>
             Dispatcher.Invoke(() => _hud.HideImmediate());
 
-        _hud.CandidateClicked += idx => _engine.SelectCandidateFromHud(idx);
-        _hud.RevertClicked += () => _engine.RevertFromHud();
+        _hud.CandidateClicked += idx => { if (!TsfIpcServer.Shared.SendCandidateCommand(idx)) _engine.SelectCandidateFromHud(idx); };
+        _hud.RevertClicked += () => { if (!TsfIpcServer.Shared.SendCandidateCommand(-1)) _engine.RevertFromHud(); };
         _hud.AutoHidden += () => _engine.NotifyHudAutoHidden();
 
         TsfIpcServer.Shared.ShowLoading += (action, preview, rect) =>
@@ -62,14 +63,19 @@ public partial class App : System.Windows.Application
         TsfIpcServer.Shared.HideHud += () =>
             RunOnUi(() => _hud?.HideImmediate());
 
+        TsfIpcServer.Shared.ShowComposing += view => RunOnUi(() => _hud?.ShowComposing(view));
+        RimeEngine.Shared.Changed += TsfIpcServer.Shared.UpdateLocalMode;
+        TsfIpcServer.Shared.ConfigureLocal();
         SetupTrayIcon();
         ConfigStore.Shared.ConfigChanged += () => Dispatcher.Invoke(() =>
         {
             RebuildTrayMenu();
+            TsfIpcServer.Shared.ConfigureLocal();
             ConfigureUpdateChecks();
         });
 
         TsfIpcServer.Shared.Start();
+        LearningSyncManager.Shared.Start();
         _engine.Start();
         ShowPreferences();
         _ = SyncProfilesQuietlyAsync();
@@ -385,6 +391,7 @@ public partial class App : System.Windows.Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        LearningSyncManager.Shared.Stop();
         _updateChecks?.Cancel();
         if (_pendingUpdate is { } pending)
         {
@@ -398,6 +405,7 @@ public partial class App : System.Windows.Application
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
         }
+        RimeEngine.Shared.Dispose();
         base.OnExit(e);
     }
 }

@@ -1,10 +1,10 @@
-# TypeFlow — 跨平台免切换 AI 输入法（统一主机中转架构）
+# TypeFlow — 跨平台本地 + AI 双模式输入法（统一主机中转架构）
 
-安装、使用、升级与故障排查请参见[《TypeFlow 各端使用说明》](使用说明.md)。
+安装、使用、升级与故障排查请参见[《TypeFlow 各端使用说明》](使用说明.md)，完整架构与功能进展请参见[《项目现状与功能路线图》](docs/project-status-and-roadmap.md)。
 
-平时完全保持纯英文 QWERTY 直通输入，不打断快捷键、终端、Vim 或代码编辑；需要中文/混排时盲打拼音，一键极速流式原地转换。
+平时在终端、IDE 等开发工具中自动保持纯英文 QWERTY 直通输入，不打断快捷键与代码编辑；日常写作支持基于 `librime` + 雾凇词库的 **<10 ms 本地离线中文输入**，遇到长句盲打、错拼纠错、润色或中英互译时一键极速流式调用 AI。
 
-**统一主机中转架构**：所有模型调用、Prompt 组装与 API Key 管理统一由主机端 [`server/typeflow_server.py`](server/typeflow_server.py) 负责，Windows / iOS 客户端本身**不直接调用外部模型，也不保存任何 API Key**，只需填主机地址即可一键拉取主机预留的多个模型接口并随时切换。
+**统一主机中转架构**：所有模型调用、Prompt 组装、跨端词库同步与 API Key 管理统一由主机端 [`server/typeflow_server.py`](server/typeflow_server.py) 负责，Windows / iOS / macOS 客户端只需填主机地址即可一键拉取主机预留的多个模型接口并随时切换（macOS 亦支持本地直连模式）。
 
 ---
 
@@ -12,11 +12,12 @@
 
 | 目录 | 说明 |
 | --- | --- |
-| `server/` | **统一主机中转服务**（纯 Python 3 标准库，零依赖），预留多模型多协议接口（OpenAI 兼容 / Gemini 原生 / Anthropic 原生），对外提供 `/v1/profiles` 与 `/v1/transform` SSE 流式接口 |
-| `windows/` | **Windows 端客户端**（.NET 8 WPF + Win32 低级键盘钩子），绿色单文件 `.exe`，支持全局免切换盲打、双击右 Shift、`Alt+Enter`、`Alt+Shift+Enter`、`Ctrl+Alt+Enter`、无焦点悬浮候选窗与实时测试台 |
+| `server/` | **统一主机中转服务**（纯 Python 3 标准库，零依赖），支持多模型多协议 SSE 流式转发（OpenAI 兼容 / Gemini 原生 / Anthropic 原生）、跨端个人词库同步（`/v1/lexicon/sync`）、持续学习与个人记忆库（`/v1/learning/*`、`/v1/memory`、`/v1/feedback`）及延迟统计 |
+| `rime/` | **四端统一 Rime 本地内核配置包**（`typeflow_pinyin`、`rime_ice` 雾凇词库挂载、`melt_eng` 中英混输、一级简码与跨端个人同步词库模板） |
+| `Sources/` | **macOS 原生 InputMethodKit 端**（Swift + `CRimeShim`），内置本地 Rime 离线打字、开发工具自动英文直通、菜单栏 `[中]/[En]` 徽标、主机模型同步与延迟诊断、跨端词库与 90 天删词屏蔽同步、分阶段自动更新 |
+| `windows/` | **Windows 端客户端**（.NET 8 WPF 守护进程 + `windows/tsf/` 原生 C++20 TSF 系统输入法），支持本地 `librime` 离线组字与离线工具（`rq`/`sj`/`xq`、`=计算器`、程序员标点、`[`/`]` 定字）、开发工具自动英文与模式气泡、跨端词库与持续学习管理 UI、无焦点置顶悬浮候选窗、主机延迟诊断与退出时静默更新 |
 | `ios/` | **iOS 端主 App + 自定义键盘扩展**（SwiftUI + `UIInputViewController`，iOS 16+），自签友好（支持 App Group 同步 + 自签剥离 App Group 时剪贴板 JSON 一键导入），可打包未签名 `.ipa` |
-| `Sources/TypeFlow/` | **macOS 原生 InputMethodKit 端**（初始版本） |
-| `.github/workflows/build.yml` | GitHub Actions 自动测试主机服务，并自动产出 Windows `TypeFlow.exe` 与 iOS 未签名 `TypeFlow-iOS-unsigned.ipa` |
+| `.github/workflows/build-and-release.yml` | GitHub Actions 自动运行服务端单元测试与主机热更，并自动产出 Windows `TypeFlow.exe` + TSF DLL（含 `rime/` 模板）、macOS 通用安装包及 iOS 未签名 `TypeFlow-iOS-unsigned.ipa` |
 
 ---
 
@@ -68,11 +69,12 @@ python3 -m unittest discover -s server -p "test_*.py" -v
 | 确认候选并关闭浮窗 | `Enter` 或直接继续打字 |
 | 一键还原原始拼音 / 取消请求 | `Esc` |
 
-### 独立系统输入法（TSF，`windows/tsf/`）
+### 独立系统输入法（TSF，`windows/tsf/`）与本地离线 Rime
 除了绿色单文件 `TypeFlow.exe` 之外，TypeFlow 还提供基于 Windows Text Services Framework (TSF) 的原生 C++20 COM DLL（`TypeFlowTSF.dll`）：
 - 支持注册到 Windows 系统语言栏，通过 **`Win + Space`** 随时切入/切出 TypeFlow，并在文档上下文中通过 `ITfEditSession` 原生原地替换拼音（兼容 UWP / Edge / 新版记事本）。
-- 共享 `%APPDATA%\TypeFlow\config.json` 配置；支持单按 **`Caps Lock`**（`Shift + Caps Lock` 保留大小写切换）与 **`Alt + Enter`** 转换、**`Esc`** 还原。
-- 可从 GitHub Actions 下载 `TypeFlow-Windows-TSF-x64` 产物，或参考 [windows/tsf/README.md](windows/tsf/README.md) 本地编译与管理员安装。
+- **本地离线输入**：在「偏好设置 → 词库与学习」启用本地 Rime 并放入 x64 `rime.dll` 与雾凇词库后，可直接在光标处弹出横排置顶候选栏，支持 `rq`/`sj`/`xq`、`=计算器`、程序员半角标点、`[`/`]` 以词定字以及跨端个人词库自动同步；缺失运行时时自动平滑降级为纯云端模式。
+- 共享 `%APPDATA%\TypeFlow\config.json` 配置；支持单按 **`Caps Lock`**（`Shift + Caps Lock` 保留大小写切换）、自定义主转换热键、双击右 `Shift`、润色/翻译热键、候选点击与 **`Esc`** 还原。
+- 可从 GitHub Releases / Actions 下载 Windows 组合包，或参考 [windows/tsf/README.md](windows/tsf/README.md) 与 [使用说明.md](使用说明.md) 本地编译与管理员安装。
 
 ---
 

@@ -7,13 +7,13 @@ namespace typeflow::tsf {
 
 ReplaceTextEditSession::ReplaceTextEditSession(
     ITfContext* pContext,
-    LONG charsToReplace,
+    ITfRange* anchor, std::wstring expected,
     std::wstring replacementText,
     std::weak_ptr<const std::string> timingRequest
 ) noexcept
     : m_cRef(1),
       m_pContext(pContext),
-      m_charsToReplace(charsToReplace),
+      m_anchor(anchor), m_expected(std::move(expected)),
       m_replacementText(std::move(replacementText)),
       m_timingRequest(std::move(timingRequest)) {
     if (m_pContext != nullptr) {
@@ -70,10 +70,17 @@ STDMETHODIMP ReplaceTextEditSession::DoEditSession(TfEditCookie ec) {
     ITfRange* pRange = selection.range;
 
     // Collapse to the current caret position before shifting backwards over buffered input.
-    hr = pRange->Collapse(ec, TF_ANCHOR_END);
-    if (SUCCEEDED(hr) && m_charsToReplace > 0) {
+    LONG start = -1, end = -1;
+    if (FAILED(pRange->CompareStart(ec, m_anchor.Get(), TF_ANCHOR_END, &start)) ||
+        FAILED(pRange->CompareEnd(ec, m_anchor.Get(), TF_ANCHOR_END, &end)) || start || end) hr = E_FAIL;
+    if (SUCCEEDED(hr)) {
         LONG shifted = 0;
-        hr = pRange->ShiftStart(ec, -m_charsToReplace, &shifted, nullptr);
+        const LONG length = static_cast<LONG>(m_expected.size());
+        hr = pRange->ShiftStart(ec, -length, &shifted, nullptr);
+        std::wstring actual(m_expected.size(), L'\0');
+        ULONG count = 0;
+        if (FAILED(hr) || shifted != -length || FAILED(pRange->GetText(ec, 0, actual.data(), length, &count)) ||
+            count != actual.size() || actual != m_expected) hr = E_FAIL;
     }
 
     if (SUCCEEDED(hr)) {

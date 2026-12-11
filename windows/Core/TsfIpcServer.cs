@@ -15,7 +15,7 @@ namespace TypeFlow.Core;
 /// (including AppContainer / UWP processes such as Edge and modern Notepad) with the
 /// TypeFlow Windows daemon.
 /// </summary>
-public sealed class TsfIpcServer : IDisposable
+public sealed partial class TsfIpcServer : IDisposable
 {
     public const string DefaultPipeName = "TypeFlow_TSF_IPC";
 
@@ -48,7 +48,7 @@ public sealed class TsfIpcServer : IDisposable
     private uint _activePid;
     private DateTime _lastFocusUtc = DateTime.MinValue;
     private ActiveSession? _activeTsfSession;
-    private long _transformSeq;
+    private long _transformSeq, _focusSequence;
 
     public event Action<TransformAction, string, System.Drawing.Rectangle>? ShowLoading;
     public event Action<ActiveSession>? ShowReady;
@@ -214,6 +214,17 @@ public sealed class TsfIpcServer : IDisposable
     /// <summary>
     /// Returns true only when TypeFlow TSF is currently active and its message window handle is valid.
     /// </summary>
+    internal bool SendCandidateCommand(int index)
+    {
+        lock (_stateLock)
+        {
+            if (_activeTsfSession == null || !TryGetActiveTsfMsgHwnd(out var hwnd)) return false;
+            if (index >= -1 && index < _activeTsfSession.Candidates.Count)
+                Win32Api.PostMessage(hwnd, Win32Api.WM_APP + 0x104, (IntPtr)(index + 1), IntPtr.Zero);
+            return true;
+        }
+    }
+
     public bool TryGetActiveTsfMsgHwnd(out IntPtr msgHwnd)
     {
         IntPtr candidate;
@@ -262,6 +273,8 @@ public sealed class TsfIpcServer : IDisposable
             _activeTsfMsgHwnd = IntPtr.Zero;
             _activePid = 0;
             _lastFocusUtc = DateTime.MinValue;
+            ResetLocal();
+            localMode = false;
             hadSession = _activeTsfSession != null;
             _activeTsfSession = null;
             _pendingCommitTimings.Clear();
@@ -444,6 +457,7 @@ public sealed class TsfIpcServer : IDisposable
             }
 
             var type = GetStringProperty(root, "type");
+            if (type == "local") return HandleLocal(root);
             if (string.Equals(type, "focus", StringComparison.OrdinalIgnoreCase))
             {
                 return HandleFocusMessage(root);
@@ -490,15 +504,20 @@ public sealed class TsfIpcServer : IDisposable
         var nowUtc = DateTime.UtcNow;
 
         bool shouldHideHud = false;
+        long seq = GetTimestampProperty(root, "seq");
         lock (_stateLock)
         {
+            if (seq > 0 && seq <= _focusSequence) return "{\"ok\":true}";
+            if (active || msgHwnd == _activeTsfMsgHwnd) _focusSequence = Math.Max(seq, _focusSequence);
             if (active)
             {
+                if (hwnd != _activeFocusHwnd || msgHwnd != _activeTsfMsgHwnd) ResetLocal();
                 _isTsfActive = true;
                 _activeFocusHwnd = hwnd;
                 _activeTsfMsgHwnd = msgHwnd;
                 _activePid = pid;
                 _lastFocusUtc = nowUtc;
+                UpdateLocalMode();
             }
             else
             {
@@ -510,6 +529,7 @@ public sealed class TsfIpcServer : IDisposable
 
                 if (matchesCurrent || currentInvalid || timedOut)
                 {
+                    ResetLocal();
                     _isTsfActive = false;
                     _activeFocusHwnd = IntPtr.Zero;
                     _activeTsfMsgHwnd = IntPtr.Zero;
@@ -577,7 +597,8 @@ public sealed class TsfIpcServer : IDisposable
         {
             var reused = action == TransformAction.Convert && config.EnablePausePreview
                 ? PausePreview.Shared.Take(text, sourceWindow, "win-tsf") : null;
-            var result = await (reused?.WaitAsync(linkedCts.Token) ?? HostClient.Shared.StreamTimedTransformAsync(
+            if (reused != null) timing = reused.Timing;
+            var result = await (reused?.Result.WaitAsync(linkedCts.Token) ?? HostClient.Shared.StreamTimedTransformAsync(
                 text,
                 action,
                 config,

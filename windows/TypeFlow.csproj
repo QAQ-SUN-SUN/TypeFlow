@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="scripts/apply_quiet_update.ps1" LogicalName="TypeFlow.QuietUpdate.ps1" />
+    <Content Include="../rime/*.yaml" Link="rime/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <InternalsVisibleTo Include="WindowsPrivacy" />
   </ItemGroup>
 </Project>

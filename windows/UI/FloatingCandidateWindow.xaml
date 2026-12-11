@@ -45,6 +45,13 @@
                            Visibility="Collapsed"/>
             </StackPanel>
 
+            <StackPanel x:Name="ComposingPanel" Visibility="Collapsed">
+                <DockPanel Margin="2,0,2,5">
+                    <Border DockPanel.Dock="Right" Background="#40567B" Padding="6,1" CornerRadius="6"><TextBlock Foreground="White" Text="中"/></Border>
+                    <TextBlock x:Name="PreeditText" Foreground="White"/>
+                </DockPanel>
+                <WrapPanel x:Name="LocalChoices"/>
+            </StackPanel>
             <!-- Ready State -->
             <StackPanel x:Name="ReadyPanel" Visibility="Collapsed">
                 <StackPanel x:Name="CandidatesHost"/>

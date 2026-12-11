@@ -278,11 +278,14 @@ public sealed partial class HostClient
         string original,
         string rejected,
         string accepted,
-        CancellationToken ct = default)
+        CancellationToken ct = default, ClientLatencySample? timing = null)
     {
+        if (!config.EnableLearning || !ConfigStore.Shared.Config.EnableLearning) return;
         if (new[] { original, rejected, accepted }.Any(value => LocalPrivacyGate.IsSensitive(value ?? "")) || string.IsNullOrWhiteSpace(outcome)) return;
         if (await Task.Run(() => LocalPrivacyGate.BlocksForeground(), ct).ConfigureAwait(false)) return;
 
+        if (outcome is "accepted_first" or "accepted_other" && original.Length <= 64 && accepted.Length is >= 2 and <= 8)
+            LearningSyncManager.Shared.Record(new { type = "ai_fix", raw_code = original, accepted }, config);
         await SendFeedbackPayloadAsync(config, new
         {
             request_id = requestId ?? "",
@@ -290,13 +293,14 @@ public sealed partial class HostClient
             selected_index = selectedIndex,
             original = original ?? "",
             rejected = rejected ?? "",
+            timing,
             accepted = accepted ?? ""
         }, ct);
     }
 
     internal Task SendTimingAsync(TypeFlowConfig config, string requestId, ClientLatencySample timing)
     {
-        if (string.IsNullOrWhiteSpace(requestId)) return Task.CompletedTask;
+        if (!config.EnableLearning || !ConfigStore.Shared.Config.EnableLearning || string.IsNullOrWhiteSpace(requestId)) return Task.CompletedTask;
 
         return SendFeedbackPayloadAsync(config, new { request_id = requestId, timing }, CancellationToken.None);
     }
