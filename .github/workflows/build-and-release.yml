@@ -148,7 +148,7 @@ jobs:
           persist-credentials: false
       - name: Build universal input method
         env:
-          RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || 'v0.5.0' }}
+          RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || 'v0.5.1' }}
         run: bash scripts/package_macos.sh "$RELEASE_TAG"
       - uses: actions/upload-artifact@v4
         with:

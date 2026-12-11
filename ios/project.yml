@@ -7,7 +7,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "0.5.0"
+    MARKETING_VERSION: "0.5.1"
     CURRENT_PROJECT_VERSION: "1"
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGNING_REQUIRED: "NO"
@@ -18,14 +18,13 @@ targets:
     platform: iOS
     sources:
       - path: TypeFlowApp
+        excludes: [Info.plist, TypeFlowApp.entitlements]
       - path: Shared
       - path: ../Sources/TypeFlow/LocalPrivacyRedactor.swift
-    info:
-      path: TypeFlowApp/Info.plist
-    entitlements:
-      path: TypeFlowApp/TypeFlowApp.entitlements
     settings:
       base:
+        INFOPLIST_FILE: TypeFlowApp/Info.plist
+        CODE_SIGN_ENTITLEMENTS: TypeFlowApp/TypeFlowApp.entitlements
         PRODUCT_BUNDLE_IDENTIFIER: com.local.typeflow.app
         TARGETED_DEVICE_FAMILY: "1,2"
     dependencies:
@@ -37,14 +36,13 @@ targets:
     platform: iOS
     sources:
       - path: TypeFlowKeyboard
+        excludes: [Info.plist, TypeFlowKeyboard.entitlements]
       - path: Shared
       - path: ../Sources/TypeFlow/LocalPrivacyRedactor.swift
-    info:
-      path: TypeFlowKeyboard/Info.plist
-    entitlements:
-      path: TypeFlowKeyboard/TypeFlowKeyboard.entitlements
     settings:
       base:
+        INFOPLIST_FILE: TypeFlowKeyboard/Info.plist
+        CODE_SIGN_ENTITLEMENTS: TypeFlowKeyboard/TypeFlowKeyboard.entitlements
         PRODUCT_BUNDLE_IDENTIFIER: com.local.typeflow.app.keyboard
         TARGETED_DEVICE_FAMILY: "1,2"
         SKIP_INSTALL: "YES"
