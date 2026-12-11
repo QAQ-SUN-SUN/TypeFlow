@@ -86,6 +86,11 @@ typedef struct rime_status_t {
     RimeBool is_ascii_punct;
 } RimeStatus;
 
+typedef struct RimeSchemaList RimeSchemaList;
+typedef struct RimeConfig RimeConfig;
+typedef struct RimeConfigIterator RimeConfigIterator;
+typedef struct RimeModule RimeModule;
+
 typedef struct rime_api_t {
     int data_size;
 
@@ -134,6 +139,47 @@ typedef struct rime_api_t {
     RimeBool (*get_option)(RimeSessionId session_id, const char* option);
     void (*set_property)(RimeSessionId session_id, const char* prop, const char* value);
     RimeBool (*get_property)(RimeSessionId session_id, const char* prop, char* value, size_t buffer_size);
+
+    /* API table slots through get_input, in librime ABI order. */
+    RimeBool (*get_schema_list)(RimeSchemaList* list);
+    void (*free_schema_list)(RimeSchemaList* list);
+    RimeBool (*get_current_schema)(RimeSessionId session_id, char* schema_id, size_t buffer_size);
+    RimeBool (*select_schema)(RimeSessionId session_id, const char* schema_id);
+    RimeBool (*schema_open)(const char* schema_id, RimeConfig* config);
+    RimeBool (*config_open)(const char* config_id, RimeConfig* config);
+    RimeBool (*config_close)(RimeConfig* config);
+    RimeBool (*config_get_bool)(RimeConfig* config, const char* key, RimeBool* value);
+    RimeBool (*config_get_int)(RimeConfig* config, const char* key, int* value);
+    RimeBool (*config_get_double)(RimeConfig* config, const char* key, double* value);
+    RimeBool (*config_get_string)(RimeConfig* config, const char* key, char* value, size_t buffer_size);
+    const char* (*config_get_cstring)(RimeConfig* config, const char* key);
+    RimeBool (*config_update_signature)(RimeConfig* config, const char* signer);
+    RimeBool (*config_begin_map)(RimeConfigIterator* iterator, RimeConfig* config, const char* key);
+    RimeBool (*config_next)(RimeConfigIterator* iterator);
+    void (*config_end)(RimeConfigIterator* iterator);
+    RimeBool (*simulate_key_sequence)(RimeSessionId session_id, const char* key_sequence);
+    RimeBool (*register_module)(RimeModule* module);
+    RimeModule* (*find_module)(const char* module_name);
+    RimeBool (*run_task)(const char* task_name);
+    const char* (*get_shared_data_dir)(void);
+    const char* (*get_user_data_dir)(void);
+    const char* (*get_sync_dir)(void);
+    const char* (*get_user_id)(void);
+    void (*get_user_data_sync_dir)(char* dir, size_t buffer_size);
+    RimeBool (*config_init)(RimeConfig* config);
+    RimeBool (*config_load_string)(RimeConfig* config, const char* yaml);
+    RimeBool (*config_set_bool)(RimeConfig* config, const char* key, RimeBool value);
+    RimeBool (*config_set_int)(RimeConfig* config, const char* key, int value);
+    RimeBool (*config_set_double)(RimeConfig* config, const char* key, double value);
+    RimeBool (*config_set_string)(RimeConfig* config, const char* key, const char* value);
+    RimeBool (*config_get_item)(RimeConfig* config, const char* key, RimeConfig* value);
+    RimeBool (*config_set_item)(RimeConfig* config, const char* key, RimeConfig* value);
+    RimeBool (*config_clear)(RimeConfig* config, const char* key);
+    RimeBool (*config_create_list)(RimeConfig* config, const char* key);
+    RimeBool (*config_create_map)(RimeConfig* config, const char* key);
+    size_t (*config_list_size)(RimeConfig* config, const char* key);
+    RimeBool (*config_begin_list)(RimeConfigIterator* iterator, RimeConfig* config, const char* key);
+    const char* (*get_input)(RimeSessionId session_id);
 } RimeApi;
 
 typedef RimeApi* (*RimeGetApiFunc)(void);
@@ -323,6 +369,16 @@ char* tf_rime_take_commit(TFRimeSessionId session_id) {
 
 void tf_rime_free_string(char* str) {
     free(str);
+}
+
+char* tf_rime_copy_input(TFRimeSessionId session_id) {
+    if (!g_rime_api || session_id == 0 || g_rime_api->data_size <= 0 ||
+        (size_t)g_rime_api->data_size + sizeof(g_rime_api->data_size) <
+            offsetof(RimeApi, get_input) + sizeof(g_rime_api->get_input) ||
+        !g_rime_api->get_input) {
+        return NULL;
+    }
+    return tf_strdup(g_rime_api->get_input(session_id));
 }
 
 bool tf_rime_get_state(TFRimeSessionId session_id, TFRimeState* out_state) {

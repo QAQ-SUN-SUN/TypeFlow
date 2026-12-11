@@ -11,6 +11,7 @@ private struct GrabbedSegment {
 }
 
 private struct ActiveReplacementSession {
+    let id = UUID()
     let action: TransformAction
     let originalText: String
     var candidates: [String]
@@ -20,6 +21,10 @@ private struct ActiveReplacementSession {
     var currentUTF16Length: Int
     var currentCharCount: Int
     let cursorRect: NSRect
+    let result: LLMStreamResult
+    let config: TypeFlowConfig
+    let bundleID: String?
+    let committedAt: TimeInterval
     let latencyMs: Int?
 }
 
@@ -33,10 +38,10 @@ public final class TypeFlowInputController: IMKInputController {
     // Local Rime session state (<10ms offline typing)
     private var rimeSessionID: TFRimeSessionId = 0
     private var wasComposingInRime = false
-    private var literalEnglish = false
     private var literalAddress = false
     private var calculatorInput: String?
     private var leftShiftDownAlone = false
+    private var capitalizedWord = CapitalizedWordState()
 
     // Continuous learning & local reranking state (strictly filtered by LocalPrivacyRedactor)
     private var lastCommittedWord: String = ""
@@ -47,10 +52,16 @@ public final class TypeFlowInputController: IMKInputController {
     private var currentHighlightedDisplayIndex: Int = 0
     private var lastRimeSnapshot: RimeSnapshot = .empty
     private var abandonedPreeditCode: String = ""
-    private var drafts: [(code: String, time: TimeInterval)] = []
-    private var deletingDraft = false
     private var abandonedPreeditTime: TimeInterval = 0
     private var pendingSelectedRank: Int = 1
+    private var numericPunctuation = NumericPunctuationState()
+    private var retypeDrafts = RetypeDraftBuffer()
+    private var deletingCompositionDraft: RetypeDraft?
+    private var committedDraft: RetypeDraft?
+    private var committedDraftPrevText = ""
+    private var committedDraftTime: TimeInterval = 0
+    private var committedDraftRemaining = 0
+    private var pendingMultiRetype: Task<Void, Never>?
 
     // Trim-commit ("以词定字") tracking: e.g., commit "词语" then Backspace "语" -> learn ci -> "词"
     private var recentCommitText: String = ""
@@ -92,6 +103,9 @@ public final class TypeFlowInputController: IMKInputController {
                 let remembered = bundleID.flatMap { UserDefaults.standard.object(forKey: "typeflow.ascii." + $0) as? Bool }
                 let autoAscii = remembered ?? config.shouldAutoAscii(bundleID: bundleID)
                 RimeEngine.shared.setAsciiMode(autoAscii, sessionID: rimeSessionID)
+                if !config.enableShiftSpaceFullShape {
+                    RimeEngine.shared.setFullShape(false, sessionID: rimeSessionID)
+                }
                 activeAsciiMode = autoAscii
             }
         }
@@ -99,6 +113,8 @@ public final class TypeFlowInputController: IMKInputController {
         Task { @MainActor [weak self, weak clientRef] in
             InputModeStatusBar.shared.onToggleMode = { [weak self, weak clientRef] in
                 guard let self, self.rimeSessionID != 0 else { return }
+                self.resetTypingContext()
+                self.capitalizedWord.reset()
                 let nextAscii = !RimeEngine.shared.isAsciiMode(sessionID: self.rimeSessionID)
                 RimeEngine.shared.setAsciiMode(nextAscii, sessionID: self.rimeSessionID)
                 if let id = clientRef?.bundleIdentifier() { UserDefaults.standard.set(nextAscii, forKey: "typeflow.ascii." + id) }
@@ -150,10 +166,16 @@ public final class TypeFlowInputController: IMKInputController {
 
     private func flushRimeCompositionIfNeeded(client: IMKTextInput & NSObjectProtocol, commit: Bool) {
         guard wasComposingInRime, rimeSessionID != 0 else { return }
-        if commit, let text = RimeEngine.shared.commitComposition(sessionID: rimeSessionID), !text.isEmpty {
-            client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        let text: String
+        if commit, let rawText = RimeEngine.shared.commitComposition(sessionID: rimeSessionID) {
+            text = removingBlockedCandidate(from: rawText)
         } else {
             RimeEngine.shared.clearComposition(sessionID: rimeSessionID)
+            text = ""
+        }
+        if !text.isEmpty {
+            client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        } else {
             client.setMarkedText(
                 "",
                 selectionRange: NSRange(location: 0, length: 0),
@@ -168,11 +190,8 @@ public final class TypeFlowInputController: IMKInputController {
         preview = nil
         inFlightTask?.cancel()
         inFlightTask = nil
-        activeSession = nil
+        finishFeedback()
         shadowBuffer = ""
-        drafts.removeAll()
-        deletingDraft = false
-        literalEnglish = false
         literalAddress = false
         calculatorInput = nil
         abandonedPreeditCode = ""
@@ -181,9 +200,28 @@ public final class TypeFlowInputController: IMKInputController {
         rightShiftDownAlone = false
         leftShiftDownAlone = false
         wasComposingInRime = false
+        capitalizedWord.reset()
+        resetTypingContext()
         Task { @MainActor in
             FloatingCandidatePanel.shared.hide()
         }
+    }
+
+    private func resetTypingContext() {
+        numericPunctuation.observe(nil)
+        lastCommittedWord = ""
+        abandonedPreeditCode = ""
+        clearRecentTrimCommit()
+        resetRetypeDrafts()
+    }
+
+    private func resetRetypeDrafts() {
+        retypeDrafts = RetypeDraftBuffer()
+        deletingCompositionDraft = nil
+        committedDraft = nil
+        committedDraftPrevText = ""
+        pendingMultiRetype?.cancel()
+        pendingMultiRetype = nil
     }
 
     // MARK: - Event Handling
@@ -192,7 +230,10 @@ public final class TypeFlowInputController: IMKInputController {
         guard let event = event, let client = sender as? (IMKTextInput & NSObjectProtocol) else {
             return false
         }
-        lastClient = client
+        if lastClient !== client {
+            resetTransientState()
+            lastClient = client
+        }
         guard RimeEngine.shared.beginTyping() else { return false }
         defer { RimeEngine.shared.endTyping() }
         if LocalPrivacyRedactor.shouldDropEvent(fields: [], bundleID: client.bundleIdentifier()) {
@@ -212,6 +253,7 @@ public final class TypeFlowInputController: IMKInputController {
         // Any normal key cancels pending single Shift taps
         rightShiftDownAlone = false
         leftShiftDownAlone = false
+        lastRightShiftTapTime = 0
 
         // 1. If a request is in flight, Esc cancels it
         if inFlightTask != nil {
@@ -235,21 +277,27 @@ public final class TypeFlowInputController: IMKInputController {
 
         // 3. Check configured hotkeys
         let config = ConfigStore.shared.config
-        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        var flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
 
         if config.convertHotkey.matches(event: event) {
+            resetTypingContext()
+            capitalizedWord.reset()
             triggerTransform(action: .convert, client: client)
             return true
         }
 
         // Option + Shift + Return -> Polish
         if flags == [.option, .shift] && (event.keyCode == 36 || event.keyCode == 76) {
+            resetTypingContext()
+            capitalizedWord.reset()
             triggerTransform(action: .polish, client: client)
             return true
         }
 
         // Control + Option + Return -> Translate
         if flags == [.control, .option] && (event.keyCode == 36 || event.keyCode == 76) {
+            resetTypingContext()
+            capitalizedWord.reset()
             triggerTransform(action: .translate, client: client)
             return true
         }
@@ -262,6 +310,7 @@ public final class TypeFlowInputController: IMKInputController {
             Task { @MainActor in HostSyncClient.shared.markTypingActivity() }
 
             let bundleID = client.bundleIdentifier()
+
             // Track Backspace-trim right after committing a multi-char word (when not composing)
             if !wasComposingInRime && event.keyCode == 51 && flags.isEmpty {
                 let now = ProcessInfo.processInfo.systemUptime
@@ -275,7 +324,12 @@ public final class TypeFlowInputController: IMKInputController {
                 flushPendingTrimCommit(bundleID: bundleID)
             }
 
-            rimeSessionID = RimeEngine.shared.ensureSession(rimeSessionID)
+            let previousSession = rimeSessionID
+            rimeSessionID = RimeEngine.shared.ensureSession(previousSession)
+            if previousSession != rimeSessionID && wasComposingInRime {
+                clearCompositionUI(client: client, clearMarkedText: true)
+                resetTypingContext()
+            }
             if rimeSessionID != 0 {
                 if !RimeEngine.shared.isAsciiMode(sessionID: rimeSessionID) {
                     let key = event.characters ?? ""
@@ -323,73 +377,123 @@ public final class TypeFlowInputController: IMKInputController {
                         return false
                     }
                     literalAddress = false
-                    let letter = key.count == 1 && key.utf8.allSatisfy { (65...90).contains($0) || (97...122).contains($0) }
-                    if plain && letter && (literalEnglish || key != key.lowercased()) {
-                        if wasComposingInRime {
-                            let prefix = activePreeditCode.replacingOccurrences(of: " ", with: "")
-                            flushRimeCompositionIfNeeded(client: client, commit: false)
-                            client.insertText(prefix + key, replacementRange: range)
-                            Task { @MainActor in FloatingCandidatePanel.shared.hide() }
-                            literalEnglish = true
-                            return true
+                }
+                let isChinese = !RimeEngine.shared.isAsciiMode(sessionID: rimeSessionID)
+                let shiftSpace = event.keyCode == 49 && flags == [.shift]
+                let returnKey = event.keyCode == 36 || event.keyCode == 76
+                let hasShortcutModifier = !flags.subtracting(.shift).isEmpty
+                if !config.enableShiftSpaceFullShape {
+                    RimeEngine.shared.setFullShape(false, sessionID: rimeSessionID)
+                } else if shiftSpace {
+                    if !event.isARepeat {
+                        let fullShape = RimeEngine.shared.snapshot(sessionID: rimeSessionID).isFullShape
+                        RimeEngine.shared.setFullShape(!fullShape, sessionID: rimeSessionID)
+                    }
+                    capitalizedWord.reset()
+                    return true
+                }
+
+                if isChinese {
+                    let action = capitalizedWord.handle(
+                        event.characters, backspace: event.keyCode == 51,
+                        hasShortcutModifier: hasShortcutModifier, isComposing: wasComposingInRime,
+                        rawInput: rawCompositionCode()
+                    )
+                    switch action {
+                    case .rime:
+                        break
+                    case .passThrough:
+                        numericPunctuation.observe(!hasShortcutModifier && flags.isEmpty ? event.characters : nil)
+                        updateShadowBuffer(with: event)
+                        return false
+                    case .start(let rawPrefix):
+                        if let rawPrefix {
+                            commitRawComposition(rawPrefix, client: client)
+                        } else {
+                            resetTypingContext()
                         }
-                        literalEnglish = true
                         updateShadowBuffer(with: event)
                         return false
                     }
-                    literalEnglish = false
-                    if !wasComposingInRime && plain && key.count == 1 {
-                        if UserDefaults.standard.bool(forKey: "typeflow.programmerPunctuation") && "`~/\\|<>[]{}".contains(key) {
-                            return false
-                        }
-                        let position = client.selectedRange()
-                        if ".:,".contains(key), position.length == 0, position.location != NSNotFound, position.location > 0,
-                           client.attributedSubstring(from: NSRange(location: position.location - 1, length: 1))?.string.last?.isNumber == true {
-                            return false
-                        }
-                    }
                 }
-                if event.keyCode != 51 { deletingDraft = false }
-                // Capture potential retype signal on Backspace while composing
-                if wasComposingInRime && (event.keyCode == 51 || event.keyCode == 53) && flags.isEmpty {
-                    let clean = activePreeditCode.replacingOccurrences(of: " ", with: "")
-                    let now = ProcessInfo.processInfo.systemUptime
-                    if !deletingDraft && (4...128).contains(clean.count) &&
-                        !LocalPrivacyRedactor.shouldDropEvent(fields: [clean], bundleID: bundleID) {
-                        drafts.removeAll { now - $0.time > 15 || $0.code == clean }
-                        drafts.append((clean, now))
-                        if drafts.count > 8 { drafts.removeFirst() }
+
+                // Preserve the app's shortcuts and Return when there is no active composition.
+                if flags.contains(.command) || (!wasComposingInRime && (hasShortcutModifier || returnKey || shiftSpace)) {
+                    numericPunctuation.observe(nil)
+                    updateShadowBuffer(with: event)
+                    return false
+                }
+                if returnKey && TypingKeyPolicy.commitsRawOnReturn(isChinese: isChinese, isComposing: wasComposingInRime, flags: flags) {
+                    commitRawComposition(rawCompositionCode(), client: client)
+                    return true
+                }
+                if shiftSpace {
+                    flags = []
+                }
+
+                let preedit = activePreeditCode.isEmpty ? lastRimeSnapshot.commitTextPreview : activePreeditCode
+                if isChinese && flags.subtracting(.shift).isEmpty,
+                   let punctuation = numericPunctuation.halfWidth(
+                       event.characters, preedit: wasComposingInRime ? preedit : nil
+                   ), wasComposingInRime || caretStillFollowsDigit(client) {
+                    if wasComposingInRime {
+                        let text = RimeEngine.shared.commitComposition(sessionID: rimeSessionID)
+                        _ = applyRimeKeyResult(RimeKeyResult(handled: true, committedText: text, snapshot: .empty), client: client)
                     }
-                    deletingDraft = true
-                    if clean.count >= 4 && abandonedPreeditCode.isEmpty {
+                    client.insertText(punctuation, replacementRange: NSRange(location: NSNotFound, length: 0))
+                    numericPunctuation.observe(nil)
+                    shadowBuffer = ""
+                    return true
+                }
+                numericPunctuation.observe(nil)
+                if isChinese {
+                    trackDraftDeletion(event, flags: flags, client: client)
+                }
+                if wasComposingInRime && currentDisplayedCandidates.contains(where: {
+                    LocalCandidateReranker.shared.isBlocked(code: activePreeditCode, text: $0.text)
+                }) {
+                    refreshFilteredCandidates(client: client)
+                }
+
+                // Capture potential retype signal on Backspace while composing
+                if wasComposingInRime && event.keyCode == 51 && flags.isEmpty {
+                    let clean = activePreeditCode.replacingOccurrences(of: " ", with: "")
+                    if clean.count >= 4 && abandonedPreeditCode.isEmpty,
+                       !LocalPrivacyRedactor.shouldDropEvent(
+                           fields: [clean, activeOriginalTop1], contextHint: lastCommittedWord, bundleID: bundleID
+                       ) {
                         abandonedPreeditCode = clean
                         abandonedPreeditTime = ProcessInfo.processInfo.systemUptime
                     }
                 }
 
-                if wasComposingInRime && flags.isEmpty {
-                    let key = event.characters ?? ""
-                    let literal: String?
-                    if event.keyCode == 36 || event.keyCode == 76 {
-                        literal = RimeEngine.shared.processEvent(event, sessionID: rimeSessionID).committedText
-                    } else if (key == "[" || key == "]"), currentDisplayedCandidates.indices.contains(currentHighlightedDisplayIndex) {
-                        let word = currentDisplayedCandidates[currentHighlightedDisplayIndex].text
-                        literal = (key == "[" ? word.first : word.last).map { String($0) }
-                    } else {
-                        literal = nil
+                if isChinese && wasComposingInRime && currentDisplayedCandidates.indices.contains(currentHighlightedDisplayIndex),
+                   let shortcut = TypingKeyPolicy.candidateShortcut(event.characters, keyCode: event.keyCode, flags: flags) {
+                    let candidate = currentDisplayedCandidates[currentHighlightedDisplayIndex]
+                    switch shortcut {
+                    case .character(let edge):
+                        commitCandidateCharacter(candidate, edge: edge, client: client)
+                    case .delete:
+                        deleteCandidate(candidate, client: client)
                     }
-                    if let literal, !literal.isEmpty {
-                        flushRimeCompositionIfNeeded(client: client, commit: false)
-                        client.insertText(literal, replacementRange: NSRange(location: NSNotFound, length: 0))
-                        shadowBuffer = literal
-                        abandonedPreeditCode = ""
-                        Task { @MainActor in FloatingCandidatePanel.shared.hide() }
-                        return true
+                    return true
+                }
+
+                if isChinese, let punctuation = TypingKeyPolicy.programmerPunctuation(
+                    event.characters, enabled: config.enableProgrammerPunctuation, hasShortcutModifier: hasShortcutModifier
+                ) {
+                    if wasComposingInRime {
+                        let text = RimeEngine.shared.commitComposition(sessionID: rimeSessionID)
+                        _ = applyRimeKeyResult(RimeKeyResult(handled: true, committedText: text, snapshot: .empty), client: client)
                     }
+                    client.insertText(punctuation, replacementRange: NSRange(location: NSNotFound, length: 0))
+                    numericPunctuation.observe(nil)
+                    updateShadowBuffer(with: event)
+                    return true
                 }
 
                 // Honor arrow keys & reranked candidate order when composing
-                if wasComposingInRime && flags.isEmpty && !currentRerankedIndexMap.isEmpty {
+                if wasComposingInRime && flags.isEmpty {
                     // Right (124) or Down (125): move highlight forward (or turn to next page)
                     if event.keyCode == 124 || event.keyCode == 125 {
                         if currentHighlightedDisplayIndex + 1 < currentDisplayedCandidates.count {
@@ -424,8 +528,8 @@ public final class TypeFlowInputController: IMKInputController {
                     }
 
                     var displayChoice: Int? = nil
-                    if event.keyCode == 49 { // Space -> pick currently highlighted candidate
-                        displayChoice = min(max(0, currentHighlightedDisplayIndex), currentRerankedIndexMap.count - 1)
+                    if event.keyCode == 49, currentRerankedIndexMap.indices.contains(currentHighlightedDisplayIndex) {
+                        displayChoice = currentHighlightedDisplayIndex
                     } else if let chars = event.charactersIgnoringModifiers,
                               let digit = Int(chars),
                               digit >= 1 && digit <= currentRerankedIndexMap.count {
@@ -447,14 +551,30 @@ public final class TypeFlowInputController: IMKInputController {
                             return true
                         }
                     }
+                    if displayChoice == nil && currentDisplayedCandidates.count < lastRimeSnapshot.candidates.count,
+                       event.keyCode == 49 || event.charactersIgnoringModifiers.flatMap(Int.init).map({ (1...9).contains($0) }) == true {
+                        return true
+                    }
                 }
 
                 pendingSelectedRank = 1
-                let result = RimeEngine.shared.processEvent(event, sessionID: rimeSessionID)
+                let result = RimeEngine.shared.processEvent(event, sessionID: rimeSessionID, unshiftSpace: shiftSpace)
+                if !result.snapshot.isComposing, let draft = deletingCompositionDraft {
+                    if result.committedText == nil {
+                        retypeDrafts.append(draft, at: ProcessInfo.processInfo.systemUptime)
+                    }
+                    deletingCompositionDraft = nil
+                }
                 if applyRimeKeyResult(result, client: client) {
                     return true
                 }
+                if isChinese && flags.isEmpty && !wasComposingInRime {
+                    numericPunctuation.observe(event.characters)
+                }
             }
+        } else {
+            resetTypingContext()
+            capitalizedWord.reset()
         }
 
         // 5. Normal passthrough typing: update ShadowBuffer and return false for zero interference
@@ -462,9 +582,229 @@ public final class TypeFlowInputController: IMKInputController {
         return false
     }
 
+    private func rawCompositionCode() -> String? {
+        TypingKeyPolicy.rawASCII(
+            input: RimeEngine.shared.rawInput(sessionID: rimeSessionID), preedit: activePreeditCode
+        )
+    }
+
+    private func commitRawComposition(_ text: String?, client: IMKTextInput & NSObjectProtocol) {
+        RimeEngine.shared.clearComposition(sessionID: rimeSessionID)
+        resetTypingContext()
+        clearCompositionUI(client: client, clearMarkedText: text == nil)
+        if let text {
+            client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
+        shadowBuffer = text ?? ""
+    }
+
+    private func clearCompositionUI(client: IMKTextInput & NSObjectProtocol, clearMarkedText: Bool) {
+        wasComposingInRime = false
+        activePreeditCode = ""
+        activeOriginalTop1 = ""
+        currentRerankedIndexMap = []
+        currentDisplayedCandidates = []
+        currentHighlightedDisplayIndex = 0
+        pendingSelectedRank = 1
+        lastRimeSnapshot = .empty
+        if clearMarkedText {
+            client.setMarkedText(
+                "", selectionRange: NSRange(location: 0, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: 0)
+            )
+        }
+        Task { @MainActor in FloatingCandidatePanel.shared.hide() }
+    }
+
+    private func caretStillFollowsDigit(_ client: IMKTextInput & NSObjectProtocol) -> Bool {
+        let selection = client.selectedRange()
+        if selection.location == NSNotFound { return true }
+        guard selection.length == 0, selection.location > 0 else { return false }
+        let range = NSRange(location: selection.location - 1, length: 1)
+        guard let before = client.attributedSubstring(from: range)?.string else { return true }
+        return before.last.map { "0123456789".contains($0) } ?? false
+    }
+
+    private func commitCandidateCharacter(
+        _ candidate: RimeCandidateItem, edge: CandidateCharacterEdge, client: IMKTextInput & NSObjectProtocol
+    ) {
+        guard let character = edge.character(in: candidate.text) else { return }
+        let text = String(character)
+        let code = activePreeditCode
+        let prev = lastCommittedWord
+        let top1 = activeOriginalTop1
+        let rank = candidate.id + 1
+        let bundleID = client.bundleIdentifier()
+        let sensitive = LocalPrivacyRedactor.shouldDropEvent(
+            fields: [text, candidate.text, code, prev, top1], contextHint: prev, bundleID: bundleID
+        )
+        RimeEngine.shared.clearComposition(sessionID: rimeSessionID)
+        _ = applyRimeKeyResult(RimeKeyResult(handled: true, committedText: nil, snapshot: .empty), client: client)
+        client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        shadowBuffer = ""
+        resetTypingContext()
+        numericPunctuation.observe(text)
+        guard !sensitive else { return }
+        lastCommittedWord = text
+        guard !code.isEmpty else { return }
+        Task { @MainActor in
+            if candidate.text.count == 1 {
+                HostSyncClient.shared.recordCommit(code: code, text: text, rank: rank, top1: top1, prevText: prev, bundleID: bundleID)
+            } else {
+                HostSyncClient.shared.recordTrimCommit(
+                    originalCode: code, originalText: candidate.text, keptText: text,
+                    deletedCount: candidate.text.count - 1, prevText: prev, bundleID: bundleID, keepLast: edge == .last
+                )
+            }
+        }
+    }
+
+    private func deleteCandidate(_ candidate: RimeCandidateItem, client: IMKTextInput & NSObjectProtocol) {
+        let code = activePreeditCode
+        let prev = lastCommittedWord
+        let text = candidate.text
+        guard (1...120).contains(text.unicodeScalars.count), text.rangeOfCharacter(from: .controlCharacters) == nil,
+              text == text.trimmingCharacters(in: .whitespacesAndNewlines),
+              !LocalPrivacyRedactor.shouldDropEvent(
+                  fields: [text, code, prev], contextHint: prev, bundleID: client.bundleIdentifier()
+              ) else { return }
+        LocalCandidateReranker.shared.blockLocalTerm(text)
+        refreshFilteredCandidates(client: client)
+        Task { @MainActor in await HostSyncClient.shared.syncLocalDeletion() }
+    }
+
+    private func refreshFilteredCandidates(client: IMKTextInput & NSObjectProtocol) {
+        let reranked = LocalCandidateReranker.shared.rerank(
+            candidates: lastRimeSnapshot.candidates, code: activePreeditCode, prevText: lastCommittedWord
+        )
+        currentDisplayedCandidates = reranked.items
+        currentRerankedIndexMap = reranked.indexMap
+        currentHighlightedDisplayIndex = min(currentHighlightedDisplayIndex, max(0, reranked.items.count - 1))
+        refreshComposingHUD(client: client)
+    }
+
+    private func trackDraftDeletion(
+        _ event: NSEvent, flags: NSEvent.ModifierFlags, client: IMKTextInput & NSObjectProtocol
+    ) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if wasComposingInRime {
+            if flags.isEmpty && [51, 53, 117].contains(event.keyCode) {
+                if deletingCompositionDraft == nil {
+                    let text = currentDisplayedCandidates.indices.contains(currentHighlightedDisplayIndex)
+                        ? currentDisplayedCandidates[currentHighlightedDisplayIndex].text
+                        : lastRimeSnapshot.commitTextPreview
+                    deletingCompositionDraft = filteredDraft(
+                        text: text, code: activePreeditCode, client: client
+                    ) ?? filteredDraft(text: lastRimeSnapshot.commitTextPreview, code: activePreeditCode, client: client)
+                }
+            } else {
+                deletingCompositionDraft = nil
+            }
+            return
+        }
+
+        if let draft = committedDraft, now - committedDraftTime <= RetypeDraftBuffer.window {
+            if flags == [.command] && event.charactersIgnoringModifiers == "a" {
+                return
+            }
+            if flags.isEmpty && [51, 117].contains(event.keyCode) {
+                let selection = client.selectedRange()
+                if selection.length > 0 && selection.location != NSNotFound {
+                    if client.attributedSubstring(from: selection)?.string == draft.text {
+                        committedDraftRemaining = 0
+                    } else {
+                        resetRetypeDrafts()
+                        return
+                    }
+                } else if event.keyCode == 51 {
+                    if selection.location != NSNotFound {
+                        guard selection.location >= committedDraftRemaining else {
+                            resetRetypeDrafts()
+                            return
+                        }
+                        let range = NSRange(
+                            location: selection.location - committedDraftRemaining, length: committedDraftRemaining
+                        )
+                        if let before = client.attributedSubstring(from: range)?.string,
+                           before != String(draft.text.prefix(committedDraftRemaining)) {
+                            resetRetypeDrafts()
+                            return
+                        }
+                    }
+                    committedDraftRemaining -= 1
+                } else {
+                    resetRetypeDrafts()
+                    return
+                }
+                pendingMultiRetype?.cancel()
+                pendingMultiRetype = nil
+                if committedDraftRemaining == 0 {
+                    retypeDrafts.append(draft, at: now)
+                    committedDraft = nil
+                    lastCommittedWord = committedDraftPrevText
+                }
+                return
+            }
+        }
+        if committedDraft != nil || !flags.subtracting(.shift).isEmpty || [36, 76, 115, 116, 119, 121, 123, 124, 125, 126].contains(event.keyCode) {
+            retypeDrafts = RetypeDraftBuffer()
+            committedDraft = nil
+        }
+    }
+
+    private func filteredDraft(
+        text: String, code: String, client: IMKTextInput & NSObjectProtocol
+    ) -> RetypeDraft? {
+        guard let draft = RetypeDraft(text: text, code: code),
+              !LocalPrivacyRedactor.shouldDropEvent(
+                  fields: [draft.text, draft.code, lastCommittedWord],
+                  contextHint: lastCommittedWord, bundleID: client.bundleIdentifier()
+              ) else { return nil }
+        return draft
+    }
+
+    private func trackDraftCommit(
+        text: String, code: String, prev: String, now: TimeInterval, client: IMKTextInput & NSObjectProtocol
+    ) -> Bool {
+        guard let final = filteredDraft(text: text, code: code, client: client) else {
+            retypeDrafts = RetypeDraftBuffer()
+            committedDraft = nil
+            return false
+        }
+        committedDraft = final
+        committedDraftPrevText = prev
+        committedDraftTime = now
+        committedDraftRemaining = text.count
+        let drafts = retypeDrafts.recent(at: now)
+        guard drafts.count >= 2 else { return false }
+        let bundleID = client.bundleIdentifier()
+        pendingMultiRetype?.cancel()
+        pendingMultiRetype = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: UInt64(RetypeDraftBuffer.window * 1_000_000_000))
+            } catch {
+                return
+            }
+            HostSyncClient.shared.recordMultiRetype(drafts: drafts, final: final, prevText: prev, bundleID: bundleID)
+        }
+        return true
+    }
+
     private func applyRimeKeyResult(_ result: RimeKeyResult, client: IMKTextInput & NSObjectProtocol) -> Bool {
         if let committed = result.committedText, !committed.isEmpty {
+            let visible = removingBlockedCandidate(from: committed)
+            if visible != committed {
+                resetTypingContext()
+                _ = applyRimeKeyResult(
+                    RimeKeyResult(handled: true, committedText: nil, snapshot: result.snapshot), client: client
+                )
+                if !visible.isEmpty {
+                    client.insertText(visible, replacementRange: NSRange(location: NSNotFound, length: 0))
+                }
+                return true
+            }
             client.insertText(committed, replacementRange: NSRange(location: NSNotFound, length: 0))
+            numericPunctuation.observe(committed)
             shadowBuffer = ""
 
             // Record non-sensitive commit & retype events locally and queue for VPS sync
@@ -474,20 +814,22 @@ public final class TypeFlowInputController: IMKInputController {
             let rankUsed = pendingSelectedRank
             let prevUsed = lastCommittedWord
             let now = ProcessInfo.processInfo.systemUptime
-            let capturedDrafts = drafts.filter { now - $0.time <= 15 }.map(\.code)
-            let segmentedCode = activePreeditCode
-            drafts.removeAll()
             let abandoned = (now - abandonedPreeditTime <= 4.0) ? abandonedPreeditCode : ""
 
             if LocalPrivacyRedactor.shouldDropEvent(
-                fields: [committed, codeUsed, prevUsed],
+                fields: [committed, codeUsed, prevUsed, top1Used],
                 contextHint: prevUsed,
                 bundleID: bundleID
             ) {
                 lastCommittedWord = ""
                 abandonedPreeditCode = ""
+                clearRecentTrimCommit()
+                resetRetypeDrafts()
             } else {
                 flushPendingTrimCommit(bundleID: bundleID)
+                let multiRetype = trackDraftCommit(
+                    text: committed, code: activePreeditCode, prev: prevUsed, now: now, client: client
+                )
                 lastCommittedWord = committed
                 if committed.count >= 2 && committed.count <= 4 && !codeUsed.isEmpty {
                     recentCommitText = committed
@@ -499,7 +841,7 @@ public final class TypeFlowInputController: IMKInputController {
                     clearRecentTrimCommit()
                 }
                 Task { @MainActor in
-                    if !codeUsed.isEmpty {
+                    if !multiRetype && !codeUsed.isEmpty {
                         HostSyncClient.shared.recordCommit(
                             code: codeUsed,
                             text: committed,
@@ -509,10 +851,7 @@ public final class TypeFlowInputController: IMKInputController {
                             bundleID: bundleID
                         )
                     }
-                    if capturedDrafts.count > 1 || (codeUsed.count >= 12 && !capturedDrafts.isEmpty) {
-                        HostSyncClient.shared.recordMultiRetype(drafts: capturedDrafts, segmentedCode: segmentedCode,
-                                                              text: committed, bundleID: bundleID)
-                    } else if !abandoned.isEmpty && !codeUsed.isEmpty && abandoned != codeUsed {
+                    if !multiRetype && !abandoned.isEmpty && !codeUsed.isEmpty && abandoned != codeUsed {
                         HostSyncClient.shared.recordRetype(
                             abandonedCode: abandoned,
                             finalCode: codeUsed,
@@ -537,6 +876,7 @@ public final class TypeFlowInputController: IMKInputController {
             InputModeStatusBar.shared.update(isAsciiMode: asciiNow)
         }
         if snap.isComposing {
+            numericPunctuation.observe(nil)
             let preeditOrPageChanged = (snap.preedit != activePreeditCode) || (snap.pageNo != lastRimeSnapshot.pageNo) || !wasComposingInRime
             wasComposingInRime = true
             let displayPreedit = snap.preedit.isEmpty ? snap.commitTextPreview : snap.preedit
@@ -551,7 +891,8 @@ public final class TypeFlowInputController: IMKInputController {
             )
             currentDisplayedCandidates = reranked.items
             currentRerankedIndexMap = reranked.indexMap
-            if snap.pageNo == 0, let value = OfflineTools.calendar(snap.preedit.replacingOccurrences(of: " ", with: "")) {
+            if snap.pageNo == 0, let value = OfflineTools.calendar(snap.preedit.replacingOccurrences(of: " ", with: "")),
+               !LocalCandidateReranker.shared.isBlocked(code: snap.preedit, text: value) {
                 currentDisplayedCandidates.insert(RimeCandidateItem(id: -1, text: value, comment: ""), at: 0)
                 currentRerankedIndexMap.insert(-1, at: 0)
             }
@@ -578,7 +919,7 @@ public final class TypeFlowInputController: IMKInputController {
                     guard !LocalPrivacyRedactor.shouldDropEvent(fields: [code], bundleID: client.bundleIdentifier()) else {
                         throw LLMError.sensitiveInput
                     }
-                    return try await LLMClient.shared.streamTransform(input: code, action: .convert, config: cfg) { _ in }
+                    return try await LLMClient.shared.streamTransform(input: code, action: .convert, config: cfg, bundleID: client.bundleIdentifier()) { _ in }
                 }
                 preview = (code, cfg, task)
             }
@@ -586,26 +927,25 @@ public final class TypeFlowInputController: IMKInputController {
         }
 
         if wasComposingInRime {
-            wasComposingInRime = false
-            activePreeditCode = ""
-            activeOriginalTop1 = ""
-            currentRerankedIndexMap = []
-            currentDisplayedCandidates = []
-            currentHighlightedDisplayIndex = 0
-            lastRimeSnapshot = .empty
-            if result.committedText == nil {
-                client.setMarkedText(
-                    "",
-                    selectionRange: NSRange(location: 0, length: 0),
-                    replacementRange: NSRange(location: NSNotFound, length: 0)
-                )
-            }
-            Task { @MainActor in
-                FloatingCandidatePanel.shared.hide()
-            }
+            clearCompositionUI(client: client, clearMarkedText: result.committedText == nil)
         }
 
         return result.handled
+    }
+
+    private func removingBlockedCandidate(from text: String) -> String {
+        let reranker = LocalCandidateReranker.shared
+        if reranker.isBlocked(code: activePreeditCode, text: text) {
+            return ""
+        }
+        for item in lastRimeSnapshot.candidates where text.hasPrefix(item.text)
+            && reranker.isBlocked(code: activePreeditCode, text: item.text) {
+            let suffix = text.dropFirst(item.text.count)
+            if suffix.unicodeScalars.allSatisfy(CharacterSet.punctuationCharacters.contains) {
+                return String(suffix)
+            }
+        }
+        return text
     }
 
     private func clearRecentTrimCommit() {
@@ -652,8 +992,15 @@ public final class TypeFlowInputController: IMKInputController {
         Task { @MainActor [weak self, weak client] in
             let hud = FloatingCandidatePanel.shared
             hud.model.onSelectCandidate = { displayIdx in
-                guard let self, let client, self.rimeSessionID != 0 else { return }
-                let origIdx = (displayIdx >= 0 && displayIdx < idxMap.count) ? idxMap[displayIdx] : displayIdx
+                guard let self, let client, self.rimeSessionID != 0, self.wasComposingInRime,
+                      self.lastRimeSnapshot == snap, self.currentRerankedIndexMap == idxMap,
+                      idxMap.indices.contains(displayIdx)
+                else { return }
+                if LocalCandidateReranker.shared.isBlocked(code: snap.preedit, text: displayItems[displayIdx].text) {
+                    self.refreshFilteredCandidates(client: client)
+                    return
+                }
+                let origIdx = idxMap[displayIdx]
                 if origIdx == -1, displayItems.indices.contains(displayIdx) {
                     self.flushRimeCompositionIfNeeded(client: client, commit: false)
                     client.insertText(displayItems[displayIdx].text, replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -690,19 +1037,12 @@ public final class TypeFlowInputController: IMKInputController {
                 leftShiftDownAlone = true
             } else if flags.isEmpty && leftShiftDownAlone {
                 leftShiftDownAlone = false
+                resetTypingContext()
+                capitalizedWord.reset()
                 rimeSessionID = RimeEngine.shared.ensureSession(rimeSessionID)
                 if rimeSessionID != 0 {
                     if wasComposingInRime {
-                        let snap = RimeEngine.shared.snapshot(sessionID: rimeSessionID)
-                        let rawCode = snap.preedit.replacingOccurrences(of: " ", with: "")
-                        RimeEngine.shared.clearComposition(sessionID: rimeSessionID)
-                        wasComposingInRime = false
-                        if !rawCode.isEmpty {
-                            client.insertText(rawCode, replacementRange: NSRange(location: NSNotFound, length: 0))
-                        } else {
-                            client.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
-                        }
-                        Task { @MainActor in FloatingCandidatePanel.shared.hide() }
+                        commitRawComposition(rawCompositionCode(), client: client)
                     }
                     let currentAscii = RimeEngine.shared.isAsciiMode(sessionID: rimeSessionID)
                     let newAscii = !currentAscii
@@ -724,11 +1064,10 @@ public final class TypeFlowInputController: IMKInputController {
             return false
         }
 
-        guard config.enableDoubleTapRightShift else { return false }
-
         // KeyCode 60 is Right Shift on macOS
         if event.keyCode == 60 {
             leftShiftDownAlone = false
+            guard config.enableDoubleTapRightShift else { return false }
             if flags == [.shift] {
                 rightShiftDownAlone = true
             } else if flags.isEmpty && rightShiftDownAlone {
@@ -736,6 +1075,8 @@ public final class TypeFlowInputController: IMKInputController {
                 let now = ProcessInfo.processInfo.systemUptime
                 if now - lastRightShiftTapTime <= doubleTapThreshold {
                     lastRightShiftTapTime = 0
+                    resetTypingContext()
+                    capitalizedWord.reset()
                     triggerTransform(action: .convert, client: client)
                 } else {
                     lastRightShiftTapTime = now
@@ -833,8 +1174,10 @@ public final class TypeFlowInputController: IMKInputController {
     // MARK: - Grabbing & Transforming
 
     private func triggerTransform(action: TransformAction, client: IMKTextInput & NSObjectProtocol) {
+        let trigger = ProcessInfo.processInfo.systemUptime
+        let bundleID = client.bundleIdentifier()
         inFlightTask?.cancel()
-        activeSession = nil
+        finishFeedback()
 
         guard !LocalPrivacyRedactor.shouldDropEvent(fields: [], bundleID: client.bundleIdentifier()) else { return }
 
@@ -888,7 +1231,7 @@ public final class TypeFlowInputController: IMKInputController {
                     result = try await LLMClient.shared.streamTransform(
                         input: segment.text,
                         action: action,
-                        config: config
+                        config: config, bundleID: bundleID, trigger: trigger
                     ) { partials in
                         let primary = partials.first ?? ""
                         Task { @MainActor in
@@ -903,10 +1246,11 @@ public final class TypeFlowInputController: IMKInputController {
                 }
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard !Task.isCancelled, self.lastClient === client else { return }
                     self.applyTransformResult(
                         result,
                         action: action,
-                        segment: segment,
+                        segment: segment, config: config, bundleID: bundleID,
                         cursorRect: rect,
                         client: client
                     )
@@ -1022,7 +1366,7 @@ public final class TypeFlowInputController: IMKInputController {
     private func applyTransformResult(
         _ result: LLMStreamResult,
         action: TransformAction,
-        segment: GrabbedSegment,
+        segment: GrabbedSegment, config: TypeFlowConfig, bundleID: String?,
         cursorRect: NSRect,
         client: IMKTextInput & NSObjectProtocol
     ) {
@@ -1048,7 +1392,8 @@ public final class TypeFlowInputController: IMKInputController {
             currentUTF16Length: (primary as NSString).length,
             currentCharCount: primary.count,
             cursorRect: cursorRect,
-            latencyMs: result.totalMs
+            result: result, config: config, bundleID: bundleID,
+            committedAt: ProcessInfo.processInfo.systemUptime, latencyMs: result.totalMs
         )
         activeSession = session
 
@@ -1072,7 +1417,10 @@ public final class TypeFlowInputController: IMKInputController {
             ),
             near: cursorRect,
             autoHideAfter: hideAfter
-        )
+        ) { [weak self] in
+            guard self?.activeSession?.id == session.id else { return }
+            self?.finishFeedback()
+        }
     }
 
     private func switchCandidate(to index: Int, client: IMKTextInput & NSObjectProtocol) {
@@ -1098,6 +1446,7 @@ public final class TypeFlowInputController: IMKInputController {
 
         let hideAfter = ConfigStore.shared.config.candidateAutoHideSeconds
         Task { @MainActor in
+            guard self.activeSession?.id == session.id, self.activeSession?.selectedIndex == index else { return }
             FloatingCandidatePanel.shared.show(
                 state: .ready(
                     action: session.action,
@@ -1107,7 +1456,10 @@ public final class TypeFlowInputController: IMKInputController {
                 ),
                 near: session.cursorRect,
                 autoHideAfter: hideAfter
-            )
+            ) { [weak self] in
+                guard self?.activeSession?.id == session.id else { return }
+                self?.finishFeedback()
+            }
         }
     }
 
@@ -1120,11 +1472,23 @@ public final class TypeFlowInputController: IMKInputController {
             newText: session.originalText
         )
         shadowBuffer = session.originalText
+        finishFeedback(reverted: true)
         dismissActiveSession()
     }
 
-    private func dismissActiveSession() {
+    private func finishFeedback(reverted: Bool = false) {
+        guard let session = activeSession else { return }
         activeSession = nil
+        guard session.result.requestID != nil else { return }
+        Task { @MainActor in
+            await HostSyncClient.shared.sendFeedback(result: session.result, original: session.originalText,
+                index: session.selectedIndex, reverted: reverted,
+                committedAt: session.committedAt, bundleID: session.bundleID, config: session.config)
+        }
+    }
+
+    private func dismissActiveSession() {
+        finishFeedback()
         Task { @MainActor in
             FloatingCandidatePanel.shared.hide()
         }
@@ -1231,21 +1595,26 @@ public final class TypeFlowInputController: IMKInputController {
 
         menu.addItem(.separator())
 
-        let header = NSMenuItem(title: "当前模型：\(config.activeProfile.name)", action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        menu.addItem(header)
+        if config.useHostServer {
+            MainActor.assumeIsolated { menu.addItem(HostProfileMenu.shared.item()) }
+        } else {
+            let header = NSMenuItem(title: "当前模型：\(config.activeProfile.name)", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
 
-        let profilesMenu = NSMenu(title: "切换模型")
-        for profile in config.profiles {
-            let item = NSMenuItem(title: profile.name, action: #selector(selectProfileFromMenu(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = profile.id
-            item.state = (profile.id == config.activeProfileID) ? .on : .off
-            profilesMenu.addItem(item)
+            let profilesMenu = NSMenu(title: "切换模型")
+            for profile in config.profiles {
+                let item = NSMenuItem(title: profile.name, action: #selector(selectProfileFromMenu(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = profile.id
+                item.state = (profile.id == config.activeProfileID) ? .on : .off
+                profilesMenu.addItem(item)
+            }
+            let switchItem = NSMenuItem(title: "切换模型配置", action: nil, keyEquivalent: "")
+            switchItem.submenu = profilesMenu
+            menu.addItem(switchItem)
+
         }
-        let switchItem = NSMenuItem(title: "切换模型配置", action: nil, keyEquivalent: "")
-        switchItem.submenu = profilesMenu
-        menu.addItem(switchItem)
 
         menu.addItem(.separator())
 
@@ -1257,6 +1626,11 @@ public final class TypeFlowInputController: IMKInputController {
         periodItem.target = self
         periodItem.state = config.suppressTrailingPeriod ? .on : .off
         menu.addItem(periodItem)
+
+        let punctuationItem = NSMenuItem(title: "程序员标点模式", action: #selector(toggleProgrammerPunctuation(_:)), keyEquivalent: "")
+        punctuationItem.target = self
+        punctuationItem.state = config.enableProgrammerPunctuation ? .on : .off
+        menu.addItem(punctuationItem)
 
         let prefsItem = NSMenuItem(title: "偏好设置与测试台…", action: #selector(openPreferences(_:)), keyEquivalent: ",")
         prefsItem.target = self
@@ -1273,6 +1647,11 @@ public final class TypeFlowInputController: IMKInputController {
 
     @objc private func toggleSuppressPeriod(_ sender: NSMenuItem) {
         ConfigStore.shared.config.suppressTrailingPeriod.toggle()
+    }
+
+    @objc private func toggleProgrammerPunctuation(_ sender: NSMenuItem) {
+        ConfigStore.shared.config.enableProgrammerPunctuation.toggle()
+        sender.state = ConfigStore.shared.config.enableProgrammerPunctuation ? .on : .off
     }
 
     @objc private func syncLexiconFromMenu(_ sender: Any?) {

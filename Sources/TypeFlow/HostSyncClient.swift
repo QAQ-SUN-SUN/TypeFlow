@@ -44,7 +44,7 @@ public final class HostSyncClient: ObservableObject {
 
     private let session: URLSession
     private let versionDefaultsKey = "com.local.inputmethod.TypeFlow.lexiconVersion.v1"
-    private let learningVersionKey = "com.local.inputmethod.TypeFlow.learningVersion.v1"
+    private let learningVersionKey = "com.local.inputmethod.TypeFlow.learningVersion.v2"
     private var backgroundTask: Task<Void, Never>?
     private var idleRedeployTask: Task<Void, Never>?
     private var pendingEvents = LearningEventQueue<[String: Any]>(capacity: 200)
@@ -121,11 +121,6 @@ public final class HostSyncClient: ObservableObject {
         enqueueLearningEvent(ev)
     }
 
-    public func recordMultiRetype(drafts: [String], segmentedCode: String, text: String, bundleID: String?) {
-        guard !LocalPrivacyRedactor.shouldDropEvent(fields: drafts + [segmentedCode, text], bundleID: bundleID) else { return }
-        enqueueLearningEvent(["type": "multi_retype", "drafts": drafts, "final_code": segmentedCode, "final_text": text])
-    }
-
     public func recordAIFix(
         rawCode: String,
         rejected: String,
@@ -150,14 +145,15 @@ public final class HostSyncClient: ObservableObject {
         enqueueLearningEvent(ev)
     }
 
-    /// Captures "commit multi-char word then Backspace-trim suffix" (e.g., 词语 -> delete 语 -> 词).
+    /// Records a character kept by the bracket shortcut or by trimming a committed word.
     public func recordTrimCommit(
         originalCode: String,
         originalText: String,
         keptText: String,
         deletedCount: Int,
         prevText: String,
-        bundleID: String?
+        bundleID: String?,
+        keepLast: Bool = false
     ) {
         if LocalPrivacyRedactor.shouldDropEvent(
             fields: [originalCode, originalText, keptText, prevText],
@@ -166,7 +162,9 @@ public final class HostSyncClient: ObservableObject {
         ) {
             return
         }
-        if let keptCode = Self.inferPrefixPinyin(fullCode: originalCode, totalChars: originalText.count, keptChars: keptText.count) {
+        if let keptCode = Self.inferTrimmedPinyin(
+            fullCode: originalCode, totalChars: originalText.count, keptChars: keptText.count, keepLast: keepLast
+        ) {
             LocalCandidateReranker.shared.recordLocalCommit(
                 code: keptCode,
                 text: keptText,
@@ -181,9 +179,41 @@ public final class HostSyncClient: ObservableObject {
             "original_code": originalCode,
             "original_text": originalText,
             "kept_text": keptText,
-            "deleted_count": deletedCount
+            "deleted_count": deletedCount,
+            "edge": keepLast ? "last" : "first",
+            "prev_text": prevText
         ]
         enqueueLearningEvent(ev)
+    }
+
+    func recordMultiRetype(drafts: [RetypeDraft], final: RetypeDraft, prevText: String, bundleID: String?) {
+        let fields = [final.text, final.code, prevText] + drafts.flatMap { [$0.text, $0.code] }
+        guard drafts.count >= 2,
+              !LocalPrivacyRedactor.shouldDropEvent(fields: fields, contextHint: prevText, bundleID: bundleID) else {
+            return
+        }
+        enqueueLearningEvent([
+            "type": "multi_retype",
+            "ts": Int(Date().timeIntervalSince1970),
+            "prev_text": prevText,
+            "drafts": drafts.map { ["text": $0.text, "code": $0.code] },
+            "final_text": final.text,
+            "final_code": final.code
+        ])
+    }
+
+    func syncLocalDeletion() async {
+        entries.removeAll { LocalCandidateReranker.shared.isBlocked(code: $0.pinyin, text: $0.term) }
+        let dictionaryChanged = try? await Task.detached(priority: .utility) {
+            try RimeEngine.shared.removeDeletedUserDictionaryEntries()
+        }.value
+        if dictionaryChanged == true {
+            scheduleIdleRedeploy()
+        }
+        let config = ConfigStore.shared.config
+        if config.enableAutoLexiconSync {
+            await syncNow(config: config, silent: true)
+        }
     }
 
     private static let pinyinInitials: [String] = ["zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x", "r", "z", "c", "s", "y", "w"]
@@ -193,8 +223,12 @@ public final class HostSyncClient: ObservableObject {
         "ia", "iao", "ian", "iang", "iong", "ua", "uo", "uai", "uan", "uang", "van"
     ]
 
-    private static func inferPrefixPinyin(fullCode: String, totalChars: Int, keptChars: Int) -> String? {
+    private static func inferTrimmedPinyin(fullCode: String, totalChars: Int, keptChars: Int, keepLast: Bool) -> String? {
         guard totalChars > keptChars, keptChars > 0 else { return nil }
+        let tokens = fullCode.lowercased().split { $0 == " " || $0 == "'" }.map(String.init)
+        if tokens.count == totalChars && tokens.allSatisfy(isValidSyllable) {
+            return keepLast ? tokens.suffix(keptChars).joined() : tokens.prefix(keptChars).joined()
+        }
         let clean = fullCode.lowercased().filter { $0 >= "a" && $0 <= "z" }
         guard !clean.isEmpty else { return nil }
 
@@ -221,7 +255,7 @@ public final class HostSyncClient: ObservableObject {
             }
         }
         guard syllables.count == totalChars else { return nil }
-        return syllables.prefix(keptChars).joined()
+        return keepLast ? syllables.suffix(keptChars).joined() : syllables.prefix(keptChars).joined()
     }
 
     private static func isValidSyllable(_ s: String) -> Bool {
@@ -246,7 +280,9 @@ public final class HostSyncClient: ObservableObject {
     }
 
     public func flushLearningEvents(config: TypeFlowConfig) async {
-        guard !flushInFlight, pendingEvents.count > 0,
+        let reranker = LocalCandidateReranker.shared
+        let deletions = reranker.pendingTermDeletions()
+        guard !flushInFlight, pendingEvents.count > 0 || !deletions.isEmpty,
               config.enableAutoLexiconSync,
               let base = normalizedBaseURL(from: config.hostServerURL) else {
             return
@@ -255,19 +291,39 @@ public final class HostSyncClient: ObservableObject {
         flushInFlight = true
         defer { flushInFlight = false }
         let batch = pendingEvents.snapshot()
+        let deleteEvents: [[String: Any]] = deletions.map { term, timestamp in
+            ["type": "delete_entry", "text": term, "ts": timestamp]
+        }
 
         let url = base.appendingPathComponent("v1/learning/events")
         var req = authorizedRequest(url: url, method: "POST", token: config.hostAccessToken)
         let payload: [String: Any] = [
             "device_id": "macos-\(Host.current().localizedName ?? "mac")",
-            "events": batch.events
+            "events": deleteEvents + batch.events
         ]
         do {
             req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-            let (_, response) = try await session.data(for: req)
+            let (data, response) = try await session.data(for: req)
             if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
                 pendingEvents.acknowledge(through: batch.lastID)
                 nextAutomaticFlush = 0
+                if !deletions.isEmpty, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    if json["supports_delete_entry"] as? Bool == true {
+                        reranker.acknowledgeDeletions(deletions)
+                    } else if json["ok"] as? Bool == true {
+                        // Earlier hosts expose deletion as an authenticated item endpoint.
+                        for (term, timestamp) in deletions {
+                            var parts = URLComponents(url: base.appendingPathComponent("v1/learning/item"), resolvingAgainstBaseURL: false)
+                            parts?.queryItems = [URLQueryItem(name: "text", value: term)]
+                            guard let url = parts?.url else { continue }
+                            let request = authorizedRequest(url: url, method: "DELETE", token: config.hostAccessToken)
+                            let (_, reply) = try await session.data(for: request)
+                            if (reply as? HTTPURLResponse)?.statusCode == 200 {
+                                reranker.acknowledgeDeletions([term: timestamp])
+                            }
+                        }
+                    }
+                }
             }
         } catch {
             // Offline: the ring retains the newest events for the next scheduled flush.
@@ -298,6 +354,7 @@ public final class HostSyncClient: ObservableObject {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             while !Task.isCancelled {
                 let config = ConfigStore.shared.config
+                if config.useHostServer { try? await self?.fetchHostProfiles(config: config) }
                 if config.enableAutoLexiconSync && !config.hostServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     await self?.syncNow(config: config, silent: true)
                 }
@@ -382,24 +439,72 @@ public final class HostSyncClient: ObservableObject {
         let remoteVer = json["version"] as? Int ?? learningVersion
         let unigrams = json["unigram_boost"] as? [String: [[Any]]] ?? [:]
         let bigrams = json["context_bigrams"] as? [String: [[Any]]] ?? [:]
+        let tombstones = (json["tombstones"] as? [[String: Any]])?.reduce(into: [String: Int]()) { result, item in
+            if let id = item["id"] as? String, let deletedAt = item["deleted_at"] as? Int {
+                result[id] = max(result[id] ?? 0, deletedAt)
+            }
+        }
         LocalCandidateReranker.shared.applySyncedBundle(
             version: remoteVer,
             unigramBoost: unigrams,
-            contextBigrams: bigrams
+            contextBigrams: bigrams,
+            tombstones: tombstones, legacyDeletedIDs: json["deleted_ids"] as? [String]
         )
 
         let dictYAML = json["rime_user_dict_yaml"] as? String
         let typoYAML = json["rime_typo_custom_yaml"] as? String
         if (dictYAML != nil || typoYAML != nil) && (remoteVer > learningVersion || remoteVer == 0) {
-            try? await Task.detached(priority: .utility) {
-                try RimeEngine.shared.writeUserLearningFiles(userDictYAML: dictYAML, typoPatchYAML: typoYAML)
-            }.value
+            do {
+                try await Task.detached(priority: .utility) {
+                    try RimeEngine.shared.writeUserLearningFiles(userDictYAML: dictYAML, typoPatchYAML: typoYAML)
+                }.value
+            } catch {
+                return false
+            }
             scheduleIdleRedeploy()
         }
 
         learningVersion = remoteVer
         UserDefaults.standard.set(remoteVer, forKey: learningVersionKey)
         return true
+    }
+
+    public func fetchHostProfiles(config: TypeFlowConfig) async throws {
+        guard let base = normalizedBaseURL(from: config.hostServerURL) else { throw HostSyncError.invalidHostURL }
+        let request = authorizedRequest(url: base.appendingPathComponent("v1/profiles"), method: "GET", token: config.hostAccessToken)
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw HostSyncError.httpError((response as? HTTPURLResponse)?.statusCode ?? 0, "")
+        }
+        let profiles = try JSONDecoder().decode(HostProfileList.self, from: data).profiles.filter { !$0.id.isEmpty && $0.configured }
+        let store = ConfigStore.shared
+        guard store.config.hostServerURL == config.hostServerURL, store.config.hostAccessToken == config.hostAccessToken else { return }
+        store.config.cachedHostProfiles = profiles
+        if !profiles.contains(where: { $0.id == store.config.hostProfileID }) { store.config.hostProfileID = "" }
+    }
+
+    func sendFeedback(result: LLMStreamResult, original: String, index: Int,
+                      reverted: Bool, committedAt: TimeInterval, bundleID: String?, config: TypeFlowConfig) async {
+        let candidates = result.candidates
+        guard let id = result.requestID, !id.isEmpty, let clock = result.timing,
+              candidates.indices.contains(index), let first = candidates.first,
+              !LocalPrivacyRedactor.shouldDropEvent(fields: [original] + candidates, contextHint: original, bundleID: bundleID),
+              let base = normalizedBaseURL(from: config.hostServerURL) else { return }
+        let accepted = reverted ? original : candidates[index]
+        let current = ConfigStore.shared.config
+        if !reverted && index > 0 && config.enableAutoLexiconSync && current.enableAutoLexiconSync &&
+            current.hostServerURL == config.hostServerURL && current.hostAccessToken == config.hostAccessToken {
+            recordAIFix(rawCode: original, rejected: first, accepted: accepted, bundleID: bundleID)
+        }
+        let body: [String: Any] = [
+            "request_id": id, "outcome": reverted ? "reverted" : (index == 0 ? "accepted_first" : "accepted_other"),
+            "selected_index": index, "original": original, "accepted": accepted,
+            "rejected": reverted ? candidates[index] : (index == 0 ? "" : first),
+            "timing": clock.payload(committedAt: committedAt)
+        ]
+        var request = authorizedRequest(url: base.appendingPathComponent("v1/feedback"), method: "POST", token: config.hostAccessToken)
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        _ = try? await session.data(for: request)
     }
 
     public func fetchEntries(config: TypeFlowConfig) async throws {
@@ -417,7 +522,9 @@ public final class HostSyncClient: ObservableObject {
             throw HostSyncError.httpError(http.statusCode, body)
         }
         let decoded = try JSONDecoder().decode(LexiconEntriesResponse.self, from: data)
-        self.entries = decoded.entries
+        self.entries = decoded.entries.filter {
+            !LocalCandidateReranker.shared.isBlocked(code: $0.pinyin, text: $0.term)
+        }
         self.lexiconVersion = decoded.version
     }
 

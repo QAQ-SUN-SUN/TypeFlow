@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 /// Displays a crisp, template-rendered CN/EN badge in the macOS menu bar
 /// while TypeFlow is the active input source, with quick access to mode toggle
@@ -10,13 +11,22 @@ public final class InputModeStatusBar {
     private var statusItem: NSStatusItem?
     private var hideTask: Task<Void, Never>?
     private var currentIsAscii: Bool = false
+    private var configObservation: AnyCancellable?
 
     public var onToggleMode: (() -> Void)?
     public var onOpenPreferences: (() -> Void)?
     public var onSyncLexicon: (() -> Void)?
     public var onRedeployRime: (() -> Void)?
 
-    private init() {}
+    private init() {
+        configObservation = ConfigStore.shared.$config
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, let item = self.statusItem else { return }
+                self.rebuildMenu(for: item, isAsciiMode: self.currentIsAscii)
+            }
+    }
 
     public func show(isAsciiMode: Bool) {
         hideTask?.cancel()
@@ -69,6 +79,11 @@ public final class InputModeStatusBar {
         prefsItem.target = self
         menu.addItem(prefsItem)
 
+        let punctuationItem = NSMenuItem(title: "程序员标点模式", action: #selector(handleToggleProgrammerPunctuation(_:)), keyEquivalent: "")
+        punctuationItem.target = self
+        punctuationItem.state = ConfigStore.shared.config.enableProgrammerPunctuation ? .on : .off
+        menu.addItem(punctuationItem)
+
         menu.addItem(.separator())
 
         let syncItem = NSMenuItem(title: "立即同步跨端词库", action: #selector(handleSync(_:)), keyEquivalent: "")
@@ -79,11 +94,16 @@ public final class InputModeStatusBar {
         redeployItem.target = self
         menu.addItem(redeployItem)
 
+        if ConfigStore.shared.config.useHostServer { menu.addItem(HostProfileMenu.shared.item()) }
         item.menu = menu
     }
 
     @objc private func handleToggle(_ sender: Any?) {
         onToggleMode?()
+    }
+
+    @objc private func handleToggleProgrammerPunctuation(_ sender: Any?) {
+        ConfigStore.shared.config.enableProgrammerPunctuation.toggle()
     }
 
     @objc private func handleOpenPrefs(_ sender: Any?) {
@@ -141,5 +161,30 @@ public final class InputModeStatusBar {
         }
         image.isTemplate = true
         return image
+    }
+}
+
+@MainActor
+final class HostProfileMenu: NSObject {
+    static let shared = HostProfileMenu()
+
+    func item() -> NSMenuItem {
+        let config = ConfigStore.shared.config
+        let root = NSMenuItem(title: "当前主机模型", action: nil, keyEquivalent: "")
+        let menu = NSMenu()
+        let choices = [("", "跟随主机默认")] + config.cachedHostProfiles.map { ($0.id, $0.name) }
+        for (id, name) in choices {
+            let option = NSMenuItem(title: name, action: #selector(selectProfile(_:)), keyEquivalent: "")
+            option.target = self
+            option.representedObject = id
+            option.state = config.hostProfileID == id ? .on : .off
+            menu.addItem(option)
+        }
+        root.submenu = menu
+        return root
+    }
+
+    @objc private func selectProfile(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? String { ConfigStore.shared.config.hostProfileID = id }
     }
 }

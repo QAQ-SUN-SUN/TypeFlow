@@ -71,6 +71,9 @@ private struct PreferencesRootView: View {
                     Label("本地引擎与同步", systemImage: "arrow.triangle.2.circlepath.circle")
                 }
 
+            HostLatencyDiagnosticsView(store: store)
+                .tabItem { Label("延迟诊断", systemImage: "waveform.path.ecg") }
+
             ModelsTabView(store: store)
                 .tabItem {
                     Label("模型与接口", systemImage: "cpu")
@@ -491,7 +494,7 @@ private struct PlaygroundTabView: View {
 }
 
 private struct LocalSyncTabView: View {
-    @AppStorage("typeflow.programmerPunctuation") private var programmerPunctuation = false
+    @State private var profileStatus = ""
     @AppStorage("typeflow.strictPinyin") private var strictPinyin = false
     @AppStorage("typeflow.aiPreview") private var aiPreview = false
     @ObservedObject var store: ConfigStore
@@ -507,7 +510,8 @@ private struct LocalSyncTabView: View {
                 GroupBox("本地 Rime 极速内核（<10ms 离线全拼 · 中英混输）") {
                     VStack(alignment: .leading, spacing: 8) {
                         Toggle("启用本地 Rime 全拼引擎（雾凇词库 + 错拼容错）", isOn: $store.config.enableLocalRime)
-                        Toggle("程序员半角标点", isOn: $programmerPunctuation)
+                        Toggle("程序员标点模式", isOn: $store.config.enableProgrammerPunctuation)
+                        Toggle("允许 Shift + 空格切换全角", isOn: $store.config.enableShiftSpaceFullShape)
                         Toggle("严格拼音（关闭模糊音与倒置容错）", isOn: $strictPinyin)
                             .onChange(of: strictPinyin) { _ in Task { @MainActor in HostSyncClient.shared.scheduleIdleRedeploy() } }
                         Toggle("停打后预先发送长拼音到 AI 主机", isOn: $aiPreview)
@@ -553,6 +557,25 @@ private struct LocalSyncTabView: View {
                             SecureField("可选：与主机 access_token 一致", text: $store.config.hostAccessToken)
                                 .textFieldStyle(.roundedBorder)
                         }
+
+                        Picker("当前主机模型", selection: $store.config.hostProfileID) {
+                            Text("跟随主机默认").tag("")
+                            ForEach(store.config.cachedHostProfiles) { profile in
+                                Text(profile.name).tag(profile.id)
+                            }
+                        }
+                        HStack {
+                            Button("同步主机模型") {
+                                Task {
+                                    do {
+                                        try await syncClient.fetchHostProfiles(config: store.config)
+                                        profileStatus = "已同步 \(store.config.cachedHostProfiles.count) 个可用模型"
+                                    } catch { profileStatus = error.localizedDescription }
+                                }
+                            }
+                            Text(profileStatus).font(.caption)
+                        }
+                        Toggle("主机转换时保留口语表达", isOn: $store.config.preserveColloquial)
 
                         HStack {
                             Button(syncClient.isSyncing ? "同步中…" : "立即同步词库") {

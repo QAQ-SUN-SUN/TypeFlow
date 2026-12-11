@@ -116,6 +116,17 @@ public enum HotkeyOption: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+public struct HostProfile: Codable, Identifiable, Equatable {
+    public let id: String
+    public let name: String
+    public let model: String
+    public let configured: Bool
+}
+
+struct HostProfileList: Decodable {
+    let profiles: [HostProfile]
+}
+
 public struct TypeFlowConfig: Codable, Equatable {
     public var profiles: [ModelProfile]
     public var activeProfileID: UUID
@@ -129,11 +140,15 @@ public struct TypeFlowConfig: Codable, Equatable {
 
     // Stage 2: Local Rime engine + App-Aware Auto-ASCII + Host Sync
     public var enableLocalRime: Bool
+    public var enableProgrammerPunctuation: Bool
+    public var enableShiftSpaceFullShape: Bool
     public var enableAutoAsciiForDevApps: Bool
     public var asciiAppBundleIDs: [String]
     public var useHostServer: Bool
     public var hostServerURL: String
     public var hostAccessToken: String
+    public var cachedHostProfiles: [HostProfile] = []
+    public var preserveColloquial = true
     public var hostProfileID: String
     public var enableAutoLexiconSync: Bool
 
@@ -216,7 +231,9 @@ public struct TypeFlowConfig: Codable, Equatable {
         hostServerURL: String = "http://127.0.0.1:8765",
         hostAccessToken: String = "",
         hostProfileID: String = "",
-        enableAutoLexiconSync: Bool = true
+        enableAutoLexiconSync: Bool = true,
+        enableProgrammerPunctuation: Bool = false,
+        enableShiftSpaceFullShape: Bool = false
     ) {
         self.profiles = profiles
         self.activeProfileID = activeProfileID
@@ -228,6 +245,8 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.candidateAutoHideSeconds = candidateAutoHideSeconds
         self.protectedTerms = protectedTerms
         self.enableLocalRime = enableLocalRime
+        self.enableProgrammerPunctuation = enableProgrammerPunctuation
+        self.enableShiftSpaceFullShape = enableShiftSpaceFullShape
         self.enableAutoAsciiForDevApps = enableAutoAsciiForDevApps
         self.asciiAppBundleIDs = asciiAppBundleIDs
         self.useHostServer = useHostServer
@@ -250,11 +269,15 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.candidateAutoHideSeconds = try c.decodeIfPresent(Double.self, forKey: .candidateAutoHideSeconds) ?? def.candidateAutoHideSeconds
         self.protectedTerms = try c.decodeIfPresent([String].self, forKey: .protectedTerms) ?? def.protectedTerms
         self.enableLocalRime = try c.decodeIfPresent(Bool.self, forKey: .enableLocalRime) ?? def.enableLocalRime
+        self.enableProgrammerPunctuation = try c.decodeIfPresent(Bool.self, forKey: .enableProgrammerPunctuation) ?? def.enableProgrammerPunctuation
+        self.enableShiftSpaceFullShape = try c.decodeIfPresent(Bool.self, forKey: .enableShiftSpaceFullShape) ?? def.enableShiftSpaceFullShape
         self.enableAutoAsciiForDevApps = try c.decodeIfPresent(Bool.self, forKey: .enableAutoAsciiForDevApps) ?? def.enableAutoAsciiForDevApps
         self.asciiAppBundleIDs = try c.decodeIfPresent([String].self, forKey: .asciiAppBundleIDs) ?? def.asciiAppBundleIDs
         self.useHostServer = try c.decodeIfPresent(Bool.self, forKey: .useHostServer) ?? def.useHostServer
         self.hostServerURL = try c.decodeIfPresent(String.self, forKey: .hostServerURL) ?? def.hostServerURL
         self.hostAccessToken = try c.decodeIfPresent(String.self, forKey: .hostAccessToken) ?? def.hostAccessToken
+        self.cachedHostProfiles = try c.decodeIfPresent([HostProfile].self, forKey: .cachedHostProfiles) ?? []
+        self.preserveColloquial = try c.decodeIfPresent(Bool.self, forKey: .preserveColloquial) ?? true
         self.hostProfileID = try c.decodeIfPresent(String.self, forKey: .hostProfileID) ?? def.hostProfileID
         self.enableAutoLexiconSync = try c.decodeIfPresent(Bool.self, forKey: .enableAutoLexiconSync) ?? def.enableAutoLexiconSync
     }
@@ -267,14 +290,23 @@ public final class ConfigStore: ObservableObject {
 
     @Published public var config: TypeFlowConfig {
         didSet {
+            if oldValue.hostServerURL != config.hostServerURL {
+                config.cachedHostProfiles = []
+                config.hostProfileID = ""
+            }
             save()
         }
     }
 
     private init() {
         if let data = UserDefaults.standard.data(forKey: defaultsKey),
-           let decoded = try? JSONDecoder().decode(TypeFlowConfig.self, from: data),
+           var decoded = try? JSONDecoder().decode(TypeFlowConfig.self, from: data),
            !decoded.profiles.isEmpty {
+            if let legacy = UserDefaults.standard.object(forKey: "typeflow.programmerPunctuation") as? Bool,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               json["enableProgrammerPunctuation"] == nil {
+                decoded.enableProgrammerPunctuation = legacy
+            }
             self.config = decoded
         } else {
             self.config = .default

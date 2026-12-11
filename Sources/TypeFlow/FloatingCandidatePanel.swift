@@ -286,7 +286,8 @@ public final class FloatingCandidatePanel {
     public func show(
         state: CandidateHUDState,
         near cursorRect: NSRect,
-        autoHideAfter seconds: Double? = nil
+        autoHideAfter seconds: Double? = nil,
+        onAutoHide: (() -> Void)? = nil
     ) {
         autoHideTask?.cancel()
         model.state = state
@@ -321,6 +322,7 @@ public final class FloatingCandidatePanel {
                 try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
                 guard !Task.isCancelled else { return }
                 self?.hide()
+                onAutoHide?()
             }
         }
     }
