@@ -2,14 +2,32 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="TypeFlow 偏好设置与测试台"
-        Width="700"
-        Height="520"
+        Width="780"
+        Height="610"
         MinWidth="640"
         MinHeight="460"
         WindowStartupLocation="CenterScreen"
-        Background="#F6F7F9">
-    <Grid Margin="12">
-        <TabControl>
+        Background="#F4F6FA" Foreground="#182944"
+        FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="13">
+    <Window.Resources>
+        <Style TargetType="TabItem">
+            <Setter Property="Padding" Value="12,7"/>
+            <Setter Property="Margin" Value="0,0,2,0"/>
+            <Style.Triggers>
+                <Trigger Property="IsSelected" Value="True">
+                    <Setter Property="FontWeight" Value="SemiBold"/>
+                    <Setter Property="Foreground" Value="#174D80"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+    </Window.Resources>
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+        <TextBlock Text="TypeFlow 设置" FontSize="24" FontWeight="SemiBold" Margin="0,0,0,12"/>
+        <TabControl Grid.Row="1">
             <!-- Tab 1: Host & Models -->
             <TabItem Header="主机与模型">
                 <Grid Margin="12">
@@ -22,7 +40,7 @@
 
                     <Border Grid.Row="0" Background="White" CornerRadius="8" Padding="12" BorderBrush="#E2E6EC" BorderThickness="1">
                         <StackPanel>
-                            <TextBlock Text="TypeFlow 统一主机服务（所有模型调用由主机处理，客户端不存 API Key）"
+                            <TextBlock Text="主机连接"
                                        FontWeight="SemiBold" FontSize="13" Margin="0,0,0,10"/>
 
                             <Grid Margin="0,0,0,8">
@@ -31,7 +49,7 @@
                                     <ColumnDefinition Width="*"/>
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Text="主机地址：" VerticalAlignment="Center"/>
-                                <TextBox x:Name="HostUrlBox" Grid.Column="1" Padding="6,4" FontFamily="Consolas"/>
+                                <TextBox x:Name="HostUrlBox" Grid.Column="1" Padding="6,4" FontFamily="Consolas" AutomationProperties.Name="主机地址"/>
                             </Grid>
 
                             <Grid Margin="0,0,0,10">
@@ -40,18 +58,18 @@
                                     <ColumnDefinition Width="*"/>
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Text="访问令牌：" VerticalAlignment="Center"/>
-                                <TextBox x:Name="AccessTokenBox" Grid.Column="1" Padding="6,4" FontFamily="Consolas"
+                                <PasswordBox x:Name="AccessTokenBox" Grid.Column="1" Padding="6,4" AutomationProperties.Name="访问令牌"
                                          ToolTip="若主机未配置 access_token 可留空"/>
                             </Grid>
 
-                            <StackPanel Orientation="Horizontal">
-                                <Button x:Name="SaveAndSyncBtn" Content="保存并拉取主机模型列表" Padding="12,5" Click="SaveAndSyncBtn_Click"/>
-                                <TextBlock x:Name="SyncStatusText" Margin="12,0,0,0" VerticalAlignment="Center" Foreground="#4E5969" FontSize="12"/>
-                            </StackPanel>
+                            <DockPanel>
+                                <Button x:Name="SaveAndSyncBtn" Content="保存并同步模型" Padding="12,5" Click="SaveAndSyncBtn_Click"/>
+                                <TextBlock x:Name="SyncStatusText" Margin="12,0,0,0" VerticalAlignment="Center" TextWrapping="Wrap" Foreground="#4E5969" FontSize="12"/>
+                            </DockPanel>
                         </StackPanel>
                     </Border>
 
-                    <TextBlock Grid.Row="1" Text="主机预留模型接口（选择当前激活的模型）" FontWeight="SemiBold" Margin="2,14,0,6"/>
+                    <TextBlock Grid.Row="1" Text="可用模型" FontWeight="SemiBold" Margin="2,14,0,6"/>
 
                     <ListBox x:Name="ProfilesListBox"
                              Grid.Row="2"
@@ -72,6 +90,20 @@
                             </DataTemplate>
                         </ListBox.ItemTemplate>
                     </ListBox>
+                    <TextBlock Grid.Row="2" Text="暂无模型。请检查主机地址并同步模型列表。"
+                               HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False"
+                               Foreground="#536275">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding HasItems, ElementName=ProfilesListBox}" Value="False">
+                                        <Setter Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
 
                     <DockPanel Grid.Row="3" Margin="2,8,0,0">
                         <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
