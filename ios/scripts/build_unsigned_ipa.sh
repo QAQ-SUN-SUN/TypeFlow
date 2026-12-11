@@ -45,5 +45,24 @@ mkdir -p "$BUILD_DIR/Payload"
 cp -R "$APP_PATH" "$BUILD_DIR/Payload/TypeFlow.app"
 (cd "$BUILD_DIR" && zip -qry "$DIST_DIR/TypeFlow-iOS-unsigned.ipa" Payload)
 
+python3 - "$DIST_DIR/TypeFlow-iOS-unsigned.ipa" "${TYPEFLOW_RELEASE_TAG:-}" "$IOS_DIR/project.yml" <<'PY'
+import pathlib, plistlib, re, sys, zipfile
+
+archive, tag, project = sys.argv[1:]
+expected = tag.removeprefix("v") if tag else re.search(
+    r'MARKETING_VERSION:\s*"([^"]+)"', pathlib.Path(project).read_text()
+).group(1)
+with zipfile.ZipFile(archive) as ipa:
+    app = plistlib.loads(ipa.read("Payload/TypeFlow.app/Info.plist"))
+    keyboard = plistlib.loads(ipa.read("Payload/TypeFlow.app/PlugIns/TypeFlowKeyboard.appex/Info.plist"))
+for bundle in (app, keyboard):
+    assert bundle["CFBundleShortVersionString"] == expected, bundle
+    assert bundle["TypeFlowAppGroupID"] == "group.com.local.typeflow"
+ext = keyboard["NSExtension"]
+assert ext["NSExtensionPointIdentifier"] == "com.apple.keyboard-service"
+assert ext["NSExtensionPrincipalClass"] == "TypeFlowKeyboard.KeyboardViewController"
+assert ext["NSExtensionAttributes"]["RequestsOpenAccess"] is True
+PY
+
 echo ""
 echo "Done! Unsigned IPA ready at: $DIST_DIR/TypeFlow-iOS-unsigned.ipa"
