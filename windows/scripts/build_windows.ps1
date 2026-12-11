@@ -1,5 +1,6 @@
 param(
-    [switch]$SelfContained = $true
+    [switch]$SelfContained = $true,
+    [string]$ReleaseTag
 )
 
 $ErrorActionPreference = "Stop"
@@ -24,7 +25,14 @@ if ($SelfContained) {
     $PublishArgs += @("--self-contained", "false")
 }
 
+if ($ReleaseTag) {
+    if ($ReleaseTag -notmatch '^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$') {
+        throw "Invalid release tag: $ReleaseTag"
+    }
+    $PublishArgs += "-p:Version=$($Matches[1])"
+}
 & dotnet @PublishArgs
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host ""
 Write-Host "Done! Executable ready at: $(Join-Path $OutDir 'TypeFlow.exe')" -ForegroundColor Green

@@ -123,12 +123,15 @@ public sealed class UpdateManager
     public async Task<UpdateCheckResult> CheckForUpdatesAsync(
         TypeFlowConfig config,
         bool force = false,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool trustedManifestOnly = false)
     {
         var current = CurrentVersion;
 
         // 1. 优先请求 TypeFlow 主机统一更新接口（支持代理统一出口与缓存）
-        if (!string.IsNullOrWhiteSpace(config.HostUrl))
+        if (!string.IsNullOrWhiteSpace(config.HostUrl) &&
+            (!trustedManifestOnly || (Uri.TryCreate(config.HostUrl, UriKind.Absolute, out var host) &&
+                QuietAppUpdate.TrustedTransport(host))))
         {
             try
             {
@@ -207,7 +210,9 @@ public sealed class UpdateManager
                 var lower = name.ToLowerInvariant();
                 if (lower == "typeflow.exe" || (lower.EndsWith(".exe") && lower.Contains("typeflow")))
                 {
-                    exeAsset = new UpdateAssetInfo { Name = name, Url = dl, Size = size };
+                    var digest = item.TryGetProperty("digest", out var digestEl) ? digestEl.GetString() : null;
+                    exeAsset = new UpdateAssetInfo { Name = name, Url = dl, Size = size,
+                        Sha256 = digest?.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) == true ? digest[7..] : "" };
                 }
                 else if (lower.Contains("tsf") && lower.EndsWith(".zip"))
                 {
@@ -363,7 +368,7 @@ Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
         };
     }
 
-    private async Task DownloadAndVerifyAsync(string url, string destinationPath, string? expectedSha256, string hostAccessToken, CancellationToken ct)
+    internal async Task DownloadAndVerifyAsync(string url, string destinationPath, string? expectedSha256, string hostAccessToken, CancellationToken ct)
     {
         using var req = new HttpRequestMessage(HttpMethod.Get, url);
         if (!string.IsNullOrWhiteSpace(hostAccessToken) &&

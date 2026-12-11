@@ -73,6 +73,7 @@ public partial class PreferencesWindow : Window
             TermsCountText.Text = $"当前已保护 {cfg.ProtectedTerms.Count} 个词汇";
             PlayModelLabel.Text = $"当前模型：{cfg.GetActiveProfileDisplayName()}";
             AutoCheckUpdatesCheck.IsChecked = cfg.AutoCheckUpdates;
+            SilentUpdatesCheck.IsChecked = cfg.SilentAppUpdates;
             VersionStatusText.Text = $"当前版本：v{UpdateManager.CurrentVersion}";
         }
         finally
@@ -139,7 +140,11 @@ public partial class PreferencesWindow : Window
     private void AutoCheckUpdatesCheck_Changed(object sender, RoutedEventArgs e)
     {
         if (_loadingUi) return;
-        ConfigStore.Shared.Update(cfg => cfg.AutoCheckUpdates = AutoCheckUpdatesCheck.IsChecked == true);
+        ConfigStore.Shared.Update(cfg =>
+        {
+            cfg.AutoCheckUpdates = AutoCheckUpdatesCheck.IsChecked == true;
+            cfg.SilentAppUpdates = SilentUpdatesCheck.IsChecked == true;
+        });
     }
 
     private async void CheckUpdateBtn_Click(object sender, RoutedEventArgs e)

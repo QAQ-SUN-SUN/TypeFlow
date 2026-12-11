@@ -15,6 +15,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="scripts/apply_quiet_update.ps1" LogicalName="TypeFlow.QuietUpdate.ps1" />
     <InternalsVisibleTo Include="WindowsPrivacy" />
   </ItemGroup>
 </Project>

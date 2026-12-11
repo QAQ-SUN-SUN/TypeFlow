@@ -81,7 +81,9 @@ jobs:
         run: dotnet run --project Tests/WindowsPrivacy --configuration Release
       - name: Publish single-file TypeFlow.exe
         shell: pwsh
-        run: ./windows/scripts/build_windows.ps1 -SelfContained
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
+        run: ./windows/scripts/build_windows.ps1 -SelfContained -ReleaseTag $env:RELEASE_TAG
       - name: Upload Windows EXE artifact
         uses: actions/upload-artifact@v4
         with:
