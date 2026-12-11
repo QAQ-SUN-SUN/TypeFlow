@@ -71,6 +71,7 @@ public partial class App : System.Windows.Application
         });
 
         TsfIpcServer.Shared.Start();
+        LearningSyncManager.Shared.Start();
         _engine.Start();
         ShowPreferences();
         _ = SyncProfilesQuietlyAsync();
@@ -386,6 +387,7 @@ public partial class App : System.Windows.Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        LearningSyncManager.Shared.Stop();
         _updateChecks?.Cancel();
         if (_pendingUpdate is { } pending)
         {

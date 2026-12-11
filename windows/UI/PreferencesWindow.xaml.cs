@@ -56,6 +56,8 @@ public partial class PreferencesWindow : Window
             CapsLockDoubleTapCheck.IsEnabled = cfg.EnableCapsLockTrigger;
 
             int autoPauseMs = Math.Clamp(cfg.AutoPauseDelayMs, 250, 1500);
+            SyncEnabled.IsChecked = cfg.EnableAutoLexiconSync;
+            LearningEnabled.IsChecked = cfg.EnableLearning;
             DevAuto.IsChecked = cfg.DisableAutoTriggerInDevApps;
             DevAscii.IsChecked = cfg.EnableAutoAsciiForDevApps;
             DevProcesses.Text = cfg.DevProcesses;
@@ -196,6 +198,8 @@ public partial class PreferencesWindow : Window
             cfg.EnableDoubleTapRightShift = DoubleRightShiftCheck.IsChecked == true;
             cfg.EnableCapsLockTrigger = capsEnabled;
             cfg.EnableCapsLockDoubleTapAction = CapsLockDoubleTapCheck.IsChecked == true;
+            cfg.EnableAutoLexiconSync = SyncEnabled.IsChecked == true;
+            cfg.EnableLearning = LearningEnabled.IsChecked == true;
             cfg.DisableAutoTriggerInDevApps = DevAuto.IsChecked == true;
             cfg.EnableAutoAsciiForDevApps = DevAscii.IsChecked == true;
             cfg.DevProcesses = DevProcesses.Text;
@@ -206,6 +210,62 @@ public partial class PreferencesWindow : Window
             cfg.AddCjkSpacing = AddCjkSpacingCheck.IsChecked == true;
             cfg.EnableMultiCandidates = MultiCandidatesCheck.IsChecked == true;
         });
+    }
+
+    private sealed record LearningRow(string Id, string Term, string Pinyin, string Source)
+    {
+        public override string ToString() => $"[{Source}]  {Term}   {Pinyin}";
+    }
+
+    private static IEnumerable<LearningRow> Rows(System.Text.Json.JsonElement root, string key, string fallback)
+    {
+        foreach (var entry in root.GetProperty(key).EnumerateArray())
+        {
+            string Field(string name) => entry.TryGetProperty(name, out var value) ? value.ToString() : "";
+            var source = Field("source") switch
+            {
+                "pinned" => "置顶", "learned" or "auto_learned" or "ai_learned" => "自动学习",
+                "frequent" => "常用", _ => fallback
+            };
+            yield return new LearningRow(Field("id"), Field("term"), Field("pinyin"), source);
+        }
+    }
+
+    private async void ManageLearning(object sender, RoutedEventArgs e)
+    {
+        var button = (System.Windows.Controls.Button)sender;
+        var panel = (System.Windows.Controls.StackPanel)LearningStatus.Parent;
+        panel.IsEnabled = false;
+        try
+        {
+            var cfg = ConfigStore.Shared.Config.Clone();
+            var host = HostClient.Shared;
+            var term = LearnTerm.Text.Trim();
+            var code = LearnPinyin.Text.Trim();
+            switch (button.Tag as string)
+            {
+                case "add": case "pin":
+                    if (term.Length == 0 || code.Length == 0) throw new ArgumentException("请填写词条与全拼");
+                    await host.AddTerm(cfg, term, code, Equals(button.Tag, "pin"));
+                    break;
+                case "delete":
+                    if (TermsList.SelectedItem is not LearningRow row) throw new ArgumentException("请选择词条");
+                    await host.DeleteTerm(cfg, row.Id, row.Term, row.Pinyin.Replace(" ", ""));
+                    break;
+                case "forget":
+                    if (MemoryList.SelectedItem is not LearningRow memory) throw new ArgumentException("请选择记忆");
+                    await host.DeleteMemory(cfg, memory.Id);
+                    break;
+            }
+            await LearningSyncManager.Shared.SyncAsync(cfg);
+            var entries = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(await host.Entries(cfg));
+            var memories = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(await host.Memory(cfg));
+            TermsList.ItemsSource = Rows(entries, "entries", "同步").ToList();
+            MemoryList.ItemsSource = Rows(memories, "pinned", "置顶").Concat(Rows(memories, "learned", "自动学习")).ToList();
+            LearningStatus.Text = $"已同步 {DateTime.Now:T}";
+        }
+        catch (Exception ex) { LearningStatus.Text = ex.Message; }
+        finally { panel.IsEnabled = true; }
     }
 
     private void AutoPauseDelaySlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)

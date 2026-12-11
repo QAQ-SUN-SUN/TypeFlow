@@ -85,6 +85,8 @@ public sealed class TypeFlowConfig
     public bool EnableCapsLockTrigger { get; set; } = true;
     public bool EnableCapsLockDoubleTapAction { get; set; } = false;
     public bool EnableDoubleTapRightShift { get; set; } = true;
+    public bool EnableLearning { get; set; }
+    public bool EnableAutoLexiconSync { get; set; }
     public bool DisableAutoTriggerInDevApps { get; set; } = true;
     public bool EnableAutoAsciiForDevApps { get; set; } = true;
     public string DevProcesses { get; set; } = TypeFlow.Native.WindowsAppCategory.DefaultDevProcesses;
@@ -153,6 +155,8 @@ public sealed class TypeFlowConfig
         EnableCapsLockTrigger = EnableCapsLockTrigger,
         EnableCapsLockDoubleTapAction = EnableCapsLockDoubleTapAction,
         EnableDoubleTapRightShift = EnableDoubleTapRightShift,
+        EnableLearning = EnableLearning,
+        EnableAutoLexiconSync = EnableAutoLexiconSync,
         DisableAutoTriggerInDevApps = DisableAutoTriggerInDevApps,
         EnableAutoAsciiForDevApps = EnableAutoAsciiForDevApps,
         DevProcesses = DevProcesses,

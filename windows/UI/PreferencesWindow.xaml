@@ -303,6 +303,22 @@
                              Padding="10" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/>
                 </Grid>
             </TabItem>
+            <TabItem Header="词库与学习">
+                <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="16">
+                    <CheckBox x:Name="SyncEnabled" Content="后台自动同步跨端个人词库（每 5 分钟）" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                    <CheckBox x:Name="LearningEnabled" Content="允许本地学习与反馈上报" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                    <Button Content="立即同步" Click="ManageLearning" Tag="sync" HorizontalAlignment="Left" Margin="0,8"/>
+                    <TextBlock x:Name="LearningStatus" TextWrapping="Wrap"/>
+                    <TextBlock Text="词条"/><TextBox x:Name="LearnTerm"/>
+                    <TextBlock Text="全拼"/><TextBox x:Name="LearnPinyin"/>
+                    <WrapPanel Margin="0,6"><Button Content="添加并同步" Click="ManageLearning" Tag="add"/>
+                        <Button Content="添加置顶记忆" Click="ManageLearning" Tag="pin" Margin="8,0"/></WrapPanel>
+                    <TextBlock Text="跨端个人词库" FontWeight="Bold"/><ListBox x:Name="TermsList" Height="116"/>
+                    <Button Content="删除并屏蔽所选词条" Click="ManageLearning" Tag="delete" HorizontalAlignment="Left"/>
+                    <TextBlock Text="AI 个人记忆" Margin="0,10,0,0" FontWeight="Bold"/><ListBox x:Name="MemoryList" Height="116"/>
+                    <Button Content="删除所选记忆" Click="ManageLearning" Tag="forget" HorizontalAlignment="Left"/>
+                </StackPanel></ScrollViewer>
+            </TabItem>
         </TabControl>
     </Grid>
 </Window>
