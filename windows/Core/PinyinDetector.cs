@@ -330,7 +330,7 @@ public static class PinyinDetector
         };
     }
 
-    private static bool TrySegmentSyllables(string lowerWord, out List<string> syllables)
+    internal static bool TrySegmentSyllables(string lowerWord, out List<string> syllables)
     {
         int n = lowerWord.Length;
         // DP minimizing (syllableCount, singleLetterPenalty)

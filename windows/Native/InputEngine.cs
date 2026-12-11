@@ -7,6 +7,9 @@ namespace TypeFlow.Native;
 
 public sealed class ActiveSession
 {
+    internal string RequestId { get; init; } = "";
+    internal TypeFlowConfig? RequestConfig { get; init; }
+    internal ClientLatencySample? Timing { get; init; }
     public required TransformAction Action { get; init; }
     public required string OriginalText { get; init; }
     public required List<string> Candidates { get; init; }
@@ -21,10 +24,14 @@ public sealed class InputEngine : IDisposable
 {
     private IntPtr _keyboardHook = IntPtr.Zero;
     private IntPtr _mouseHook = IntPtr.Zero;
+    internal nint CandidateWindow { get; set; }
     private Win32Api.LowLevelProc? _kbProc;
     private Win32Api.LowLevelProc? _mouseProc;
 
     private readonly StringBuilder _shadowBuffer = new();
+    private string _processName = "";
+    private bool _leftShiftAlone;
+    internal event Action<string>? ModeChanged;
     private IntPtr _lastForegroundWindow = IntPtr.Zero;
 
     private ActiveSession? _activeSession;
@@ -85,8 +92,19 @@ public sealed class InputEngine : IDisposable
 
     public void Dispose() => Stop();
 
+    private static void Report(ActiveSession session, bool reverted = false)
+    {
+        if (session.RequestConfig == null || string.IsNullOrEmpty(session.RequestId)) return;
+        var index = session.SelectedIndex;
+        _ = HostClient.Shared.SendFeedbackAsync(session.RequestConfig, session.RequestId,
+            reverted ? "reverted" : index == 0 ? "accepted_first" : "accepted_other", index,
+            session.OriginalText, reverted ? session.Candidates[index] : session.Candidates[0],
+            reverted ? session.OriginalText : session.Candidates[index], timing: session.Timing);
+    }
+
     public void NotifyHudAutoHidden()
     {
+        if (_activeSession != null) Report(_activeSession);
         _activeSession = null;
     }
 
@@ -107,6 +125,9 @@ public sealed class InputEngine : IDisposable
             int msg = wParam.ToInt32();
             if (msg == Win32Api.WM_LBUTTONDOWN || msg == Win32Api.WM_RBUTTONDOWN)
             {
+                var point = Marshal.PtrToStructure<Win32Api.POINT>(lParam);
+                if (Win32Api.WindowFromPoint(point) != CandidateWindow && TsfIpcServer.Shared.TryGetActiveTsfMsgHwnd(out var service))
+                    Win32Api.PostMessage(service, Win32Api.WM_APP + 0x107, 0, (nint)Stopwatch.GetTimestamp());
                 _inputRevision++;
                 _shadowBuffer.Clear();
                 CancelAutoPauseTimer();
@@ -145,6 +166,8 @@ public sealed class InputEngine : IDisposable
         var fg = Win32Api.GetForegroundWindow();
         if (fg != _lastForegroundWindow)
         {
+            _processName = WindowsAppCategory.ProcessName(fg) ?? "";
+            _leftShiftAlone = false;
             _lastForegroundWindow = fg;
             _shadowBuffer.Clear();
             CancelAutoPauseTimer();
@@ -156,7 +179,30 @@ public sealed class InputEngine : IDisposable
             }
         }
 
+        bool dev = WindowsAppCategory.IsDevelopmentApp(_processName, config.DevProcesses);
+        bool ascii = config.AppAsciiModes.GetValueOrDefault(_processName, dev && config.EnableAutoAsciiForDevApps);
+        if (vk == Win32Api.VK_LSHIFT)
+        {
+            if (isKeyDown) _leftShiftAlone = true;
+            if (isKeyUp && _leftShiftAlone && _processName.Length > 0)
+            {
+                _leftShiftAlone = false;
+                ascii = !ascii;
+                ConfigStore.Shared.Update(c => c.AppAsciiModes[_processName] = ascii);
+                CancelAutoPauseTimer();
+                _shadowBuffer.Clear();
+                ModeChanged?.Invoke(ascii ? "En" : "中");
+            }
+        }
+        else if (isKeyDown) _leftShiftAlone = false;
+        bool allowAuto = !ascii && !(dev && config.DisableAutoTriggerInDevApps);
         bool isTsfActive = TsfIpcServer.Shared.TryGetActiveTsfMsgHwnd(out IntPtr tsfMsgHwnd);
+
+        void Trigger(TransformAction action)
+        {
+            if (isTsfActive) DispatchTsfTrigger(tsfMsgHwnd, action, Stopwatch.GetTimestamp());
+            else _ = TriggerTransformAsync(action);
+        }
 
         if (vk == Win32Api.VK_CAPITAL && (config.EnableCapsLockTrigger || _swallowingCapsLock))
         {
@@ -230,26 +276,6 @@ public sealed class InputEngine : IDisposable
             return Win32Api.CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
         }
 
-        if (isTsfActive)
-        {
-            // When TypeFlow TSF IME is active, delegate in-place replacement to TSF and avoid
-            // competing WPF shadow-buffer / TextInjector backspace edits.
-            _rightShiftDownAlone = false;
-            _shadowBuffer.Clear();
-            if (isKeyDown) {
-                CancelAutoPauseTimer();
-                if (config.EnablePausePreview && vk >= 0x41 && vk <= 0x5A)
-                    ScheduleAutoPauseTrigger(600, "", tsfMsgHwnd);
-            }
-            if (_activeSession != null || _inFlightCts != null)
-            {
-                CancelInFlight();
-                _activeSession = null;
-                HideHud?.Invoke();
-            }
-            return Win32Api.CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
-        }
-
         if (config.EnableDoubleTapRightShift && vk == Win32Api.VK_RSHIFT)
         {
             if (isKeyDown)
@@ -271,7 +297,7 @@ public sealed class InputEngine : IDisposable
                 {
                     _lastRightShiftTapTick = 0;
                     CancelAutoPauseTimer();
-                    _ = TriggerTransformAsync(TransformAction.Convert);
+                    Trigger(TransformAction.Convert);
                 }
                 else
                 {
@@ -288,6 +314,51 @@ public sealed class InputEngine : IDisposable
 
         _rightShiftDownAlone = false;
         CancelAutoPauseTimer();
+
+        bool ctrl = Win32Api.IsKeyDown(Win32Api.VK_CONTROL);
+        bool alt = Win32Api.IsKeyDown(Win32Api.VK_MENU);
+        bool shift = Win32Api.IsKeyDown(Win32Api.VK_SHIFT);
+        bool win = Win32Api.IsKeyDown(Win32Api.VK_LWIN) || Win32Api.IsKeyDown(Win32Api.VK_RWIN);
+
+        if (!win)
+        {
+            if (alt && shift && !ctrl && vk == Win32Api.VK_RETURN)
+            {
+                Trigger(TransformAction.Polish);
+                return (IntPtr)1;
+            }
+
+            if (ctrl && alt && !shift && vk == Win32Api.VK_RETURN)
+            {
+                Trigger(TransformAction.Translate);
+                return (IntPtr)1;
+            }
+
+            if (MatchesConvertHotkey(config.ConvertHotkey, vk, ctrl, alt, shift))
+            {
+                Trigger(TransformAction.Convert);
+                return (IntPtr)1;
+            }
+        }
+
+        if (isTsfActive)
+        {
+            // When TypeFlow TSF IME is active, delegate in-place replacement to TSF and avoid
+            // competing WPF shadow-buffer / TextInjector backspace edits.
+            _shadowBuffer.Clear();
+            if (isKeyDown) {
+                CancelAutoPauseTimer();
+                if (allowAuto && config.EnablePausePreview && vk >= 0x41 && vk <= 0x5A)
+                    ScheduleAutoPauseTrigger(600, "", tsfMsgHwnd);
+            }
+            if (_activeSession != null || _inFlightCts != null)
+            {
+                CancelInFlight();
+                _activeSession = null;
+                HideHud?.Invoke();
+            }
+            return Win32Api.CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+        }
 
         if (_inFlightCts != null)
         {
@@ -308,34 +379,9 @@ public sealed class InputEngine : IDisposable
             }
             else
             {
+                Report(_activeSession);
                 _activeSession = null;
                 HideHud?.Invoke();
-            }
-        }
-
-        bool ctrl = Win32Api.IsKeyDown(Win32Api.VK_CONTROL);
-        bool alt = Win32Api.IsKeyDown(Win32Api.VK_MENU);
-        bool shift = Win32Api.IsKeyDown(Win32Api.VK_SHIFT);
-        bool win = Win32Api.IsKeyDown(Win32Api.VK_LWIN) || Win32Api.IsKeyDown(Win32Api.VK_RWIN);
-
-        if (!win)
-        {
-            if (alt && shift && !ctrl && vk == Win32Api.VK_RETURN)
-            {
-                _ = TriggerTransformAsync(TransformAction.Polish);
-                return (IntPtr)1;
-            }
-
-            if (ctrl && alt && !shift && vk == Win32Api.VK_RETURN)
-            {
-                _ = TriggerTransformAsync(TransformAction.Translate);
-                return (IntPtr)1;
-            }
-
-            if (MatchesConvertHotkey(config.ConvertHotkey, vk, ctrl, alt, shift))
-            {
-                _ = TriggerTransformAsync(TransformAction.Convert);
-                return (IntPtr)1;
             }
         }
 
@@ -345,7 +391,7 @@ public sealed class InputEngine : IDisposable
             resolvedChar = Win32Api.VirtualKeyToChar((uint)vk, kb.scanCode);
         }
 
-        if (config.EnableAutoBoundaryTrigger && !ctrl && !alt && !win &&
+        if (allowAuto && config.EnableAutoBoundaryTrigger && !ctrl && !alt && !win &&
             _inFlightCts == null && _activeSession == null && _shadowBuffer.Length > 0)
         {
             long triggerTimestamp = Stopwatch.GetTimestamp();
@@ -383,7 +429,7 @@ public sealed class InputEngine : IDisposable
             }
         }
 
-        UpdateShadowBuffer(vk, ctrl, alt, win, resolvedChar, config);
+        UpdateShadowBuffer(vk, ctrl, alt, win, resolvedChar, config, allowAuto);
         return Win32Api.CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
     }
 
@@ -415,6 +461,7 @@ public sealed class InputEngine : IDisposable
 
         if (vk == Win32Api.VK_RETURN)
         {
+            Report(session);
             _activeSession = null;
             HideHud?.Invoke();
             return true;
@@ -463,7 +510,7 @@ public sealed class InputEngine : IDisposable
         or Win32Api.VK_HOME or Win32Api.VK_END or Win32Api.VK_PRIOR or Win32Api.VK_NEXT
         or Win32Api.VK_DELETE;
 
-    private void UpdateShadowBuffer(int vk, bool ctrl, bool alt, bool win, string? resolvedChar, TypeFlowConfig config)
+    private void UpdateShadowBuffer(int vk, bool ctrl, bool alt, bool win, string? resolvedChar, TypeFlowConfig config, bool allowAuto)
     {
         if (vk is Win32Api.VK_SHIFT or Win32Api.VK_LSHIFT or Win32Api.VK_RSHIFT
             or Win32Api.VK_CONTROL or Win32Api.VK_LCONTROL or Win32Api.VK_RCONTROL
@@ -530,7 +577,7 @@ public sealed class InputEngine : IDisposable
                 _shadowBuffer.Remove(0, _shadowBuffer.Length - 300);
             }
 
-            if (appended && (config.EnableAutoPauseTrigger || config.EnablePausePreview) && _inFlightCts == null && _activeSession == null)
+            if (appended && allowAuto && (config.EnableAutoPauseTrigger || config.EnablePausePreview) && _inFlightCts == null && _activeSession == null)
             {
                 var snapshot = _shadowBuffer.ToString();
                 if (PinyinDetector.Analyze(snapshot, config.ProtectedTerms).IsHighConfidencePinyin)
@@ -774,7 +821,8 @@ public sealed class InputEngine : IDisposable
             var appCategory = await Task.Run(() => WindowsAppCategory.ForWindow(targetWindow), token);
             var reused = action == TransformAction.Convert && config.EnablePausePreview
                 ? PausePreview.Shared.Take(grabbedText, targetWindow, "win-hook") : null;
-            var result = await (reused?.WaitAsync(token) ?? HostClient.Shared.StreamTimedTransformAsync(
+            if (reused != null) timing = reused.Timing;
+            var result = await (reused?.Result.WaitAsync(token) ?? HostClient.Shared.StreamTimedTransformAsync(
                 grabbedText,
                 action,
                 config,
@@ -811,12 +859,7 @@ public sealed class InputEngine : IDisposable
                 newText: primaryResult,
                 replaceSelection: fromSelection);
 
-            if (insertionTimestamp is long timestamp && _inputRevision == inputRevision &&
-                Win32Api.GetForegroundWindow() == targetWindow && !string.IsNullOrWhiteSpace(result.RequestId) &&
-                timing.Complete(timestamp) is { } sample)
-            {
-                _ = Task.Run(() => HostClient.Shared.SendTimingAsync(config, result.RequestId, sample));
-            }
+            var sample = insertionTimestamp is long timestamp ? timing.Complete(timestamp) : null;
 
             if (trailingEnter)
             {
@@ -831,6 +874,9 @@ public sealed class InputEngine : IDisposable
 
             var session = new ActiveSession
             {
+                RequestId = result.RequestId,
+                RequestConfig = config,
+                Timing = sample,
                 Action = action,
                 OriginalText = originalForRevert,
                 Candidates = finalCandidates,
@@ -883,7 +929,8 @@ public sealed class InputEngine : IDisposable
         _activeSession = null;
         HideHud?.Invoke();
 
-        await TextInjector.ReplaceTextAsync(session.CurrentCharCount, session.OriginalText, replaceSelection: false);
+        if (await TextInjector.ReplaceTextAsync(session.CurrentCharCount, session.OriginalText, replaceSelection: false) != null)
+            Report(session, reverted: true);
         _shadowBuffer.Clear();
         _shadowBuffer.Append(session.OriginalText);
     }

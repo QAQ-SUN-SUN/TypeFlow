@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <msctf.h>
+#include <wrl/client.h>
 
 #include <cstdint>
 #include <memory>
@@ -10,6 +11,7 @@
 
 namespace typeflow::tsf {
 
+inline constexpr UINT WM_TYPEFLOW_CANDIDATE = WM_APP + 0x104;
 inline constexpr UINT WM_TYPEFLOW_PREVIEW = WM_APP + 0x103;
 inline constexpr UINT WM_TYPEFLOW_TRIGGER = WM_APP + 0x101;
 inline constexpr UINT WM_TYPEFLOW_APPLY_RESULT = WM_APP + 0x102;
@@ -28,7 +30,8 @@ struct TransformResultPayload {
 class TextService final
     : public ITfTextInputProcessorEx,
       public ITfThreadMgrEventSink,
-      public ITfKeyEventSink {
+      public ITfKeyEventSink,
+      public ITfCompositionSink {
 public:
     TextService() noexcept;
     ~TextService() noexcept;
@@ -51,6 +54,8 @@ public:
     STDMETHODIMP OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* pdimPrevFocus) override;
     STDMETHODIMP OnPushContext(ITfContext* pic) override;
     STDMETHODIMP OnPopContext(ITfContext* pic) override;
+
+    STDMETHODIMP OnCompositionTerminated(TfEditCookie ec, ITfComposition* composition) override;
 
     // ITfKeyEventSink
     STDMETHODIMP OnSetFocus(BOOL fForeground) override;
@@ -88,11 +93,14 @@ private:
     void ResetState() noexcept;
     uint64_t AdvanceRequestSequence() noexcept;
     void FinalizePendingCandidateSession(bool hideHud) noexcept;
-    bool IsAltEnter(WPARAM wParam) const noexcept;
     bool IsUndoEsc(WPARAM wParam) const noexcept;
     bool TryGetCandidateSwitchIndex(WPARAM wParam, size_t& outIndex) const noexcept;
     bool TryGetCaretRect(RECT& outRect) noexcept;
 
+    void ObservePassthrough(WPARAM vk, LPARAM flags, bool testing);
+    LONG observedTime = -1;
+    WPARAM observedKey = 0;
+    LPARAM observedFlags = 0;
     void TrackPassthroughKeyDown(WPARAM wParam, LPARAM lParam);
     void StartAsyncTransform(const std::string& action, int64_t triggerTimestamp);
     void OnTriggerTransform(WPARAM actionCode, LPARAM triggerTimestamp);
@@ -106,6 +114,17 @@ private:
         std::weak_ptr<const std::string> timingRequest = {}
     );
 
+    bool localEnabled = false, afterDigit = false, ending = false;
+    int64_t localEpoch = 0, localSeq = 0;
+    HWND localFocus = nullptr;
+    Microsoft::WRL::ComPtr<ITfRange> aiCaret;
+    bool CaptureAiCaret();
+    Microsoft::WRL::ComPtr<ITfContext> localContext;
+    Microsoft::WRL::ComPtr<ITfComposition> composition;
+    int LocalKeyCode(WPARAM vk, LPARAM flags) const;
+    bool HandleLocalKey(ITfContext* context, int key);
+    bool WriteLocal(ITfContext* context, const std::wstring& text, bool finish);
+    void ReleaseLocal();
     LONG m_cRef;
     ITfThreadMgr* m_pThreadMgr;
     TfClientId m_tfClientId;

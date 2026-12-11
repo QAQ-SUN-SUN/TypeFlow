@@ -2,6 +2,25 @@ using System.Net;
 using System.Net.Sockets;
 using TypeFlow.Core;
 
+foreach (var terminal in new[] { "WindowsTerminal.exe", "wt", "powershell", "pwsh", "cmd", "wezterm-gui", "mintty", "conhost" })
+{
+    if (TypeFlow.Native.WindowsAppCategory.Classify(terminal) != "terminal" ||
+        !TypeFlow.Native.WindowsAppCategory.IsDevelopmentApp(terminal, TypeFlow.Native.WindowsAppCategory.DefaultDevProcesses))
+        throw new Exception($"Missing terminal {terminal}");
+}
+await LocalInputTests.Run();
+var queue = new List<System.Text.Json.JsonElement>();
+for (int i = 0; i < 205; i++)
+    LearningSyncManager.AppendBounded(queue, System.Text.Json.JsonSerializer.SerializeToElement(new { type = "commit", code = "ci", text = "词", rank = i }));
+if (queue.Count != 200 || queue[0].GetProperty("rank").GetInt32() != 5 ||
+    !LearningSyncManager.TextFields(queue[0]).Contains("词")) throw new Exception("Learning queue contract");
+var previewTiming = new ClientTransformTiming(1);
+previewTiming.RecordRequestSent(2);
+previewTiming.RecordFirstCandidate(3);
+var preview = new PausePreview.PreviewResult(Task.FromResult<HostStreamResult>(null!), "terminal", previewTiming);
+if (preview.AppCategory != "terminal" || preview.Timing.Complete(4) == null)
+    throw new Exception("Missing preview metadata");
+
 string[] privateFields =
 [
     "123456", "验证码 345678", "test@example.org", "13800138000", "4111 1111 1111 1111",
@@ -26,6 +45,12 @@ foreach (var field in privateFields)
     }
     catch (HostClientException ex) when (ex.Message.Contains("隐私保护")) { }
     await HostClient.Shared.SendFeedbackAsync(config, "test", "switched", 1, "普通", field, "普通", timeout.Token);
+    try
+    {
+        await HostClient.Shared.AddTerm(config, field, "ceshi", false);
+        throw new Exception("Sensitive term sent");
+    }
+    catch (HostClientException ex) when (ex.Message.Contains("隐私保护")) { }
     if (listener.Pending()) throw new Exception("Sensitive text opened a network connection");
 }
 Console.WriteLine($"Blocked {privateFields.Length} sensitive transforms and feedback before connecting.");

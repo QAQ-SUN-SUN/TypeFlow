@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <msctf.h>
+#include <wrl/client.h>
 
 #include <memory>
 #include <string>
@@ -12,7 +13,7 @@ class ReplaceTextEditSession final : public ITfEditSession {
 public:
     ReplaceTextEditSession(
         ITfContext* pContext,
-        LONG charsToReplace,
+        ITfRange* anchor, std::wstring expected,
         std::wstring replacementText,
         std::weak_ptr<const std::string> timingRequest = {}
     ) noexcept;
@@ -30,7 +31,8 @@ public:
 private:
     LONG m_cRef;
     ITfContext* m_pContext;
-    LONG m_charsToReplace;
+    Microsoft::WRL::ComPtr<ITfRange> m_anchor;
+    std::wstring m_expected;
     std::wstring m_replacementText;
     std::weak_ptr<const std::string> m_timingRequest;
 };

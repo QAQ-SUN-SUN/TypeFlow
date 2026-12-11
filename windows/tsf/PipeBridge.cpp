@@ -150,7 +150,7 @@ void AppendUtf8CodePoint(std::string& out, uint32_t cp) {
 
 struct ParsedTransformJson {
     bool ok = false;
-    std::string text;
+    std::string text, commit;
     std::vector<std::string> candidates;
     std::string requestId;
     int latencyMs = 0;
@@ -200,6 +200,10 @@ public:
                 } else {
                     return false;
                 }
+            } else if (*key == "commit") {
+                auto value = ParseString();
+                if (!value) return false;
+                out.commit = std::move(*value);
             } else if (*key == "text") {
                 if (MatchLiteral("null")) {
                     out.text.clear();
@@ -745,7 +749,7 @@ void PipeBridge::NotifyFocus(
     bool active,
     HWND focusHwnd,
     HWND msgHwnd,
-    DWORD pid
+    DWORD pid, int64_t sequence
 ) noexcept {
     try {
         if (!IsDaemonAlive()) {
@@ -766,12 +770,33 @@ void PipeBridge::NotifyFocus(
         payload += std::to_string(msgHwndNum);
         payload += ",\"pid\":";
         payload += std::to_string(pidNum);
+        payload += ",\"seq\":" + std::to_string(sequence);
         payload += "}\n";
 
         SendOneWayJson(payload);
     } catch (...) {
         // Focus sync is best-effort; never throw across thread boundaries.
     }
+}
+
+LocalReply PipeBridge::LocalKey(HWND focus, HWND service, int64_t epoch, int64_t seq, int key, bool afterDigit, RECT caret) noexcept {
+    try {
+        auto deadline = GetTickCount64() + 45;
+        auto pipe = ConnectPipeWithTimeout(5);
+        if (!pipe.IsValid()) return {};
+        auto request = "{\"type\":\"local\",\"hwnd\":" + std::to_string(reinterpret_cast<uintptr_t>(focus)) +
+            ",\"service\":" + std::to_string(reinterpret_cast<uintptr_t>(service)) +
+            ",\"epoch\":" + std::to_string(epoch) + ",\"seq\":" + std::to_string(seq) +
+            ",\"key\":" + std::to_string(key) + ",\"afterDigit\":" + (afterDigit ? "true" : "false") +
+            ",\"caretRect\":{\"x\":" + std::to_string(caret.left) + ",\"y\":" + std::to_string(caret.top) +
+            ",\"w\":" + std::to_string(caret.right - caret.left) + ",\"h\":" + std::to_string(caret.bottom - caret.top) + "}}\n";
+        if (!WriteAllOverlapped(pipe.Get(), request, deadline) || key < 0) return {};
+        std::string line;
+        if (!ReadLineOverlapped(pipe.Get(), line, deadline)) return {};
+        ParsedTransformJson reply;
+        if (!ResponseJsonParser(line).ParseTransformResponse(reply) || !reply.ok) return {};
+        return {true, Utf8ToWide(reply.text), Utf8ToWide(reply.commit)};
+    } catch (...) { return {}; }
 }
 
 TransformResponse PipeBridge::RequestTransform(

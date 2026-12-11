@@ -151,6 +151,10 @@
                         <Border Background="White" CornerRadius="8" Padding="12" BorderBrush="#E2E6EC" BorderThickness="1" Margin="0,0,0,10">
                             <StackPanel>
                                 <TextBlock Text="无感自动触发（0 按键本地拼音检测）" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                                <CheckBox x:Name="DevAuto" Content="开发工具和终端禁用自动触发" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                                <CheckBox x:Name="DevAscii" Content="开发工具和终端默认英文直通" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                                <TextBlock Text="开发工具进程名（逗号分隔）"/>
+                                <TextBox x:Name="DevProcesses" LostFocus="BehaviorControl_Changed"/>
                                 <CheckBox x:Name="PausePreviewCheck" Content="停打 600 ms 后向主机预计算长拼音，按转换键上屏" Margin="0,2,0,0"
                                           Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
                                 <CheckBox x:Name="AutoPauseTriggerCheck" Content="输入停顿自动触发拼音转换" Margin="0,2,0,0"
@@ -298,6 +302,27 @@
                              AutomationProperties.Name="延迟诊断结果" BorderBrush="#E2E6EC"
                              Padding="10" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/>
                 </Grid>
+            </TabItem>
+            <TabItem Header="词库与学习">
+                <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="16">
+                    <CheckBox x:Name="SyncEnabled" Content="后台自动同步跨端个人词库（每 5 分钟）" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                    <CheckBox x:Name="LearningEnabled" Content="允许本地学习与反馈上报" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                    <CheckBox x:Name="LocalRime" Content="启用 TSF 本地 Rime" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                    <CheckBox x:Name="Strict" Content="严格拼音" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                    <CheckBox x:Name="Programmer" Content="程序员半角标点" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                    <Button Content="重新部署词库" Click="DeployRime" HorizontalAlignment="Left"/>
+                    <TextBlock x:Name="RimeStatus" TextWrapping="Wrap"/>
+                    <Button Content="立即同步" Click="ManageLearning" Tag="sync" HorizontalAlignment="Left" Margin="0,8"/>
+                    <TextBlock x:Name="LearningStatus" TextWrapping="Wrap"/>
+                    <TextBlock Text="词条"/><TextBox x:Name="LearnTerm"/>
+                    <TextBlock Text="全拼"/><TextBox x:Name="LearnPinyin"/>
+                    <WrapPanel Margin="0,6"><Button Content="添加并同步" Click="ManageLearning" Tag="add"/>
+                        <Button Content="添加置顶记忆" Click="ManageLearning" Tag="pin" Margin="8,0"/></WrapPanel>
+                    <TextBlock Text="跨端个人词库" FontWeight="Bold"/><ListBox x:Name="TermsList" Height="116"/>
+                    <Button Content="删除并屏蔽所选词条" Click="ManageLearning" Tag="delete" HorizontalAlignment="Left"/>
+                    <TextBlock Text="AI 个人记忆" Margin="0,10,0,0" FontWeight="Bold"/><ListBox x:Name="MemoryList" Height="116"/>
+                    <Button Content="删除所选记忆" Click="ManageLearning" Tag="forget" HorizontalAlignment="Left"/>
+                </StackPanel></ScrollViewer>
             </TabItem>
         </TabControl>
     </Grid>
