@@ -13,6 +13,7 @@ public partial class PreferencesWindow : Window
     public PreferencesWindow()
     {
         InitializeComponent();
+        RimeEngine.Shared.Changed += RefreshRime;
         InitControls();
         LoadFromStore();
     }
@@ -21,8 +22,12 @@ public partial class PreferencesWindow : Window
     {
         _latencyDiagnosis?.Cancel();
         _playRequest?.Cancel();
+        RimeEngine.Shared.Changed -= RefreshRime;
         base.OnClosed(e);
     }
+
+    private void DeployRime(object sender, RoutedEventArgs e) => RimeEngine.Shared.Redeploy(whenIdle: true);
+    private void RefreshRime() => Dispatcher.BeginInvoke(() => RimeStatus.Text = ConfigStore.Shared.Config.EnableLocalRime ? RimeEngine.Shared.Status : "已关闭，使用云端模式");
 
     private void InitControls()
     {
@@ -57,6 +62,10 @@ public partial class PreferencesWindow : Window
 
             int autoPauseMs = Math.Clamp(cfg.AutoPauseDelayMs, 250, 1500);
             SyncEnabled.IsChecked = cfg.EnableAutoLexiconSync;
+            LocalRime.IsChecked = cfg.EnableLocalRime;
+            Strict.IsChecked = cfg.StrictPinyin;
+            Programmer.IsChecked = cfg.ProgrammerPunctuation;
+            RefreshRime();
             LearningEnabled.IsChecked = cfg.EnableLearning;
             DevAuto.IsChecked = cfg.DisableAutoTriggerInDevApps;
             DevAscii.IsChecked = cfg.EnableAutoAsciiForDevApps;
@@ -199,6 +208,9 @@ public partial class PreferencesWindow : Window
             cfg.EnableCapsLockTrigger = capsEnabled;
             cfg.EnableCapsLockDoubleTapAction = CapsLockDoubleTapCheck.IsChecked == true;
             cfg.EnableAutoLexiconSync = SyncEnabled.IsChecked == true;
+            cfg.EnableLocalRime = LocalRime.IsChecked == true;
+            cfg.StrictPinyin = Strict.IsChecked == true;
+            cfg.ProgrammerPunctuation = Programmer.IsChecked == true;
             cfg.EnableLearning = LearningEnabled.IsChecked == true;
             cfg.DisableAutoTriggerInDevApps = DevAuto.IsChecked == true;
             cfg.EnableAutoAsciiForDevApps = DevAscii.IsChecked == true;
@@ -210,6 +222,7 @@ public partial class PreferencesWindow : Window
             cfg.AddCjkSpacing = AddCjkSpacingCheck.IsChecked == true;
             cfg.EnableMultiCandidates = MultiCandidatesCheck.IsChecked == true;
         });
+        RefreshRime();
     }
 
     private sealed record LearningRow(string Id, string Term, string Pinyin, string Source)

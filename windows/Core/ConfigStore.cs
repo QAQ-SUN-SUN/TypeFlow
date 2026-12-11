@@ -85,6 +85,9 @@ public sealed class TypeFlowConfig
     public bool EnableCapsLockTrigger { get; set; } = true;
     public bool EnableCapsLockDoubleTapAction { get; set; } = false;
     public bool EnableDoubleTapRightShift { get; set; } = true;
+    public bool EnableLocalRime { get; set; } = true;
+    public bool StrictPinyin { get; set; }
+    public bool ProgrammerPunctuation { get; set; }
     public bool EnableLearning { get; set; }
     public bool EnableAutoLexiconSync { get; set; }
     public bool DisableAutoTriggerInDevApps { get; set; } = true;
@@ -155,6 +158,9 @@ public sealed class TypeFlowConfig
         EnableCapsLockTrigger = EnableCapsLockTrigger,
         EnableCapsLockDoubleTapAction = EnableCapsLockDoubleTapAction,
         EnableDoubleTapRightShift = EnableDoubleTapRightShift,
+        EnableLocalRime = EnableLocalRime,
+        StrictPinyin = StrictPinyin,
+        ProgrammerPunctuation = ProgrammerPunctuation,
         EnableLearning = EnableLearning,
         EnableAutoLexiconSync = EnableAutoLexiconSync,
         DisableAutoTriggerInDevApps = DisableAutoTriggerInDevApps,

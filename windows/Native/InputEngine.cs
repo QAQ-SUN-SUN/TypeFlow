@@ -24,6 +24,7 @@ public sealed class InputEngine : IDisposable
 {
     private IntPtr _keyboardHook = IntPtr.Zero;
     private IntPtr _mouseHook = IntPtr.Zero;
+    internal nint CandidateWindow { get; set; }
     private Win32Api.LowLevelProc? _kbProc;
     private Win32Api.LowLevelProc? _mouseProc;
 
@@ -124,6 +125,9 @@ public sealed class InputEngine : IDisposable
             int msg = wParam.ToInt32();
             if (msg == Win32Api.WM_LBUTTONDOWN || msg == Win32Api.WM_RBUTTONDOWN)
             {
+                var point = Marshal.PtrToStructure<Win32Api.POINT>(lParam);
+                if (Win32Api.WindowFromPoint(point) != CandidateWindow && TsfIpcServer.Shared.TryGetActiveTsfMsgHwnd(out var service))
+                    Win32Api.PostMessage(service, Win32Api.WM_APP + 0x107, 0, (nint)Stopwatch.GetTimestamp());
                 _inputRevision++;
                 _shadowBuffer.Clear();
                 CancelAutoPauseTimer();

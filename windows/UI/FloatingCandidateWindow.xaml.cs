@@ -36,8 +36,28 @@ public partial class FloatingCandidateWindow : Window
         Win32Api.SetWindowLong(hwnd, Win32Api.GWL_EXSTYLE, exStyle | Win32Api.WS_EX_NOACTIVATE | Win32Api.WS_EX_TOOLWINDOW);
     }
 
+    internal void ShowComposing(ComposingView view)
+    {
+        _autoHideTimer.Stop();
+        ReadyPanel.Visibility = LoadingPanel.Visibility = ErrorPanel.Visibility = Visibility.Collapsed;
+        ComposingPanel.Visibility = Visibility.Visible;
+        PreeditText.Text = $"{view.Preedit}    第 {view.Page + 1} 页";
+        LocalChoices.Children.Clear();
+        for (int i = 0; i < view.Items.Length; i++)
+        {
+            int index = i;
+            var label = new TextBlock { Text = $"{i + 1} {view.Items[i]}", Padding = new Thickness(5, 3, 5, 3),
+                Foreground = System.Windows.Media.Brushes.White, Background = i == view.Highlight ?
+                System.Windows.Media.Brushes.SteelBlue : System.Windows.Media.Brushes.Transparent };
+            label.MouseLeftButtonUp += (_, _) => view.Pick(index);
+            LocalChoices.Children.Add(label);
+        }
+        PositionAndShow(view.Caret);
+    }
+
     public void ShowLoading(TransformAction action, string preview, System.Drawing.Rectangle caretRect)
     {
+        ComposingPanel.Visibility = Visibility.Collapsed;
         _autoHideTimer.Stop();
         LoadingPanel.Visibility = Visibility.Visible;
         ReadyPanel.Visibility = Visibility.Collapsed;
@@ -59,6 +79,7 @@ public partial class FloatingCandidateWindow : Window
 
     public void ShowReady(ActiveSession session, double autoHideSeconds)
     {
+        ComposingPanel.Visibility = Visibility.Collapsed;
         _autoHideTimer.Stop();
         LoadingPanel.Visibility = Visibility.Collapsed;
         ReadyPanel.Visibility = Visibility.Visible;
@@ -140,6 +161,7 @@ public partial class FloatingCandidateWindow : Window
 
     public void ShowError(string message, System.Drawing.Rectangle caretRect, double autoHideSeconds)
     {
+        ComposingPanel.Visibility = Visibility.Collapsed;
         _autoHideTimer.Stop();
         LoadingPanel.Visibility = Visibility.Collapsed;
         ReadyPanel.Visibility = Visibility.Collapsed;
@@ -157,6 +179,7 @@ public partial class FloatingCandidateWindow : Window
 
     public void ShowMode(string mode)
     {
+        ComposingPanel.Visibility = Visibility.Collapsed;
         LoadingPanel.Visibility = Visibility.Visible;
         ReadyPanel.Visibility = ErrorPanel.Visibility = LoadingPreviewText.Visibility = Visibility.Collapsed;
         LoadingTitleText.Text = mode;

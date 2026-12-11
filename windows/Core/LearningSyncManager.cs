@@ -72,6 +72,14 @@ internal sealed class LearningSyncManager
         File.Move(path + ".tmp", path, true);
     }
 
+    private static bool UpdateDictionary(string name, string content)
+    {
+        var path = Path.Combine(UserDir, name);
+        if (File.Exists(path) && File.ReadAllText(path) == content) return false;
+        AtomicWrite(path, Encoding.UTF8.GetBytes(content));
+        return true;
+    }
+
     internal void Record(object value, TypeFlowConfig config)
     {
         var item = JsonSerializer.SerializeToElement(value);
@@ -133,9 +141,10 @@ internal sealed class LearningSyncManager
             var learned = bundle.GetProperty("rime_user_dict_yaml").GetString() ?? "";
             var lines = learned.Split('\n').SkipWhile(line => line.Trim() != "...").Skip(1);
             var merged = yaml.TrimEnd() + "\n" + string.Join("\n", lines.Where(line => line.Contains('\t'))) + "\n";
-            AtomicWrite(Path.Combine(UserDir, "typeflow_user.dict.yaml"), Encoding.UTF8.GetBytes(merged));
-            AtomicWrite(Path.Combine(UserDir, "typeflow_typo.custom.yaml"), Encoding.UTF8.GetBytes(bundle.GetProperty("rime_typo_custom_yaml").GetString() ?? ""));
-            AtomicWrite(Path.Combine(Root, "learning_cache.json"), JsonSerializer.SerializeToUtf8Bytes(bundle));
+            bool changed = UpdateDictionary("typeflow_user.dict.yaml", merged);
+            changed |= UpdateDictionary("typeflow_typo.custom.yaml", bundle.GetProperty("rime_typo_custom_yaml").GetString() ?? "");
+            LocalCandidateReranker.Shared.ApplyBundle(bundle);
+            if (changed && c.EnableLocalRime) RimeEngine.Shared.Redeploy(whenIdle: true);
             AtomicWrite(Path.Combine(Root, "lexicon_entries.json"), Encoding.UTF8.GetBytes(entries));
         }
         finally { _sync.Release(); }

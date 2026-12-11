@@ -307,6 +307,11 @@
                 <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="16">
                     <CheckBox x:Name="SyncEnabled" Content="后台自动同步跨端个人词库（每 5 分钟）" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
                     <CheckBox x:Name="LearningEnabled" Content="允许本地学习与反馈上报" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                    <CheckBox x:Name="LocalRime" Content="启用 TSF 本地 Rime" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                    <CheckBox x:Name="Strict" Content="严格拼音" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                    <CheckBox x:Name="Programmer" Content="程序员半角标点" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                    <Button Content="重新部署词库" Click="DeployRime" HorizontalAlignment="Left"/>
+                    <TextBlock x:Name="RimeStatus" TextWrapping="Wrap"/>
                     <Button Content="立即同步" Click="ManageLearning" Tag="sync" HorizontalAlignment="Left" Margin="0,8"/>
                     <TextBlock x:Name="LearningStatus" TextWrapping="Wrap"/>
                     <TextBlock Text="词条"/><TextBox x:Name="LearnTerm"/>

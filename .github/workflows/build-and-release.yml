@@ -88,7 +88,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: TypeFlow-Windows-x64
-          path: windows/dist/TypeFlow.exe
+          path: |
+            windows/dist/TypeFlow.exe
+            windows/dist/rime/
 
   build-windows-tsf:
     name: Build Windows TSF System IME (x64 COM DLL)
@@ -205,6 +207,13 @@ jobs:
           import zipfile
           with zipfile.ZipFile("release-upload/TypeFlow-Windows-x64.zip", "w", zipfile.ZIP_DEFLATED) as bundle:
               bundle.write("release-upload/TypeFlow.exe", "TypeFlow.exe")
+              runtime = "release-artifacts/TypeFlow-Windows-x64/rime"
+              if not os.path.isfile(os.path.join(runtime, "typeflow_pinyin.schema.yaml")):
+                  raise RuntimeError("Missing Windows Rime templates")
+              for directory, _, files in os.walk(runtime):
+                  for file in files:
+                      source = os.path.join(directory, file)
+                      bundle.write(source, "rime/" + os.path.relpath(source, runtime))
               with zipfile.ZipFile("release-upload/TypeFlow-Windows-TSF-x64.zip") as tsf:
                   for name in ("TypeFlowTSF.dll", "install_tsf.ps1", "uninstall_tsf.ps1"):
                       bundle.writestr(name, tsf.read(name))

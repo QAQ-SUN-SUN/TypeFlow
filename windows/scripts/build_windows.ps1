@@ -1,6 +1,7 @@
 param(
     [switch]$SelfContained = $true,
-    [string]$ReleaseTag
+    [string]$ReleaseTag,
+    [string]$RimeRuntimeDir = $env:TYPEFLOW_RIME_RUNTIME
 )
 
 $ErrorActionPreference = "Stop"
@@ -33,6 +34,17 @@ if ($ReleaseTag) {
 }
 & dotnet @PublishArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+if ($RimeRuntimeDir) {
+    $bundle = Join-Path $OutDir 'rime'
+    $libraries = @(Get-ChildItem -LiteralPath $RimeRuntimeDir -Filter '*.dll' -File)
+    if (-not ($libraries.Name -contains 'rime.dll' -or $libraries.Name -contains 'librime.dll')) {
+        throw 'Expected an x64 rime.dll or librime.dll in RimeRuntimeDir'
+    }
+    $libraries | Copy-Item -Destination $bundle -Force
+    Copy-Item -LiteralPath (Join-Path $RimeRuntimeDir 'data') -Destination $bundle -Recurse -Force
+}
+if (-not (Test-Path (Join-Path $OutDir 'rime/typeflow_pinyin.schema.yaml'))) { throw 'Missing TypeFlow Rime templates' }
 
 Write-Host ""
 Write-Host "Done! Executable ready at: $(Join-Path $OutDir 'TypeFlow.exe')" -ForegroundColor Green

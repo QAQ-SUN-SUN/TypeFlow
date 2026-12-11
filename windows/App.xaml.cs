@@ -32,7 +32,7 @@ public partial class App : System.Windows.Application
         }
 
         _hud = new FloatingCandidateWindow();
-        _engine = new InputEngine();
+        _engine = new InputEngine { CandidateWindow = new System.Windows.Interop.WindowInteropHelper(_hud).EnsureHandle() };
 
         _engine.ModeChanged += mode => _hud.ShowMode(mode);
         _engine.ShowLoading += (action, preview, rect) =>
@@ -63,10 +63,14 @@ public partial class App : System.Windows.Application
         TsfIpcServer.Shared.HideHud += () =>
             RunOnUi(() => _hud?.HideImmediate());
 
+        TsfIpcServer.Shared.ShowComposing += view => RunOnUi(() => _hud?.ShowComposing(view));
+        RimeEngine.Shared.Changed += TsfIpcServer.Shared.UpdateLocalMode;
+        TsfIpcServer.Shared.ConfigureLocal();
         SetupTrayIcon();
         ConfigStore.Shared.ConfigChanged += () => Dispatcher.Invoke(() =>
         {
             RebuildTrayMenu();
+            TsfIpcServer.Shared.ConfigureLocal();
             ConfigureUpdateChecks();
         });
 
@@ -401,6 +405,7 @@ public partial class App : System.Windows.Application
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
         }
+        RimeEngine.Shared.Dispose();
         base.OnExit(e);
     }
 }
