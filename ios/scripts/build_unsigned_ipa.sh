@@ -17,6 +17,11 @@ echo "==> [2/3] Building unsigned iOS app bundle (Release, iphoneos)..."
 rm -rf "$BUILD_DIR" "$DIST_DIR"
 mkdir -p "$BUILD_DIR" "$DIST_DIR"
 
+version_args=()
+if [[ -n "${TYPEFLOW_RELEASE_TAG:-}" ]]; then
+  [[ "$TYPEFLOW_RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+  version_args+=("MARKETING_VERSION=${TYPEFLOW_RELEASE_TAG#v}")
+fi
 xcodebuild \
   -project "$IOS_DIR/TypeFlow.xcodeproj" \
   -scheme TypeFlowApp \
@@ -26,6 +31,7 @@ xcodebuild \
   CODE_SIGN_IDENTITY="" \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGNING_ALLOWED=NO \
+  ${version_args[@]+"${version_args[@]}"} \
   build
 
 APP_PATH="$BUILD_DIR/DerivedData/Build/Products/Release-iphoneos/TypeFlowApp.app"

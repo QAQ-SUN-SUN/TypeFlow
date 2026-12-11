@@ -16,10 +16,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Task { @MainActor in
             HostSyncClient.shared.startBackgroundSyncLoop()
+            DesktopUpdater.shared.configure()
         }
     }
 }
 
+MacUpdateFiles.activateOnLaunch()
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate

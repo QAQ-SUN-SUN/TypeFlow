@@ -1,0 +1,191 @@
+import AppKit
+import CryptoKit
+import Darwin
+import Foundation
+
+@MainActor
+final class DesktopUpdater: ObservableObject {
+    static let shared = DesktopUpdater()
+    nonisolated static let preference = "TypeFlowBackgroundUpdates"
+    @Published private(set) var status = "就绪"
+    @Published private(set) var checking = false
+    private var loop: Task<Void, Never>?
+
+    func configure() {
+        loop?.cancel()
+        guard UserDefaults.standard.bool(forKey: Self.preference) else {
+            loop = nil
+            return
+        }
+        loop = Task {
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            while !Task.isCancelled {
+                await check()
+                try? await Task.sleep(nanoseconds: 21_600_000_000_000)
+            }
+        }
+    }
+
+    func check() async {
+        guard !checking else { return }
+        checking = true
+        defer { checking = false }
+        do {
+            guard MacUpdateFiles.isInstalled else { throw UpdateFailure("请先将 TypeFlow.app 安装到当前用户的「资源库/Input Methods」目录。") }
+            let config = ConfigStore.shared.config
+            let host = URL(string: config.hostServerURL)
+            status = "正在检查版本…"
+            let asset = try await MacRelease.latest(host: host, token: config.hostAccessToken)
+            try Task.checkCancellation()
+            guard MacUpdateFiles.newer(asset.version, than: UpdateClient.currentAppVersion) else {
+                status = "当前已是最新版本"
+                return
+            }
+            if MacUpdateFiles.version(MacUpdateFiles.ready) == asset.version {
+                status = "v\(asset.version) 已就绪，下次启动输入法时生效"
+                return
+            }
+            status = "正在下载 v\(asset.version)…"
+            let staged = try await MacUpdateFiles.download(asset, host: host, token: config.hostAccessToken)
+            defer { try? FileManager.default.removeItem(at: staged.deletingLastPathComponent()) }
+            try Task.checkCancellation()
+            try MacUpdateFiles.publish(staged)
+            status = "v\(asset.version) 已就绪，下次启动输入法时生效"
+        } catch {
+            status = Task.isCancelled ? "已停止后台更新" : error.localizedDescription
+        }
+    }
+}
+
+private struct UpdateFailure: LocalizedError {
+    let errorDescription: String?
+    init(_ text: String) { errorDescription = text }
+}
+
+private struct MacRelease {
+    let version: String
+    let url: URL
+    let sha256: String
+
+    static func trusted(_ url: URL) -> Bool {
+        url.scheme == "https" || (url.scheme == "http" && ["localhost", "127.0.0.1", "[::1]"].contains(url.host ?? ""))
+    }
+
+    static func latest(host: URL?, token: String) async throws -> Self {
+        if let host, trusted(host),
+           let result = try? await UpdateClient.shared.checkForUpdates(hostURL: host.absoluteString, accessToken: token) {
+            guard result.enabled else { throw UpdateFailure("主机已关闭版本更新") }
+            if !result.hasUpdate { return Self(version: UpdateClient.currentAppVersion, url: host, sha256: "") }
+            if let asset = result.assets?["app_package"] ?? nil,
+               let url = asset.url.flatMap(URL.init(string:)), let hash = asset.sha256 {
+                return try validated(result.latestVersion, url, hash)
+            }
+        }
+        struct Release: Decodable {
+            struct Asset: Decodable { let name: String; let browser_download_url: URL; let digest: String? }
+            let tag_name: String
+            let assets: [Asset]
+        }
+        let endpoint = URL(string: "https://api.github.com/repos/QAQ-SUN-SUN/TypeFlow/releases/latest")!
+        let (data, response) = try await URLSession.shared.data(from: endpoint)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw UpdateFailure("无法获取发布信息，请检查主机地址、访问令牌与网络。") }
+        let release = try JSONDecoder().decode(Release.self, from: data)
+        guard let asset = release.assets.first(where: { $0.name == "TypeFlow-macOS-universal.zip" }),
+              let digest = asset.digest, digest.hasPrefix("sha256:") else { throw UpdateFailure("当前发布缺少 macOS 安装包或校验值") }
+        return try validated(String(release.tag_name.drop(while: { $0 == "v" })), asset.browser_download_url, String(digest.dropFirst(7)))
+    }
+
+    private static func validated(_ version: String, _ url: URL, _ hash: String) throws -> Self {
+        guard trusted(url), hash.count == 64, hash.allSatisfy({ $0.isHexDigit }),
+              version.range(of: #"^\d+\.\d+\.\d+$"#, options: .regularExpression) != nil else { throw UpdateFailure("发布地址、稳定版本号或 SHA-256 无效") }
+        return Self(version: version, url: url, sha256: hash.lowercased())
+    }
+}
+
+enum MacUpdateFiles {
+    private static let installed = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Input Methods/TypeFlow.app")
+    private static let cache = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/TypeFlow/Updates")
+    static var ready: URL { cache.appendingPathComponent("pending.app") }
+    static var isInstalled: Bool { Bundle.main.bundleURL.standardizedFileURL.path == installed.standardizedFileURL.path }
+
+    static func version(_ app: URL) -> String? {
+        guard let data = try? Data(contentsOf: app.appendingPathComponent("Contents/Info.plist")),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              plist["CFBundleIdentifier"] as? String == "com.local.inputmethod.TypeFlow",
+              plist["CFBundleExecutable"] as? String == "TypeFlow" else { return nil }
+        return plist["CFBundleShortVersionString"] as? String
+    }
+
+    static func newer(_ version: String, than current: String) -> Bool {
+        version.compare(current, options: .numeric) == .orderedDescending
+    }
+
+    private static func run(_ path: String, _ args: [String]) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = args
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw UpdateFailure("更新包解压或签名验证失败") }
+    }
+
+    fileprivate static func download(_ release: MacRelease, host: URL?, token: String) async throws -> URL {
+        var req = URLRequest(url: release.url)
+        if let host, host.scheme == release.url.scheme, host.host == release.url.host, host.port == release.url.port,
+           release.url.path.hasPrefix("/v1/updates/download/"), !token.isEmpty {
+            req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        }
+        let (zip, response) = try await URLSession.shared.download(for: req)
+        defer { try? FileManager.default.removeItem(at: zip) }
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let final = response.url, MacRelease.trusted(final) else { throw UpdateFailure("下载更新失败") }
+        let digest = SHA256.hash(data: try Data(contentsOf: zip, options: .mappedIfSafe)).map { String(format: "%02x", $0) }.joined()
+        guard digest == release.sha256 else { throw UpdateFailure("更新包 SHA-256 与发布清单不一致") }
+        let dir = cache.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        do {
+            try run("/usr/bin/ditto", ["-x", "-k", zip.path, dir.path])
+            let app = dir.appendingPathComponent("TypeFlow.app")
+            guard version(app) == release.version else { throw UpdateFailure("包内版本与发布清单不一致") }
+            try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
+            return app
+        } catch {
+            try? FileManager.default.removeItem(at: dir)
+            throw error
+        }
+    }
+
+    static func publish(_ app: URL, to destination: URL = ready) throws {
+        let lock = try lockDirectory(destination.deletingLastPathComponent())
+        defer { close(lock) }
+        if let existing = version(destination), let incoming = version(app), newer(existing, than: incoming) { return }
+        if FileManager.default.fileExists(atPath: destination.path) {
+            guard renamex_np(app.path, destination.path, UInt32(RENAME_SWAP)) == 0 else { throw POSIXError(.EIO) }
+        } else {
+            try FileManager.default.moveItem(at: app, to: destination)
+        }
+    }
+
+    private static func lockDirectory(_ directory: URL) throws -> Int32 {
+        let fd = open(directory.appendingPathComponent(".lock").path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw POSIXError(.EACCES) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            close(fd)
+            throw UpdateFailure("另一个输入法进程正在处理更新")
+        }
+        return fd
+    }
+
+    // Called before constructing IMKServer. No composition session exists at this point.
+    static func activateOnLaunch() {
+        guard UserDefaults.standard.bool(forKey: DesktopUpdater.preference), isInstalled,
+              let lock = try? lockDirectory(cache) else { return }
+        defer { close(lock) }
+        guard let next = version(ready), let current = version(installed), newer(next, than: current),
+              (try? run("/usr/bin/codesign", ["--verify", "--deep", "--strict", ready.path])) != nil,
+              renamex_np(ready.path, installed.path, UInt32(RENAME_SWAP)) == 0 else { return }
+        execv(installed.appendingPathComponent("Contents/MacOS/TypeFlow").path, CommandLine.unsafeArgv)
+        // execv returns only on failure. Restore the working bundle.
+        _ = renamex_np(ready.path, installed.path, UInt32(RENAME_SWAP))
+    }
+}

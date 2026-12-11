@@ -90,9 +90,28 @@ private struct PreferencesRootView: View {
                 .tabItem {
                     Label("实时测试台", systemImage: "bolt.horizontal.circle")
                 }
+            SoftwareUpdatesView()
+                .tabItem { Label("软件更新", systemImage: "arrow.down.circle") }
         }
         .padding(14)
         .frame(minWidth: 640, minHeight: 440)
+    }
+}
+
+private struct SoftwareUpdatesView: View {
+    @ObservedObject private var updater = DesktopUpdater.shared
+    @AppStorage(DesktopUpdater.preference) private var enabled = false
+
+    var body: some View {
+        Form {
+            Text("当前版本 v\(UpdateClient.currentAppVersion)")
+            Toggle("后台下载更新", isOn: $enabled)
+                .onChange(of: enabled) { _ in updater.configure() }
+            Text("下载时可继续输入，校验通过后在下次启动输入法进程时安装。")
+            Button("立即检查") { Task { await updater.check() } }
+                .disabled(!enabled || updater.checking)
+            Text(updater.status).textSelection(.enabled)
+        }.padding()
     }
 }
 
