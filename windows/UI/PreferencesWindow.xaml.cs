@@ -6,7 +6,8 @@ namespace TypeFlow.UI;
 
 public partial class PreferencesWindow : Window
 {
-    private bool _loadingUi;
+    private bool _loadingUi = true;
+    private CancellationTokenSource? _playRequest;
     private CancellationTokenSource? _latencyDiagnosis;
 
     public PreferencesWindow()
@@ -19,6 +20,7 @@ public partial class PreferencesWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         _latencyDiagnosis?.Cancel();
+        _playRequest?.Cancel();
         base.OnClosed(e);
     }
 
@@ -38,7 +40,7 @@ public partial class PreferencesWindow : Window
         {
             var cfg = ConfigStore.Shared.Config;
             HostUrlBox.Text = cfg.HostUrl;
-            AccessTokenBox.Text = cfg.AccessToken;
+            AccessTokenBox.Password = cfg.AccessToken;
 
             ProfilesListBox.ItemsSource = cfg.CachedProfiles.ToList();
             if (!string.IsNullOrEmpty(cfg.SelectedProfileId))
@@ -54,6 +56,7 @@ public partial class PreferencesWindow : Window
             CapsLockDoubleTapCheck.IsEnabled = cfg.EnableCapsLockTrigger;
 
             int autoPauseMs = Math.Clamp(cfg.AutoPauseDelayMs, 250, 1500);
+            PausePreviewCheck.IsChecked = cfg.EnablePausePreview;
             AutoPauseTriggerCheck.IsChecked = cfg.EnableAutoPauseTrigger;
             AutoPauseDelaySlider.Value = autoPauseMs;
             AutoPauseDelaySlider.IsEnabled = cfg.EnableAutoPauseTrigger;
@@ -70,6 +73,7 @@ public partial class PreferencesWindow : Window
             TermsCountText.Text = $"当前已保护 {cfg.ProtectedTerms.Count} 个词汇";
             PlayModelLabel.Text = $"当前模型：{cfg.GetActiveProfileDisplayName()}";
             AutoCheckUpdatesCheck.IsChecked = cfg.AutoCheckUpdates;
+            SilentUpdatesCheck.IsChecked = cfg.SilentAppUpdates;
             VersionStatusText.Text = $"当前版本：v{UpdateManager.CurrentVersion}";
         }
         finally
@@ -81,7 +85,15 @@ public partial class PreferencesWindow : Window
     private async void SaveAndSyncBtn_Click(object sender, RoutedEventArgs e)
     {
         var url = HostUrlBox.Text.Trim();
-        var token = AccessTokenBox.Text.Trim();
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp) ||
+            string.IsNullOrWhiteSpace(uri.Host))
+        {
+            SyncStatusText.Text = "请输入完整的 http:// 或 https:// 主机地址。";
+            HostUrlBox.Focus();
+            return;
+        }
+        var token = AccessTokenBox.Password.Trim();
         ConfigStore.Shared.Update(cfg =>
         {
             cfg.HostUrl = url;
@@ -103,7 +115,7 @@ public partial class PreferencesWindow : Window
                 }
             });
             LoadFromStore();
-            SyncStatusText.Text = $"已连接，同步到 {resp.Profiles.Count} 个预留模型接口";
+            SyncStatusText.Text = $"已连接，已同步 {resp.Profiles.Count} 个模型";
         }
         catch (Exception ex)
         {
@@ -128,7 +140,11 @@ public partial class PreferencesWindow : Window
     private void AutoCheckUpdatesCheck_Changed(object sender, RoutedEventArgs e)
     {
         if (_loadingUi) return;
-        ConfigStore.Shared.Update(cfg => cfg.AutoCheckUpdates = AutoCheckUpdatesCheck.IsChecked == true);
+        ConfigStore.Shared.Update(cfg =>
+        {
+            cfg.AutoCheckUpdates = AutoCheckUpdatesCheck.IsChecked == true;
+            cfg.SilentAppUpdates = SilentUpdatesCheck.IsChecked == true;
+        });
     }
 
     private async void CheckUpdateBtn_Click(object sender, RoutedEventArgs e)
@@ -177,6 +193,7 @@ public partial class PreferencesWindow : Window
             cfg.EnableDoubleTapRightShift = DoubleRightShiftCheck.IsChecked == true;
             cfg.EnableCapsLockTrigger = capsEnabled;
             cfg.EnableCapsLockDoubleTapAction = CapsLockDoubleTapCheck.IsChecked == true;
+            cfg.EnablePausePreview = PausePreviewCheck.IsChecked == true;
             cfg.EnableAutoPauseTrigger = autoPauseEnabled;
             cfg.EnableAutoBoundaryTrigger = AutoBoundaryTriggerCheck.IsChecked == true;
             cfg.SuppressTrailingPeriod = SuppressPeriodCheck.IsChecked == true;
@@ -221,8 +238,18 @@ public partial class PreferencesWindow : Window
 
     private async void PlayRunBtn_Click(object sender, RoutedEventArgs e)
     {
+        if (_playRequest is not null)
+        {
+            _playRequest.Cancel();
+            return;
+        }
         var input = PlayInputBox.Text;
-        if (string.IsNullOrWhiteSpace(input)) return;
+        if (string.IsNullOrWhiteSpace(input))
+        {
+            PlayMetricsText.Text = "请先输入要测试的文本。";
+            PlayInputBox.Focus();
+            return;
+        }
 
         var action = TransformAction.Convert;
         if (PlayActionCombo.SelectedItem is ComboBoxItem item && item.Tag is string tag)
@@ -235,8 +262,9 @@ public partial class PreferencesWindow : Window
             };
         }
 
-        PlayRunBtn.IsEnabled = false;
-        PlayRunBtn.Content = "转换中…";
+        using var request = new CancellationTokenSource();
+        _playRequest = request;
+        PlayRunBtn.Content = "取消测试";
         PlayMetricsText.Text = "";
         PlayOutputBox.Text = "";
 
@@ -251,10 +279,14 @@ public partial class PreferencesWindow : Window
                 {
                     PlayOutputBox.Text = FormatCandidates(partials);
                 }),
-                CancellationToken.None);
+                request.Token);
 
             PlayOutputBox.Text = FormatCandidates(result.Candidates);
             PlayMetricsText.Text = $"首字 {result.TtftMs}ms · 总耗时 {result.TotalMs}ms";
+        }
+        catch (OperationCanceledException) when (request.IsCancellationRequested)
+        {
+            PlayMetricsText.Text = "测试已取消";
         }
         catch (Exception ex)
         {
@@ -262,7 +294,7 @@ public partial class PreferencesWindow : Window
         }
         finally
         {
-            PlayRunBtn.IsEnabled = true;
+            _playRequest = null;
             PlayRunBtn.Content = "运行测试";
         }
     }
@@ -292,7 +324,7 @@ public partial class PreferencesWindow : Window
             var config = new TypeFlowConfig
             {
                 HostUrl = HostUrlBox.Text.Trim(),
-                AccessToken = AccessTokenBox.Text.Trim(),
+                AccessToken = AccessTokenBox.Password.Trim(),
                 SelectedProfileId = ConfigStore.Shared.Config.SelectedProfileId
             };
             var report = await HostClient.Shared.DiagnoseLatencyAsync(config, diagnosis.Token);

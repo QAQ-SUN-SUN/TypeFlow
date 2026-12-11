@@ -16,6 +16,13 @@ permissions:
   contents: write
 
 jobs:
+  test-macos-input:
+    name: macOS input and offline queue tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test
+
   test-host-server:
     name: Host Server Unit Tests
     runs-on: ubuntu-latest
@@ -24,6 +31,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Exercise offline Rime commits through the production shim
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y librime-dev librime-data
+          python3 Tests/Rime/test_offline.py
       - name: Run host server tests
         run: python3 -m unittest discover -s server -p "test_*.py" -v
 
@@ -65,9 +77,13 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
+      - name: Verify outbound privacy gate
+        run: dotnet run --project Tests/WindowsPrivacy --configuration Release
       - name: Publish single-file TypeFlow.exe
         shell: pwsh
-        run: ./windows/scripts/build_windows.ps1 -SelfContained
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
+        run: ./windows/scripts/build_windows.ps1 -SelfContained -ReleaseTag $env:RELEASE_TAG
       - name: Upload Windows EXE artifact
         uses: actions/upload-artifact@v4
         with:
@@ -109,6 +125,8 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Build unsigned IPA
+        env:
+          TYPEFLOW_RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
         run: |
           chmod +x ios/scripts/build_unsigned_ipa.sh
           ./ios/scripts/build_unsigned_ipa.sh
@@ -118,10 +136,29 @@ jobs:
           name: TypeFlow-iOS-Unsigned-IPA
           path: ios/dist/TypeFlow-iOS-unsigned.ipa
 
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: iDvel/rime-ice
+          ref: 31ab2d1b4d0b12e94ec7346d9994998c4b02ff25
+          path: build/vendor/rime-ice
+          persist-credentials: false
+      - name: Build universal input method
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || 'v0.5.0' }}
+        run: bash scripts/package_macos.sh "$RELEASE_TAG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TypeFlow-macOS-universal
+          path: build/TypeFlow-macOS-universal.zip
+
   publish-release:
     name: Publish GitHub Release & Update Manifest
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '')
-    needs: [test-host-server, build-windows, build-windows-tsf, build-ios-unsigned]
+    needs: [test-host-server, test-macos-input, build-macos, build-windows, build-windows-tsf, build-ios-unsigned]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -136,8 +173,10 @@ jobs:
         run: |
           mkdir -p release-upload
           cp release-artifacts/TypeFlow-Windows-x64/TypeFlow.exe release-upload/TypeFlow.exe
+          cp release-artifacts/TypeFlow-macOS-universal/TypeFlow-macOS-universal.zip release-upload/
           cp release-artifacts/TypeFlow-Windows-TSF-x64/TypeFlow-Windows-TSF-x64.zip release-upload/TypeFlow-Windows-TSF-x64.zip
           cp release-artifacts/TypeFlow-iOS-Unsigned-IPA/TypeFlow-iOS-unsigned.ipa release-upload/TypeFlow-iOS-unsigned.ipa
+          cp 使用说明.md release-upload/TypeFlow-User-Guide-zh.md
 
           TSF_DLL_PATH="release-artifacts/TypeFlow-Windows-TSF-x64/dist/TypeFlowTSF.dll"
           if [ ! -f "$TSF_DLL_PATH" ]; then
@@ -163,6 +202,12 @@ jobs:
           tsf_zip_sha = sha256_file("release-upload/TypeFlow-Windows-TSF-x64.zip")
           tsf_dll_sha = sha256_file(tsf_dll_path) if os.path.exists(tsf_dll_path) else ""
           ipa_sha = sha256_file("release-upload/TypeFlow-iOS-unsigned.ipa")
+          import zipfile
+          with zipfile.ZipFile("release-upload/TypeFlow-Windows-x64.zip", "w", zipfile.ZIP_DEFLATED) as bundle:
+              bundle.write("release-upload/TypeFlow.exe", "TypeFlow.exe")
+              with zipfile.ZipFile("release-upload/TypeFlow-Windows-TSF-x64.zip") as tsf:
+                  for name in ("TypeFlowTSF.dll", "install_tsf.ps1", "uninstall_tsf.ps1"):
+                      bundle.writestr(name, tsf.read(name))
 
           manifest = {
               "schema_version": 1,
@@ -192,10 +237,15 @@ jobs:
                       },
                   },
                   "macos": {
-                      "install_strategy": "macos-dmg-or-sparkle",
+                      "install_strategy": "macos-next-launch",
                       "sparkle_appcast_url": None,
                       "assets": {
-                          "app_package": None,
+                          "app_package": {
+                              "name": "TypeFlow-macOS-universal.zip",
+                              "url": f"{base}/TypeFlow-macOS-universal.zip",
+                              "sha256": sha256_file("release-upload/TypeFlow-macOS-universal.zip"),
+                              "size": os.path.getsize("release-upload/TypeFlow-macOS-universal.zip"),
+                          },
                       },
                   },
                   "ios": {
@@ -222,8 +272,11 @@ jobs:
 
           with open("release-upload/SHA256SUMS.txt", "w", encoding="utf-8") as f:
               f.write(f"{exe_sha}  TypeFlow.exe\n")
+              f.write(f"{sha256_file('release-upload/TypeFlow-macOS-universal.zip')}  TypeFlow-macOS-universal.zip\n")
               f.write(f"{tsf_zip_sha}  TypeFlow-Windows-TSF-x64.zip\n")
               f.write(f"{ipa_sha}  TypeFlow-iOS-unsigned.ipa\n")
+              for name in ("TypeFlow-Windows-x64.zip", "TypeFlow-User-Guide-zh.md"):
+                  f.write(f"{sha256_file('release-upload/' + name)}  {name}\n")
           PY
       - name: Create or update GitHub Release
         env:
@@ -234,6 +287,7 @@ jobs:
             gh release upload "$RELEASE_TAG" release-upload/* --clobber
           else
             gh release create "$RELEASE_TAG" release-upload/* \
+              --target "$GITHUB_SHA" \
               --title "TypeFlow $RELEASE_TAG" \
               --generate-notes
           fi

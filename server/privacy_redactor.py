@@ -159,13 +159,17 @@ def is_sensitive(
         return True, "email"
 
     # OTP / Verification code
+    if re.search(r"(?:验证码|动态码|校验码|verification code|otp)\s*[:：]?\s*[a-z0-9]{4,8}", s, re.I):
+        return True, "otp"
     if _PURE_OTP_RE.match(s):
         return True, "otp"
     if ctx and _OTP_CONTEXT_RE.search(ctx) and _OTP_TOKEN_RE.match(s) and any(c.isdigit() for c in s):
         return True, "otp"
 
     # Password context cue
-    if ctx and _PASSWORD_CONTEXT_RE.search(ctx) and len(s) >= 4:
+    if re.search(r"(?:密码|口令|password|passwd|pwd|secret|token|api[_ ]?key)\s*(?:[:=：]|是)\s*\S+", s, re.I):
+        return True, "password"
+    if ctx and ctx != s and _PASSWORD_CONTEXT_RE.search(ctx) and len(s) >= 4:
         return True, "password"
 
     # High-entropy password / secret string
@@ -206,6 +210,9 @@ def is_event_sensitive(
         (str(event.get("original_text", "") or ""), prev_text),
         (str(event.get("kept_text", "") or ""), prev_text),
     ]
+    drafts = event.get("drafts")
+    if isinstance(drafts, list):
+        fields_to_check.extend((draft, prev_text) for draft in drafts if isinstance(draft, str))
     for value, hint in fields_to_check:
         if not value:
             continue

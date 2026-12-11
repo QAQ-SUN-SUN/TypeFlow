@@ -85,6 +85,7 @@ public sealed class TypeFlowConfig
     public bool EnableCapsLockTrigger { get; set; } = true;
     public bool EnableCapsLockDoubleTapAction { get; set; } = false;
     public bool EnableDoubleTapRightShift { get; set; } = true;
+    public bool EnablePausePreview { get; set; }
     public bool EnableAutoPauseTrigger { get; set; } = false;
     public int AutoPauseDelayMs { get; set; } = 500;
     public bool EnableAutoBoundaryTrigger { get; set; } = false;
@@ -94,6 +95,7 @@ public sealed class TypeFlowConfig
     public double CandidateAutoHideSeconds { get; set; } = 4.5;
     public bool IsEnabled { get; set; } = true;
     public bool AutoCheckUpdates { get; set; } = true;
+    public bool SilentAppUpdates { get; set; }
     public string UpdateChannel { get; set; } = "stable";
     public string UpdateRepo { get; set; } = "QAQ-SUN-SUN/TypeFlow";
     public List<string> ProtectedTerms { get; set; } = [];
@@ -147,6 +149,7 @@ public sealed class TypeFlowConfig
         EnableCapsLockTrigger = EnableCapsLockTrigger,
         EnableCapsLockDoubleTapAction = EnableCapsLockDoubleTapAction,
         EnableDoubleTapRightShift = EnableDoubleTapRightShift,
+        EnablePausePreview = EnablePausePreview,
         EnableAutoPauseTrigger = EnableAutoPauseTrigger,
         AutoPauseDelayMs = Math.Clamp(AutoPauseDelayMs, 250, 1500),
         EnableAutoBoundaryTrigger = EnableAutoBoundaryTrigger,
@@ -156,6 +159,7 @@ public sealed class TypeFlowConfig
         CandidateAutoHideSeconds = CandidateAutoHideSeconds,
         IsEnabled = IsEnabled,
         AutoCheckUpdates = AutoCheckUpdates,
+        SilentAppUpdates = SilentAppUpdates,
         UpdateChannel = string.IsNullOrWhiteSpace(UpdateChannel) ? "stable" : UpdateChannel,
         UpdateRepo = string.IsNullOrWhiteSpace(UpdateRepo) ? "QAQ-SUN-SUN/TypeFlow" : UpdateRepo,
         ProtectedTerms = [.. ProtectedTerms]

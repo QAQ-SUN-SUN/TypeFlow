@@ -3,7 +3,15 @@ import UIKit
 
 final class KeyboardViewController: UIInputViewController {
     private let viewModel = KeyboardViewModel()
+    private var previewDocument: UUID?
+    private var preview: (text: String, config: TypeFlowConfig, task: Task<HostStreamResult, Error>)?
     private var hostingController: UIHostingController<KeyboardView>?
+
+    private var privateField: Bool {
+        let trait = textDocumentProxy.textContentType
+        return textDocumentProxy.isSecureTextEntry == true || trait == .password || trait == .newPassword ||
+            trait == .oneTimeCode || trait == .creditCardNumber
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -30,8 +38,58 @@ final class KeyboardViewController: UIInputViewController {
         viewModel.refreshConfig()
     }
 
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        stopPreview()
+        viewModel.cancel()
+    }
+
+    override func textDidChange(_ textInput: UITextInput?) {
+        super.textDidChange(textInput)
+        if let previewDocument, previewDocument != textDocumentProxy.documentIdentifier { stopPreview() }
+    }
+
+    private func stopPreview() {
+        preview?.task.cancel()
+        preview = nil
+        previewDocument = nil
+        viewModel.previewEnabled = false
+    }
+
+    func togglePreview() {
+        if viewModel.previewEnabled {
+            stopPreview()
+        } else if hasFullAccess && !privateField {
+            previewDocument = textDocumentProxy.documentIdentifier
+            viewModel.previewEnabled = true
+            didEditText()
+        }
+    }
+
+    func didEditText() {
+        if viewModel.activeTask != nil { viewModel.cancel() }
+        preview?.task.cancel()
+        preview = nil
+        let document = textDocumentProxy.documentIdentifier
+        guard previewDocument == document, viewModel.previewEnabled else { stopPreview(); return }
+        guard hasFullAccess, !privateField, textDocumentProxy.selectedText == nil,
+              let segment = grabSegment(for: .convert), (6...128).contains(segment.text.count),
+              segment.text.utf8.allSatisfy({ (97...122).contains($0) }) else { return }
+        let config = ConfigStore.shared.config
+        let task = Task { @MainActor [weak self] in
+            try await Task.sleep(nanoseconds: 600_000_000)
+            guard let self, self.hasFullAccess, self.textDocumentProxy.documentIdentifier == document,
+                  !self.privateField, self.grabSegment(for: .convert)?.text == segment.text,
+                  !LocalPrivacyRedactor.isSensitive(text: segment.text, contextHint: self.textDocumentProxy.documentContextBeforeInput ?? "")
+            else { throw CancellationError() }
+            return try await HostClient.shared.streamTransform(input: segment.text, action: .convert, config: config) { _ in }
+        }
+        preview = (segment.text, config, task)
+    }
+
     @MainActor
     func triggerTransform(action: TransformAction) {
+        guard !privateField else { return }
         guard hasFullAccess else {
             viewModel.barState = .error(message: "请在系统设置中为 TypeFlow 开启「允许完全访问」")
             return
@@ -45,25 +103,39 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
 
+        if LocalPrivacyRedactor.isSensitive(text: grabbed.text, contextHint: textDocumentProxy.documentContextBeforeInput ?? "") {
+            viewModel.barState = .error(message: "内容受本地隐私保护")
+            return
+        }
         let config = ConfigStore.shared.config
+        let document = textDocumentProxy.documentIdentifier
+        let reusable = action == .convert && previewDocument == document && preview?.text == grabbed.text && preview?.config == config ? preview?.task : nil
+        if reusable == nil { preview?.task.cancel() }
+        preview = nil
         viewModel.barState = .loading(action: action, preview: "")
 
         viewModel.activeTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let result = try await HostClient.shared.streamTransform(
-                    input: grabbed.text,
-                    action: action,
-                    config: config
-                ) { partials in
-                    let first = partials.first ?? ""
-                    Task { @MainActor in
-                        guard !Task.isCancelled else { return }
-                        self.viewModel.barState = .loading(action: action, preview: first)
+                let result: HostStreamResult
+                if let reusable {
+                    result = try await reusable.value
+                } else {
+                    result = try await HostClient.shared.streamTransform(
+                        input: grabbed.text,
+                        action: action,
+                        config: config
+                    ) { partials in
+                        let first = partials.first ?? ""
+                        Task { @MainActor in
+                            guard !Task.isCancelled else { return }
+                            self.viewModel.barState = .loading(action: action, preview: first)
+                        }
                     }
-                }
 
-                guard !Task.isCancelled, let primary = result.candidates.first else { return }
+                }
+                guard !Task.isCancelled, self.textDocumentProxy.documentIdentifier == document,
+                      self.grabSegment(for: action)?.text == grabbed.text, let primary = result.candidates.first else { return }
                 await MainActor.run {
                     self.replaceInDocument(deleteCount: grabbed.deleteCount, newText: primary)
                     self.viewModel.originalText = grabbed.text
@@ -79,6 +151,7 @@ final class KeyboardViewController: UIInputViewController {
                 return
             } catch {
                 await MainActor.run {
+                    guard !Task.isCancelled else { return }
                     self.viewModel.activeTask = nil
                     self.viewModel.barState = .error(message: error.localizedDescription)
                 }

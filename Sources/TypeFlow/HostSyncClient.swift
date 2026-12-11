@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 public struct SyncedLexiconEntry: Codable, Identifiable, Equatable {
     public let id: String
@@ -46,16 +47,18 @@ public final class HostSyncClient: ObservableObject {
     private let learningVersionKey = "com.local.inputmethod.TypeFlow.learningVersion.v1"
     private var backgroundTask: Task<Void, Never>?
     private var idleRedeployTask: Task<Void, Never>?
-    private var pendingEvents: [[String: Any]] = []
+    private var pendingEvents = LearningEventQueue<[String: Any]>(capacity: 200)
     private var learningVersion: Int = 0
     private var lastTypingUptime: TimeInterval = 0
-    private let maxPendingEvents = 200
+    private var flushScheduled = false
+    private var flushInFlight = false
+    private var nextAutomaticFlush: TimeInterval = 0
 
-    private init() {
+    init(session: URLSession? = nil) {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 20
-        self.session = URLSession(configuration: cfg)
+        self.session = session ?? URLSession(configuration: cfg)
         self.lexiconVersion = UserDefaults.standard.integer(forKey: versionDefaultsKey)
         self.learningVersion = UserDefaults.standard.integer(forKey: learningVersionKey)
     }
@@ -116,6 +119,11 @@ public final class HostSyncClient: ObservableObject {
             "final_text": finalText
         ]
         enqueueLearningEvent(ev)
+    }
+
+    public func recordMultiRetype(drafts: [String], segmentedCode: String, text: String, bundleID: String?) {
+        guard !LocalPrivacyRedactor.shouldDropEvent(fields: drafts + [segmentedCode, text], bundleID: bundleID) else { return }
+        enqueueLearningEvent(["type": "multi_retype", "drafts": drafts, "final_code": segmentedCode, "final_text": text])
     }
 
     public func recordAIFix(
@@ -225,61 +233,58 @@ public final class HostSyncClient: ObservableObject {
         return false
     }
 
-    private func enqueueLearningEvent(_ event: [String: Any]) {
-        if pendingEvents.count >= maxPendingEvents {
-            pendingEvents.removeFirst(pendingEvents.count - maxPendingEvents + 1)
-        }
+    func enqueueLearningEvent(_ event: [String: Any]) {
         pendingEvents.append(event)
-        if pendingEvents.count >= 15 {
+        if pendingEvents.count >= 15 && !flushScheduled && !flushInFlight && ProcessInfo.processInfo.systemUptime >= nextAutomaticFlush {
+            flushScheduled = true
             let cfg = ConfigStore.shared.config
             Task { [weak self] in
+                self?.flushScheduled = false
                 await self?.flushLearningEvents(config: cfg)
             }
         }
     }
 
     public func flushLearningEvents(config: TypeFlowConfig) async {
-        guard !pendingEvents.isEmpty,
+        guard !flushInFlight, pendingEvents.count > 0,
               config.enableAutoLexiconSync,
               let base = normalizedBaseURL(from: config.hostServerURL) else {
             return
         }
-        let batch = pendingEvents
-        pendingEvents.removeAll()
+        nextAutomaticFlush = ProcessInfo.processInfo.systemUptime + 5
+        flushInFlight = true
+        defer { flushInFlight = false }
+        let batch = pendingEvents.snapshot()
 
         let url = base.appendingPathComponent("v1/learning/events")
         var req = authorizedRequest(url: url, method: "POST", token: config.hostAccessToken)
         let payload: [String: Any] = [
             "device_id": "macos-\(Host.current().localizedName ?? "mac")",
-            "events": batch
+            "events": batch.events
         ]
         do {
             req.httpBody = try JSONSerialization.data(withJSONObject: payload)
             let (_, response) = try await session.data(for: req)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                // Re-queue on transient server error
-                if pendingEvents.count + batch.count <= maxPendingEvents {
-                    pendingEvents.insert(contentsOf: batch, at: 0)
-                }
+            if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                pendingEvents.acknowledge(through: batch.lastID)
+                nextAutomaticFlush = 0
             }
         } catch {
-            if pendingEvents.count + batch.count <= maxPendingEvents {
-                pendingEvents.insert(contentsOf: batch, at: 0)
-            }
+            // Offline: the ring retains the newest events for the next scheduled flush.
         }
     }
 
-    private func scheduleIdleRedeploy() {
+    func scheduleIdleRedeploy() {
         idleRedeployTask?.cancel()
         idleRedeployTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
                 let idle = ProcessInfo.processInfo.systemUptime - self.lastTypingUptime
                 if idle >= 3.0 {
-                    await Task.detached(priority: .utility) {
-                        _ = RimeEngine.shared.redeploy()
+                    let deployed = await Task.detached(priority: .utility) {
+                        RimeEngine.shared.redeploy(whenIdle: true)
                     }.value
-                    return
+                    if deployed || !RimeEngine.shared.isAvailable { return }
                 }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
@@ -427,6 +432,7 @@ public final class HostSyncClient: ObservableObject {
         guard let base = normalizedBaseURL(from: config.hostServerURL) else {
             throw HostSyncError.invalidHostURL
         }
+        guard !LocalPrivacyRedactor.shouldDropEvent(fields: [term, pinyin, note]) else { throw LLMError.sensitiveInput }
         let url = base.appendingPathComponent("v1/lexicon/sync")
         var req = authorizedRequest(url: url, method: "POST", token: config.hostAccessToken)
         let payload: [String: Any] = [

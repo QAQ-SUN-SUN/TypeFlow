@@ -55,7 +55,13 @@ public struct RimeKeyResult {
 public final class RimeEngine {
     public static let shared = RimeEngine()
 
-    private let lock = NSLock()
+    private let lock = NSRecursiveLock()
+    private var composingSessions: Set<TFRimeSessionId> = []
+
+    // Hold across a complete input event so maintenance cannot start between API calls.
+    func beginTyping() -> Bool { lock.try() }
+    func endTyping() { lock.unlock() }
+
     private var initialized = false
     private(set) public var isAvailable = false
     private(set) public var loadedLibraryPath: String?
@@ -135,13 +141,16 @@ public final class RimeEngine {
         }
     }
 
-    public func redeploy() -> Bool {
+    public func redeploy(whenIdle: Bool = false) -> Bool {
         ensureStarted()
         lock.lock()
         defer { lock.unlock() }
         guard isAvailable else { return false }
 
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.0"
+        if whenIdle && !composingSessions.isEmpty { return false }
+        composingSessions.removeAll()
+        prepareDirectoriesAndConfigs()
         let ok = sharedDataDir.path.withCString { sharedC in
             userDataDir.path.withCString { userC in
                 logDir.path.withCString { logC in
@@ -206,6 +215,7 @@ public final class RimeEngine {
         lock.lock()
         defer { lock.unlock() }
         guard isAvailable, sessionID != 0 else { return }
+        composingSessions.remove(sessionID)
         tf_rime_destroy_session(sessionID)
     }
 
@@ -231,6 +241,7 @@ public final class RimeEngine {
         lock.lock()
         defer { lock.unlock() }
         guard isAvailable, sessionID != 0 else { return }
+        composingSessions.remove(sessionID)
         tf_rime_clear_composition(sessionID)
     }
 
@@ -238,6 +249,7 @@ public final class RimeEngine {
         lock.lock()
         defer { lock.unlock() }
         guard isAvailable, sessionID != 0 else { return nil }
+        composingSessions.remove(sessionID)
         _ = tf_rime_commit_composition(sessionID)
         return takeCommitLocked(sessionID: sessionID)
     }
@@ -300,6 +312,7 @@ public final class RimeEngine {
         var raw = TFRimeState()
         guard tf_rime_get_state(sessionID, &raw) else { return .empty }
         defer { tf_rime_free_state(&raw) }
+        if raw.is_composing { composingSessions.insert(sessionID) } else { composingSessions.remove(sessionID) }
 
         var items: [RimeCandidateItem] = []
         if raw.num_candidates > 0, let ptr = raw.candidates {
@@ -361,14 +374,30 @@ public final class RimeEngine {
         let bundledRime = URL(fileURLWithPath: resPath).appendingPathComponent("rime", isDirectory: true)
         let seedFiles = [
             ("default.custom.yaml", false),
+            ("typeflow_user.schema.yaml", true),
+            ("typeflow_shortcodes.schema.yaml", true),
             ("typeflow_pinyin.schema.yaml", true),
             ("typeflow_pinyin.custom.yaml", false),
+            ("typeflow_shortcodes.dict.yaml", false),
             ("typeflow_user.dict.yaml", false)
         ]
         for (name, overwrite) in seedFiles {
             let src = bundledRime.appendingPathComponent(name)
             let dst = userDataDir.appendingPathComponent(name)
             guard fm.fileExists(atPath: src.path) else { continue }
+            if name == "typeflow_pinyin.schema.yaml", var schema = try? String(contentsOf: src, encoding: .utf8),
+               let start = schema.range(of: "    # 常见盲打"), let end = schema.range(of: "# 主翻译器") {
+                if UserDefaults.standard.bool(forKey: "typeflow.strictPinyin") {
+                    schema.removeSubrange(start.lowerBound..<end.lowerBound)
+                } else if let patch = try? String(contentsOf: userDataDir.appendingPathComponent("typeflow_typo.custom.yaml"), encoding: .utf8) {
+                    let rules = patch.components(separatedBy: .newlines).filter {
+                        $0.range(of: #"^    - derive/[a-z]+\$?/[a-z]+/$"#, options: .regularExpression) != nil
+                    }
+                    schema.insert(contentsOf: rules.joined(separator: "\n") + "\n", at: end.lowerBound)
+                }
+                try? schema.write(to: dst, atomically: true, encoding: .utf8)
+                continue
+            }
             if overwrite && fm.fileExists(atPath: dst.path) {
                 try? fm.removeItem(at: dst)
             }

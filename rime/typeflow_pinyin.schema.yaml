@@ -17,6 +17,8 @@ schema:
     - 自动挂载跨端同步个人词库（typeflow_user.dict.yaml）
   dependencies:
     - melt_eng
+    - typeflow_shortcodes
+    - typeflow_user
 
 switches:
   - name: ascii_mode
@@ -43,7 +45,9 @@ engine:
     - punct_segmentor
     - fallback_segmentor
   translators:
+    - echo_translator
     - punct_translator
+    - table_translator@shortcodes
     - script_translator
     - table_translator@melt_eng
     - table_translator@typeflow_user
@@ -116,12 +120,25 @@ typeflow_user:
   enable_user_dict: false
   initial_quality: 2.0
 
+shortcodes:
+  dictionary: typeflow_shortcodes
+  enable_completion: false
+  enable_sentence: false
+  enable_user_dict: false
+  initial_quality: 100
+
 punctuator:
+  digit_separators: ".:,"
   import_preset: default
+
+editor:
+  bindings:
+    Return: commit_raw_input
 
 key_binder:
   import_preset: default
   bindings:
+    - { when: composing, accept: Tab, send: Control+Right }
     - { when: paging, accept: minus, send: Page_Up }
     - { when: has_menu, accept: equal, send: Page_Down }
 
@@ -129,4 +146,5 @@ recognizer:
   import_preset: default
   patterns:
     email: "^[A-Za-z][-_.0-9A-Za-z]*@.*$"
+    path: '^(?:[A-Za-z]:[\\/]|~/|/|\\\\).+$'
     url: "^(www[.]|https?:|ftp[.:]|mailto:|file:).*$|^[a-z]+[.].+$"

@@ -15,6 +15,9 @@ public partial class App : System.Windows.Application
     private FloatingCandidateWindow? _hud;
     private PreferencesWindow? _prefsWindow;
     private UpdateCheckResult? _availableUpdate;
+    private QuietAppUpdate? _pendingUpdate;
+    private CancellationTokenSource? _updateChecks;
+    private (bool Auto, bool Silent, string Host, string Token, string Channel, string Repo) _updateSettings;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -60,16 +63,17 @@ public partial class App : System.Windows.Application
             RunOnUi(() => _hud?.HideImmediate());
 
         SetupTrayIcon();
-        ConfigStore.Shared.ConfigChanged += () => Dispatcher.Invoke(RebuildTrayMenu);
+        ConfigStore.Shared.ConfigChanged += () => Dispatcher.Invoke(() =>
+        {
+            RebuildTrayMenu();
+            ConfigureUpdateChecks();
+        });
 
         TsfIpcServer.Shared.Start();
         _engine.Start();
         ShowPreferences();
         _ = SyncProfilesQuietlyAsync();
-        if (ConfigStore.Shared.Config.AutoCheckUpdates)
-        {
-            _ = CheckUpdatesQuietlyAsync();
-        }
+        ConfigureUpdateChecks();
     }
 
     private void RunOnUi(Action action)
@@ -196,7 +200,8 @@ public partial class App : System.Windows.Application
         var updateLabel = _availableUpdate is { HasUpdate: true }
             ? $"立即更新到 v{_availableUpdate.LatestVersion}…"
             : $"检查更新 (v{UpdateManager.CurrentVersion})…";
-        var updateItem = new System.Windows.Forms.ToolStripMenuItem(updateLabel);
+        var updateItem = new System.Windows.Forms.ToolStripMenuItem(_pendingUpdate is null
+            ? updateLabel : $"v{_availableUpdate?.LatestVersion} 已就绪，退出后更新");
         updateItem.Click += (_, _) => _ = CheckAndPromptUpdateAsync(interactive: true);
         menu.Items.Add(updateItem);
 
@@ -240,29 +245,74 @@ public partial class App : System.Windows.Application
         }
     }
 
-    private async Task CheckUpdatesQuietlyAsync()
+    private void ConfigureUpdateChecks()
     {
+        var cfg = ConfigStore.Shared.Config;
+        var settings = (cfg.AutoCheckUpdates, cfg.SilentAppUpdates, cfg.HostUrl, cfg.AccessToken, cfg.UpdateChannel, cfg.UpdateRepo);
+        if (_updateSettings == settings) return;
+        _updateSettings = settings;
+        StopUpdateChecks();
+        _availableUpdate = null;
+        RebuildTrayMenu();
+        if (cfg.AutoCheckUpdates)
+        {
+            _updateChecks = new CancellationTokenSource();
+            _ = CheckUpdatesQuietlyAsync(cfg.Clone(), _updateChecks);
+        }
+    }
+
+    private void StopUpdateChecks()
+    {
+        _updateChecks?.Cancel();
+        _updateChecks = null;
+        _pendingUpdate?.Discard();
+        _pendingUpdate = null;
+    }
+
+    private async Task CheckUpdatesQuietlyAsync(TypeFlowConfig cfg, CancellationTokenSource checks)
+    {
+        var ct = checks.Token;
         try
         {
-            await Task.Delay(4000);
-            var res = await UpdateManager.Shared.CheckForUpdatesAsync(ConfigStore.Shared.Config, force: false);
-            if (res.HasUpdate)
+            await Task.Delay(4000, ct);
+            do
             {
-                _availableUpdate = res;
-                RunOnUi(() =>
+                try
                 {
-                    RebuildTrayMenu();
-                    _trayIcon?.ShowBalloonTip(
-                        4500,
-                        $"TypeFlow 发现新版本 v{res.LatestVersion}",
-                        "右键托盘图标点击「立即更新」可一键升级客户端与 TSF 输入法。",
-                        System.Windows.Forms.ToolTipIcon.Info);
-                });
-            }
+                    var res = await UpdateManager.Shared.CheckForUpdatesAsync(cfg, ct: ct, trustedManifestOnly: cfg.SilentAppUpdates);
+                    ct.ThrowIfCancellationRequested();
+                    if (res.HasUpdate)
+                    {
+                        _availableUpdate = res;
+                        RebuildTrayMenu();
+                        if (cfg.SilentAppUpdates)
+                        {
+                            var pending = await Task.Run(() => QuietAppUpdate.PrepareAsync(cfg, res, ct), ct);
+                            if (ct.IsCancellationRequested) pending?.Discard();
+                            else
+                            {
+                                _pendingUpdate = pending;
+                                RebuildTrayMenu();
+                            }
+                            if (pending != null) return;
+                        }
+                        else
+                        {
+                            _trayIcon?.ShowBalloonTip(4500, $"TypeFlow 发现新版本 v{res.LatestVersion}",
+                                "右键托盘图标点击「立即更新」可升级。", System.Windows.Forms.ToolTipIcon.Info);
+                        }
+                    }
+                }
+                catch (Exception) when (!ct.IsCancellationRequested) { /* Retry without interrupting input. */ }
+                if (!cfg.SilentAppUpdates) return;
+                await Task.Delay(TimeSpan.FromHours(6), ct);
+            } while (!ct.IsCancellationRequested);
         }
-        catch
+        catch (Exception) when (ct.IsCancellationRequested) { }
+        finally
         {
-            // Ignore background check failures quietly
+            if (ReferenceEquals(_updateChecks, checks)) _updateChecks = null;
+            checks.Dispose();
         }
     }
 
@@ -302,6 +352,7 @@ public partial class App : System.Windows.Application
             var applied = await UpdateManager.Shared.ApplyUpdateAsync(res);
             if (applied.AppReplacedAndRestarting)
             {
+                StopUpdateChecks();
                 RunOnUi(ExitApp);
             }
             else if (interactive)
@@ -334,6 +385,12 @@ public partial class App : System.Windows.Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _updateChecks?.Cancel();
+        if (_pendingUpdate is { } pending)
+        {
+            try { pending.ApplyAfterExit(); }
+            catch (Exception) { pending.Discard(); }
+        }
         _engine?.Dispose();
         TsfIpcServer.Shared.Dispose();
         if (_trayIcon != null)

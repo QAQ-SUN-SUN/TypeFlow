@@ -18,6 +18,10 @@
 - 严禁提交包含 API Key 或访问令牌的本地配置文件（如 `server/config.json`）。
 - 不要提交本地构建产物与临时文件（如 `windows/bin/`、`windows/obj/`、`windows/dist/`、`ios/dist/`、`.build/`）。
 
+## 使用说明维护
+
+每次提交新功能时，必须在同一提交中同步更新根目录的《使用说明.md》，说明适用平台、入口、操作步骤、配置、验证方法及已知限制。提交前逐项对照实际界面和代码；发布时核对版本号、安装包和升级路径。
+
 ## 常用验证命令
 
 - 主机中转服务单元测试：`python3 -m unittest discover -s server -p "test_*.py" -v`

@@ -1,0 +1,31 @@
+using System.Net;
+using System.Net.Sockets;
+using TypeFlow.Core;
+
+string[] privateFields =
+[
+    "123456", "验证码 345678", "test@example.org", "13800138000", "4111 1111 1111 1111",
+    "11010519491231002X", "望京路8号楼", "sk-0123456789abcdefghijkl", "aB1!eF3#gH5$jK7%", "密码：simple"
+];
+foreach (string literal in new[] { "WoMen", "GitHub", "TypeFlow", "MacBook" })
+    if (PinyinDetector.Analyze(literal, []).IsHighConfidencePinyin) throw new Exception("Capitalized word was converted");
+if (LocalPrivacyGate.IsSensitive("我们在 GitHub 上讨论 TypeFlow"))
+    throw new Exception("Ordinary mixed text was blocked");
+using var listener = new TcpListener(IPAddress.Loopback, 0);
+listener.Start();
+var config = TypeFlowConfig.CreateDefault();
+config.HostUrl = $"http://{listener.LocalEndpoint}";
+foreach (var field in privateFields)
+{
+    if (!LocalPrivacyGate.IsSensitive(field)) throw new Exception("Missed sensitive field");
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+    try
+    {
+        await HostClient.Shared.StreamTransformAsync(field, TransformAction.Convert, config, null, timeout.Token);
+        throw new Exception("Sensitive transform completed");
+    }
+    catch (HostClientException ex) when (ex.Message.Contains("隐私保护")) { }
+    await HostClient.Shared.SendFeedbackAsync(config, "test", "switched", 1, "普通", field, "普通", timeout.Token);
+    if (listener.Pending()) throw new Exception("Sensitive text opened a network connection");
+}
+Console.WriteLine($"Blocked {privateFields.Length} sensitive transforms and feedback before connecting.");

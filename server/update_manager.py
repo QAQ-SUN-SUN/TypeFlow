@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-SERVER_VERSION = "0.4.0"
+SERVER_VERSION = "0.5.0"
 DEFAULT_REPO = "QAQ-SUN-SUN/TypeFlow"
 DEFAULT_CHANNEL = "stable"
 DEFAULT_CACHE_TTL_SECONDS = 600
@@ -262,7 +262,7 @@ class UpdateManager:
                     },
                 },
                 "macos": {
-                    "install_strategy": INSTALL_STRATEGIES["macos"],
+                    "install_strategy": mac_embedded.get("install_strategy") or INSTALL_STRATEGIES["macos"],
                     "download_url": (mac_pkg or {}).get("url", ""),
                     "sha256": (mac_pkg or {}).get("sha256", ""),
                     "sparkle_appcast_url": mac_embedded.get("sparkle_appcast_url") or None,

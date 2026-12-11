@@ -15,6 +15,7 @@ internal static class Win32Api
     public const int WM_LBUTTONDOWN = 0x0201;
     public const int WM_RBUTTONDOWN = 0x0204;
     public const uint WM_APP = 0x8000;
+    public const uint WM_TYPEFLOW_PREVIEW = WM_APP + 0x103;
     public const uint WM_TYPEFLOW_TRIGGER = WM_APP + 0x101;
 
     public const uint LLKHF_INJECTED = 0x10;

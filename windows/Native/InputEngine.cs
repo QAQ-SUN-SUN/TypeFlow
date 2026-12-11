@@ -236,7 +236,11 @@ public sealed class InputEngine : IDisposable
             // competing WPF shadow-buffer / TextInjector backspace edits.
             _rightShiftDownAlone = false;
             _shadowBuffer.Clear();
-            CancelAutoPauseTimer();
+            if (isKeyDown) {
+                CancelAutoPauseTimer();
+                if (config.EnablePausePreview && vk >= 0x41 && vk <= 0x5A)
+                    ScheduleAutoPauseTrigger(600, "", tsfMsgHwnd);
+            }
             if (_activeSession != null || _inFlightCts != null)
             {
                 CancelInFlight();
@@ -526,12 +530,12 @@ public sealed class InputEngine : IDisposable
                 _shadowBuffer.Remove(0, _shadowBuffer.Length - 300);
             }
 
-            if (appended && config.EnableAutoPauseTrigger && _inFlightCts == null && _activeSession == null)
+            if (appended && (config.EnableAutoPauseTrigger || config.EnablePausePreview) && _inFlightCts == null && _activeSession == null)
             {
                 var snapshot = _shadowBuffer.ToString();
                 if (PinyinDetector.Analyze(snapshot, config.ProtectedTerms).IsHighConfidencePinyin)
                 {
-                    ScheduleAutoPauseTrigger(config.AutoPauseDelayMs, snapshot);
+                    ScheduleAutoPauseTrigger(config.EnablePausePreview ? 600 : config.AutoPauseDelayMs, snapshot);
                 }
             }
         }
@@ -607,7 +611,7 @@ public sealed class InputEngine : IDisposable
         }
     }
 
-    private void ScheduleAutoPauseTrigger(int delayMs, string expectedBuffer)
+    private void ScheduleAutoPauseTrigger(int delayMs, string expectedBuffer, IntPtr tsfWindow = default)
     {
         CancelAutoPauseTimer();
 
@@ -643,13 +647,23 @@ public sealed class InputEngine : IDisposable
                 cts.Dispose();
 
                 var cfg = ConfigStore.Shared.Config;
-                if (!cfg.IsEnabled || !cfg.EnableAutoPauseTrigger) return;
+                if (!cfg.IsEnabled || Win32Api.GetForegroundWindow() != expectedWindow) return;
+                if (tsfWindow != IntPtr.Zero)
+                {
+                    if (cfg.EnablePausePreview && TsfIpcServer.Shared.TryGetActiveTsfMsgHwnd(out var active) && active == tsfWindow)
+                        Win32Api.PostMessage(active, Win32Api.WM_TYPEFLOW_PREVIEW, IntPtr.Zero, IntPtr.Zero);
+                    return;
+                }
+                if (!cfg.EnableAutoPauseTrigger && !cfg.EnablePausePreview) return;
                 if (TsfIpcServer.Shared.TryGetActiveTsfMsgHwnd(out _)) return;
                 if (_inFlightCts != null || _activeSession != null) return;
                 if (Win32Api.GetForegroundWindow() != expectedWindow) return;
                 if (!string.Equals(_shadowBuffer.ToString(), expectedBuffer, StringComparison.Ordinal)) return;
 
-                _ = TriggerTransformAsync(TransformAction.Convert, fromAutoTrigger: true);
+                if (cfg.EnablePausePreview)
+                    PausePreview.Shared.Start(expectedBuffer, expectedWindow, "win-hook", cfg.Clone());
+                else
+                    _ = TriggerTransformAsync(TransformAction.Convert, fromAutoTrigger: true);
             });
         });
     }
@@ -699,6 +713,10 @@ public sealed class InputEngine : IDisposable
         var targetWindow = Win32Api.GetForegroundWindow();
         var caretRect = Win32Api.GetCaretScreenRect();
         var config = ConfigStore.Shared.Config.Clone();
+
+        if (await Task.Run(() => LocalPrivacyGate.BlocksForeground(targetWindow)) ||
+            Win32Api.GetForegroundWindow() != targetWindow || _inputRevision != inputRevision)
+            return;
 
         string? grabbedText = null;
         bool fromSelection = false;
@@ -754,7 +772,9 @@ public sealed class InputEngine : IDisposable
         try
         {
             var appCategory = await Task.Run(() => WindowsAppCategory.ForWindow(targetWindow), token);
-            var result = await HostClient.Shared.StreamTimedTransformAsync(
+            var reused = action == TransformAction.Convert && config.EnablePausePreview
+                ? PausePreview.Shared.Take(grabbedText, targetWindow, "win-hook") : null;
+            var result = await (reused?.WaitAsync(token) ?? HostClient.Shared.StreamTimedTransformAsync(
                 grabbedText,
                 action,
                 config,
@@ -767,11 +787,11 @@ public sealed class InputEngine : IDisposable
                 token,
                 clientTag: "win-hook",
                 appCategory: appCategory,
-                timing: timing);
+                timing: timing));
 
             if (token.IsCancellationRequested || _inFlightCts != cts) return;
 
-            if (Win32Api.GetForegroundWindow() != targetWindow)
+            if (Win32Api.GetForegroundWindow() != targetWindow || _inputRevision != inputRevision)
             {
                 _inFlightCts = null;
                 HideHud?.Invoke();

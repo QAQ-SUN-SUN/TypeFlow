@@ -132,6 +132,9 @@ public sealed partial class HostClient
         string? appCategory = null,
         ClientTransformTiming? timing = null)
     {
+        if (LocalPrivacyGate.IsSensitive(input) || config.ProtectedTerms.Any(LocalPrivacyGate.IsSensitive) ||
+            await Task.Run(() => LocalPrivacyGate.BlocksForeground(), ct).ConfigureAwait(false))
+            throw new HostClientException("内容受本地隐私保护");
         var baseUrl = NormalizeBaseUrl(config.HostUrl);
         var sw = Stopwatch.StartNew();
         int? ttftMs = null;
@@ -267,7 +270,7 @@ public sealed partial class HostClient
         }
     }
 
-    public Task SendFeedbackAsync(
+    public async Task SendFeedbackAsync(
         TypeFlowConfig config,
         string requestId,
         string outcome,
@@ -277,9 +280,10 @@ public sealed partial class HostClient
         string accepted,
         CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(outcome)) return Task.CompletedTask;
+        if (new[] { original, rejected, accepted }.Any(value => LocalPrivacyGate.IsSensitive(value ?? "")) || string.IsNullOrWhiteSpace(outcome)) return;
+        if (await Task.Run(() => LocalPrivacyGate.BlocksForeground(), ct).ConfigureAwait(false)) return;
 
-        return SendFeedbackPayloadAsync(config, new
+        await SendFeedbackPayloadAsync(config, new
         {
             request_id = requestId ?? "",
             outcome,

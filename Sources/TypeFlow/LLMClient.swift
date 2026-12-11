@@ -1,6 +1,7 @@
 import Foundation
 
 public enum LLMError: LocalizedError {
+    case sensitiveInput
     case missingAPIKey
     case invalidURL(String)
     case httpError(statusCode: Int, body: String)
@@ -8,6 +9,7 @@ public enum LLMError: LocalizedError {
 
     public var errorDescription: String? {
         switch self {
+        case .sensitiveInput: return "内容受本地隐私保护"
         case .missingAPIKey:
             return "未配置 API Key，请在 TypeFlow 偏好设置中填写"
         case .invalidURL(let url):
@@ -46,6 +48,7 @@ public final class LLMClient {
         config: TypeFlowConfig,
         onPartial: @escaping @Sendable ([String]) -> Void
     ) async throws -> LLMStreamResult {
+        guard !LocalPrivacyRedactor.shouldDropEvent(fields: [input] + config.protectedTerms) else { throw LLMError.sensitiveInput }
         if config.useHostServer && !config.hostServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return try await streamViaHostServer(input: input, action: action, config: config, onPartial: onPartial)
         }

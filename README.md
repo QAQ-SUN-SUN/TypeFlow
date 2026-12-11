@@ -1,5 +1,7 @@
 # TypeFlow — 跨平台免切换 AI 输入法（统一主机中转架构）
 
+安装、使用、升级与故障排查请参见[《TypeFlow 各端使用说明》](使用说明.md)。
+
 平时完全保持纯英文 QWERTY 直通输入，不打断快捷键、终端、Vim 或代码编辑；需要中文/混排时盲打拼音，一键极速流式原地转换。
 
 **统一主机中转架构**：所有模型调用、Prompt 组装与 API Key 管理统一由主机端 [`server/typeflow_server.py`](server/typeflow_server.py) 负责，Windows / iOS 客户端本身**不直接调用外部模型，也不保存任何 API Key**，只需填主机地址即可一键拉取主机预留的多个模型接口并随时切换。

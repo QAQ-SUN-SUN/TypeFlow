@@ -390,6 +390,11 @@ LRESULT CALLBACK TextService::MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         return 0;
     }
 
+    if (msg == WM_TYPEFLOW_PREVIEW) {
+        if (self != nullptr) self->OnTriggerTransform(3, 0);
+        return 0;
+    }
+
     if (msg == WM_TYPEFLOW_TRIGGER) {
         if (self != nullptr) {
             self->OnTriggerTransform(wParam, lParam);
@@ -822,6 +827,20 @@ void TextService::TrackPassthroughKeyDown(WPARAM wParam, LPARAM lParam) {
 
 void TextService::OnTriggerTransform(WPARAM actionCode, LPARAM triggerTimestamp) {
     if (m_buffer.empty() || !PipeBridge::IsDaemonAlive()) {
+        return;
+    }
+    if (actionCode == 3) {
+        if (m_buffer.size() < 6) return;
+        const HWND focus = GetCurrentFocusHwnd();
+        DllAddRef();
+        try {
+            std::thread([text = m_buffer, focus]() {
+                DllRefGuard guard;
+                PipeBridge::RequestTransform(text, "preview", focus, 0);
+            }).detach();
+        } catch (...) {
+            DllRelease();
+        }
         return;
     }
     StartAsyncTransform(

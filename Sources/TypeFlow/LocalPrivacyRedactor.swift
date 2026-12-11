@@ -1,4 +1,6 @@
+#if os(macOS)
 import Carbon
+#endif
 import Foundation
 
 /// End-to-end local privacy redaction gate for macOS.
@@ -56,7 +58,11 @@ public enum LocalPrivacyRedactor {
     )
 
     public static func isSecureInputActive() -> Bool {
-        IsSecureEventInputEnabled()
+#if os(macOS)
+        return IsSecureEventInputEnabled()
+#else
+        return false // UIKit substitutes the system keyboard in secure text fields.
+#endif
     }
 
     public static func isSensitiveApp(bundleID: String?) -> Bool {
@@ -108,9 +114,13 @@ public enum LocalPrivacyRedactor {
 
         if cnPhoneRegex.firstMatch(in: s, options: [], range: fullRange) != nil { return true }
         if emailRegex.firstMatch(in: s, options: [], range: fullRange) != nil { return true }
+        if s.range(of: #"(?:验证码|校验码|动态码|OTP|verification code)\s*[:：]?\s*[A-Za-z0-9]{4,8}"#, options: [.regularExpression, .caseInsensitive]) != nil { return true }
         if pureOTPRegex.firstMatch(in: s, options: [], range: fullRange) != nil { return true }
 
-        if !ctx.isEmpty {
+        if s.range(of: #"(?:密码|口令|password|passwd|pwd|secret|token|api[_ ]?key)\s*(?:[:=：]|是)\s*\S+"#,
+                   options: [.regularExpression, .caseInsensitive]) != nil { return true }
+
+        if !ctx.isEmpty && ctx != s {
             let ctxRange = NSRange(location: 0, length: (ctx as NSString).length)
             if otpContextRegex.firstMatch(in: ctx, options: [], range: ctxRange) != nil,
                otpTokenRegex.firstMatch(in: s, options: [], range: fullRange) != nil,

@@ -449,7 +449,7 @@ public sealed class TsfIpcServer : IDisposable
                 return HandleFocusMessage(root);
             }
 
-            if (string.Equals(type, "transform", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(type, "transform", StringComparison.OrdinalIgnoreCase) || type == "preview")
             {
                 return await HandleTransformMessageAsync(root, ct).ConfigureAwait(false);
             }
@@ -543,7 +543,17 @@ public sealed class TsfIpcServer : IDisposable
         var actionName = GetStringProperty(root, "action");
         var action = ParseAction(actionName);
         var caretRect = ParseCaretRect(root);
-        var appCategory = WindowsAppCategory.ForWindow(GetHandleProperty(root, "hwnd"));
+        var sourceWindow = GetHandleProperty(root, "hwnd");
+        if (await Task.Run(() => LocalPrivacyGate.BlocksForeground(sourceWindow), ct).ConfigureAwait(false))
+            return SerializeError("当前输入框受本地隐私保护");
+        if (GetStringProperty(root, "type") == "preview")
+        {
+            var settings = ConfigStore.Shared.Config.Clone();
+            if (settings.IsEnabled && settings.EnablePausePreview)
+                PausePreview.Shared.Start(text, sourceWindow, "win-tsf", settings);
+            return "{\"ok\":true}";
+        }
+        var appCategory = WindowsAppCategory.ForWindow(sourceWindow);
         var triggerTimestamp = GetTimestampProperty(root, "triggerTimestamp");
         var now = Stopwatch.GetTimestamp();
         var timing = triggerTimestamp > 0 && triggerTimestamp <= now &&
@@ -565,7 +575,9 @@ public sealed class TsfIpcServer : IDisposable
 
         try
         {
-            var result = await HostClient.Shared.StreamTimedTransformAsync(
+            var reused = action == TransformAction.Convert && config.EnablePausePreview
+                ? PausePreview.Shared.Take(text, sourceWindow, "win-tsf") : null;
+            var result = await (reused?.WaitAsync(linkedCts.Token) ?? HostClient.Shared.StreamTimedTransformAsync(
                 text,
                 action,
                 config,
@@ -581,7 +593,7 @@ public sealed class TsfIpcServer : IDisposable
                 linkedCts.Token,
                 clientTag: "win-tsf",
                 appCategory: appCategory,
-                timing: timing).ConfigureAwait(false);
+                timing: timing)).ConfigureAwait(false);
 
             var primaryText = result.Candidates.Count > 0 ? result.Candidates[0] : "";
             var session = new ActiveSession
