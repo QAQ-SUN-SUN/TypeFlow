@@ -27,6 +27,8 @@ public struct LLMStreamResult {
     public let candidates: [String]
     public let ttftMs: Int
     public let totalMs: Int
+    var requestID: String? = nil
+    var timing: HostTransformTiming? = nil
 }
 
 public final class LLMClient {
@@ -46,11 +48,13 @@ public final class LLMClient {
         input: String,
         action: TransformAction,
         config: TypeFlowConfig,
+        bundleID: String? = nil,
+        trigger: TimeInterval = ProcessInfo.processInfo.systemUptime,
         onPartial: @escaping @Sendable ([String]) -> Void
     ) async throws -> LLMStreamResult {
-        guard !LocalPrivacyRedactor.shouldDropEvent(fields: [input] + config.protectedTerms) else { throw LLMError.sensitiveInput }
+        guard !LocalPrivacyRedactor.shouldDropEvent(fields: [input] + config.protectedTerms, bundleID: bundleID) else { throw LLMError.sensitiveInput }
         if config.useHostServer && !config.hostServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return try await streamViaHostServer(input: input, action: action, config: config, onPartial: onPartial)
+            return try await streamViaHostServer(input: input, action: action, config: config, appCategory: MacAppCategory.classify(bundleID), trigger: trigger, onPartial: onPartial)
         }
 
         let profile = config.activeProfile
@@ -120,10 +124,14 @@ public final class LLMClient {
         return LLMStreamResult(candidates: finalCandidates, ttftMs: ttftMs, totalMs: totalMs)
     }
 
-    private func streamViaHostServer(
+    func streamViaHostServer(
         input: String,
         action: TransformAction,
         config: TypeFlowConfig,
+        appCategory: String,
+        trigger: TimeInterval,
+        client: String = "macos-imk",
+        transport: URLSession? = nil,
         onPartial: @escaping @Sendable ([String]) -> Void
     ) async throws -> LLMStreamResult {
         let base = config.hostServerURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ \t\r\n"))
@@ -136,7 +144,7 @@ public final class LLMClient {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        req.setValue("macos-imk", forHTTPHeaderField: "X-TypeFlow-Client")
+        req.setValue(client, forHTTPHeaderField: "X-TypeFlow-Client")
         let token = config.hostAccessToken.trimmingCharacters(in: .whitespacesAndNewlines)
         if !token.isEmpty {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -145,11 +153,13 @@ public final class LLMClient {
         var body: [String: Any] = [
             "text": input,
             "action": action.rawValue,
-            "client": "macos-imk",
+            "client": client,
+            "app_category": appCategory,
             "options": [
                 "suppress_trailing_period": config.suppressTrailingPeriod,
                 "add_cjk_spacing": config.addCJKSpacing,
                 "enable_multi_candidates": config.enableMultiCandidates,
+                "preserve_colloquial": config.preserveColloquial,
                 "protected_terms": config.protectedTerms
             ]
         ]
@@ -159,11 +169,12 @@ public final class LLMClient {
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let start = CFAbsoluteTimeGetCurrent()
+        let start = ProcessInfo.processInfo.systemUptime
         var firstTokenTime: CFAbsoluteTime?
+        var requestID: String?
         var finalCandidates: [String] = []
 
-        let (bytes, response) = try await session.bytes(for: req)
+        let (bytes, response) = try await (transport ?? session).bytes(for: req)
         guard let http = response as? HTTPURLResponse else {
             throw LLMError.emptyResponse
         }
@@ -188,11 +199,12 @@ public final class LLMClient {
             }
 
             if type == "delta", let cands = obj["candidates"] as? [String], !cands.isEmpty {
-                if firstTokenTime == nil { firstTokenTime = CFAbsoluteTimeGetCurrent() }
+                if firstTokenTime == nil { firstTokenTime = ProcessInfo.processInfo.systemUptime }
                 finalCandidates = cands
                 onPartial(cands)
             } else if type == "done", let cands = obj["candidates"] as? [String], !cands.isEmpty {
                 finalCandidates = cands
+                requestID = obj["request_id"] as? String
                 break
             } else if type == "error" {
                 let msg = obj["message"] as? String ?? "主机处理异常"
@@ -203,10 +215,11 @@ public final class LLMClient {
         guard !finalCandidates.isEmpty else {
             throw LLMError.emptyResponse
         }
-        let end = CFAbsoluteTimeGetCurrent()
+        let end = ProcessInfo.processInfo.systemUptime
         let ttftMs = Int(((firstTokenTime ?? end) - start) * 1000)
         let totalMs = Int((end - start) * 1000)
-        return LLMStreamResult(candidates: finalCandidates, ttftMs: ttftMs, totalMs: totalMs)
+        return LLMStreamResult(candidates: finalCandidates, ttftMs: ttftMs, totalMs: totalMs, requestID: requestID,
+                               timing: HostTransformTiming(trigger: trigger, sent: start, first: firstTokenTime ?? end))
     }
 
     private func buildRequest(

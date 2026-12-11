@@ -24,7 +24,6 @@ patch:
       - F4
       - Control+grave
     save_options:
-      - full_shape
       - ascii_punct
       - traditionalization
       - emoji

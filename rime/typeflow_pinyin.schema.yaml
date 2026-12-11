@@ -6,7 +6,7 @@
 schema:
   schema_id: typeflow_pinyin
   name: TypeFlow 全拼
-  version: "1.0.0"
+  version: "1.0.2"
   author:
     - TypeFlow
   description: |
@@ -14,6 +14,7 @@ schema:
     - 离线 <10ms 出字（基于雾凇拼音词库 rime_ice + 本地 n-gram 整句模型）
     - 原生中英混输（melt_eng），减少频繁切换中英文输入法
     - 内置常见盲打错拼容错与简拼支持
+    - 26 键单字母一级简码
     - 自动挂载跨端同步个人词库（typeflow_user.dict.yaml）
   dependencies:
     - melt_eng
@@ -26,6 +27,7 @@ switches:
   - name: ascii_punct
     states: [ 。，, ., ]
   - name: full_shape
+    reset: 0
     states: [ 半角, 全角 ]
 
 engine:
@@ -139,6 +141,7 @@ key_binder:
   import_preset: default
   bindings:
     - { when: composing, accept: Tab, send: Control+Right }
+    - { when: always, accept: Shift+space, send: space }
     - { when: paging, accept: minus, send: Page_Up }
     - { when: has_menu, accept: equal, send: Page_Down }
 

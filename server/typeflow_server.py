@@ -618,6 +618,7 @@ class ServerState:
             config_getter=lambda: self.config,
             on_lexicon_upsert=self.lexicon.upsert_entry,
             lexicon_exporter=self.lexicon.export_rime_dict,
+            on_lexicon_block=self.lexicon.block_learning_term,
         )
         self.memory = user_memory.UserMemoryStore(
             data_dir=self.data_dir,
@@ -1041,9 +1042,9 @@ def make_handler(
                 if not text:
                     self._send_json(400, {"error": "缺少 text 参数"})
                     return
-                state.learning.block_item(code=code, text=text)
-                if state.lexicon is not None:
-                    state.lexicon.delete_entry(text, device_id="learning-block")
+                if not state.learning.block_item(code=code, text=text):
+                    self._send_json(200, {"ok": True})
+                    return
                 self._send_json(200, {"ok": True, "blocked": text})
                 return
 
@@ -1302,7 +1303,7 @@ def make_handler(
                         "total_ms": total_ms,
                         "profile_id": profile.get("id", ""),
                     })
-                    if state.logger is not None and client_name != "win-diagnostics":
+                    if state.logger is not None and client_name not in {"win-diagnostics", "macos-diagnostics"}:
                         try:
                             state.logger.enqueue_transform(
                                 request_id=request_id,

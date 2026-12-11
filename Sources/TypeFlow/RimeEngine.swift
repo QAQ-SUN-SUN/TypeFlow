@@ -171,12 +171,41 @@ public final class RimeEngine {
 
     public func writeUserLearningFiles(userDictYAML: String?, typoPatchYAML: String?) throws {
         ensureStarted()
+        lock.lock()
+        defer { lock.unlock() }
         if let dict = userDictYAML, !dict.isEmpty {
-            try writeUserFile(named: "typeflow_user.dict.yaml", content: dict)
+            try writeUserFile(named: "typeflow_user.dict.yaml", content: Self.filterDeletedDictionaryEntries(dict))
         }
         if let typo = typoPatchYAML, !typo.isEmpty {
             try writeUserFile(named: "typeflow_typo.custom.yaml", content: typo)
         }
+    }
+
+    func removeDeletedUserDictionaryEntries() throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let name = "typeflow_user.dict.yaml"
+        let url = userDataDir.appendingPathComponent(name)
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        let original = try String(contentsOf: url, encoding: .utf8)
+        let filtered = Self.filterDeletedDictionaryEntries(original)
+        guard original != filtered else { return false }
+        try writeUserFile(named: name, content: filtered)
+        return true
+    }
+
+    private static func filterDeletedDictionaryEntries(_ yaml: String) -> String {
+        var inBody = false
+        return yaml.components(separatedBy: "\n").filter { line in
+            if line.trimmingCharacters(in: .whitespacesAndNewlines) == "..." {
+                inBody = true
+            }
+            guard inBody, !line.hasPrefix("#") else { return true }
+            let fields = line.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+            return fields.count < 2 || !LocalCandidateReranker.shared.isBlocked(
+                code: String(fields[1]), text: String(fields[0])
+            )
+        }.joined(separator: "\n")
     }
 
     private func writeUserFile(named fileName: String, content: String) throws {
@@ -245,6 +274,25 @@ public final class RimeEngine {
         tf_rime_clear_composition(sessionID)
     }
 
+    func rawInput(sessionID: TFRimeSessionId) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable, let raw = tf_rime_copy_input(sessionID) else { return nil }
+        defer { tf_rime_free_string(raw) }
+        return String(cString: raw)
+    }
+
+    func setFullShape(_ enabled: Bool, sessionID: TFRimeSessionId) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable, sessionID != 0 else { return }
+        "full_shape".withCString { option in
+            if tf_rime_get_option(sessionID, option) != enabled {
+                tf_rime_set_option(sessionID, option, enabled)
+            }
+        }
+    }
+
     public func commitComposition(sessionID: TFRimeSessionId) -> String? {
         lock.lock()
         defer { lock.unlock() }
@@ -254,14 +302,15 @@ public final class RimeEngine {
         return takeCommitLocked(sessionID: sessionID)
     }
 
-    public func processEvent(_ event: NSEvent, sessionID: TFRimeSessionId) -> RimeKeyResult {
+    public func processEvent(_ event: NSEvent, sessionID: TFRimeSessionId, unshiftSpace: Bool = false) -> RimeKeyResult {
         lock.lock()
         defer { lock.unlock() }
         guard isAvailable, sessionID != 0, let mapped = mapNSEventToRimeKey(event) else {
             return RimeKeyResult(handled: false, committedText: nil, snapshot: .empty)
         }
 
-        let handled = tf_rime_process_key(sessionID, mapped.keycode, mapped.mask)
+        let mask = unshiftSpace ? mapped.mask & ~1 : mapped.mask
+        let handled = tf_rime_process_key(sessionID, mapped.keycode, mask)
         let committed = takeCommitLocked(sessionID: sessionID)
         let snapshot = getSnapshotLocked(sessionID: sessionID)
         return RimeKeyResult(handled: handled, committedText: committed, snapshot: snapshot)

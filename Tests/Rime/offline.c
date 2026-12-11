@@ -17,6 +17,12 @@ int main(int argc, char **argv) {
     unsigned count = 0;
     while (scanf("%15s %31s", code, expected) == 2) {
         for (int i = 0; code[i]; ++i) tf_rime_process_key(session, code[i], 0);
+        char *raw = tf_rime_copy_input(session);
+        if (!raw || strcmp(raw, code) != 0) {
+            fprintf(stderr, "raw input mismatch for %s\n", code);
+            return 1;
+        }
+        tf_rime_free_string(raw);
         tf_rime_process_key(session, strcmp(code, "localhost") == 0 ? 0xff0d : ' ', 0);
         char *actual = tf_rime_take_commit(session);
         if (!actual || strcmp(actual, expected) != 0) {

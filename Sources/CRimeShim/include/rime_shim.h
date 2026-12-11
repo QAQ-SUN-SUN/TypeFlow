@@ -78,6 +78,8 @@ void tf_rime_clear_composition(TFRimeSessionId session_id);
 /// Reads and consumes pending commit text (caller must free with tf_rime_free_string).
 /// Returns NULL if no commit text is pending.
 char* tf_rime_take_commit(TFRimeSessionId session_id);
+/// Copies the original key buffer (caller must free with tf_rime_free_string).
+char* tf_rime_copy_input(TFRimeSessionId session_id);
 void tf_rime_free_string(char* str);
 
 /// Captures current composition, candidates, and status into `out_state`.
