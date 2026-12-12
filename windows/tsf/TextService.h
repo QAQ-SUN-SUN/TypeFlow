@@ -4,6 +4,7 @@
 #include <msctf.h>
 #include <wrl/client.h>
 #include "CandidateUI.h"
+#include "LocalMode.h"
 
 #include <cstdint>
 #include <memory>
@@ -115,7 +116,8 @@ private:
         std::weak_ptr<const std::string> timingRequest = {}
     );
 
-    bool localEnabled = false, afterDigit = false, ending = false;
+    LocalMode localMode;
+    bool afterDigit = false, ending = false;
     bool uiLess = false;
     CandidateUI candidateUI;
     HWND LocalFocusWindow() const noexcept;
@@ -125,7 +127,6 @@ private:
     bool CaptureAiCaret();
     Microsoft::WRL::ComPtr<ITfContext> localContext;
     Microsoft::WRL::ComPtr<ITfComposition> composition;
-    ULONGLONG nextModeQuery = 0;
     int LocalKeyCode(WPARAM vk, LPARAM flags);
     bool HandleLocalKey(ITfContext* context, int key);
     bool WriteLocal(ITfContext* context, const std::wstring& text, bool finish, bool watchTail = false);

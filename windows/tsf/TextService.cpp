@@ -189,7 +189,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD d
     m_pThreadMgr->AddRef();
     m_tfClientId = tid;
     uiLess = (dwFlags & TF_TMAE_UIELEMENTENABLEDONLY) != 0;
-    localEnabled = false;
+    localMode = {};
     ResetState();
 
     if (!CreateMessageWindow() || !InitThreadMgrEventSink() || !InitKeyEventSink()) {
@@ -235,6 +235,7 @@ STDMETHODIMP TextService::OnUninitDocumentMgr(ITfDocumentMgr* /*pdim*/) {
 }
 
 STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* /*pdimPrevFocus*/) {
+    localMode = {};
     ResetState();
     const bool active = (pdimFocus != nullptr);
     NotifyFocusAsync(active, active ? GetCurrentFocusHwnd() : nullptr, m_msgHwnd);
@@ -242,6 +243,7 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* 
 }
 
 STDMETHODIMP TextService::OnPushContext(ITfContext* pic) {
+    localMode = {};
     ResetState();
     // Games can open a chat document without changing the foreground HWND.
     Microsoft::WRL::ComPtr<ITfDocumentMgr> active, pushed;
@@ -253,6 +255,7 @@ STDMETHODIMP TextService::OnPushContext(ITfContext* pic) {
 }
 
 STDMETHODIMP TextService::OnPopContext(ITfContext* /*pic*/) {
+    localMode = {};
     ResetState();
     return S_OK;
 }
@@ -262,6 +265,7 @@ STDMETHODIMP TextService::OnPopContext(ITfContext* /*pic*/) {
 // ---------------------------------------------------------------------------
 
 STDMETHODIMP TextService::OnSetFocus(BOOL fForeground) {
+    localMode = {};
     if (!fForeground) {
         ResetState();
     }
@@ -427,8 +431,8 @@ LRESULT CALLBACK TextService::MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam,
     }
     if (self && msg == WM_APP + 0x105) {
         if (reinterpret_cast<HWND>(lParam) != self->LocalFocusWindow()) return 0;
-        self->localEnabled = wParam != 0;
-        if (!self->localEnabled && self->localEpoch) self->ResetState();
+        self->localMode.Notify(reinterpret_cast<HWND>(lParam), wParam != 0);
+        if (!wParam && self->localEpoch) self->ResetState();
         return 0;
     }
     if (self && msg == WM_APP + 0x106) {
@@ -850,22 +854,16 @@ bool TextService::CaptureAiCaret() {
 
 HWND TextService::LocalFocusWindow() const noexcept {
     if (HWND focused = GetFocus()) return focused;
-    // An UI-less text store can have TSF focus without a child edit control.
+    // A game or embedded browser can have TSF focus without a child HWND.
     HWND foreground = GetForegroundWindow();
-    return uiLess && foreground && GetWindowThreadProcessId(foreground, nullptr) == GetCurrentThreadId()
+    return foreground && GetWindowThreadProcessId(foreground, nullptr) == GetCurrentThreadId()
         ? foreground : nullptr;
 }
 
 int TextService::LocalKeyCode(WPARAM vk, LPARAM flags) {
-    if (!LocalFocusWindow() || IsKeyDown(VK_CONTROL) || IsKeyDown(VK_MENU) ||
+    if (IsKeyDown(VK_CONTROL) || IsKeyDown(VK_MENU) ||
         IsKeyDown(VK_LWIN) || IsKeyDown(VK_RWIN)) return 0;
-    // Some full-screen message loops don't dispatch the service window's
-    // posted mode notification. Never send a gameplay key as a mode probe.
-    if (!localEnabled && uiLess && vk >= 'A' && vk <= 'Z' && GetTickCount64() >= nextModeQuery) {
-        nextModeQuery = GetTickCount64() + 500;
-        localEnabled = PipeBridge::QueryLocalMode(LocalFocusWindow(), m_msgHwnd);
-    }
-    if (!localEnabled) return 0;
+    if (!localMode.Enabled(LocalFocusWindow(), m_msgHwnd, vk, GetTickCount64(), PipeBridge::QueryLocalMode)) return 0;
     if (composition) {
         switch (vk) {
             case VK_BACK: return 0xff08;

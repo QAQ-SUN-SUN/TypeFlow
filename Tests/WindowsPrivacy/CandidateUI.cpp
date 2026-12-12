@@ -1,4 +1,5 @@
 #include "CandidateUI.h"
+#include "LocalMode.h"
 #include <cstdio>
 #include <cstdlib>
 
@@ -33,7 +34,41 @@ public:
     STDMETHODIMP EndUIElement(DWORD) override { ++ends; return S_OK; }
 };
 
+static void TestLocalMode() {
+    LocalMode mode;
+    HWND first = reinterpret_cast<HWND>(1), second = reinterpret_cast<HWND>(2);
+    HWND service = reinterpret_cast<HWND>(3);
+    int calls = 0;
+    auto probe = [&](HWND focus, HWND target) {
+        CHECK(target == service);
+        ++calls;
+        return focus == first;
+    };
+    // A normal lobby window can miss the same notification as a UI-less game.
+    CHECK(!mode.Enabled(nullptr, service, 'S', 1, probe));
+    CHECK(!mode.Enabled(first, service, VK_RETURN, 1, probe));
+    CHECK(!mode.Enabled(first, service, '1', 1, probe));
+    CHECK(calls == 0);
+    CHECK(mode.Enabled(first, service, 'S', 2, probe));
+    CHECK(mode.Enabled(first, service, 'S', 3, probe));
+    CHECK(mode.Enabled(first, service, VK_SPACE, 4, probe));
+    CHECK(calls == 1);
+    CHECK(!mode.Enabled(second, service, 'H', 5, probe));
+    CHECK(!mode.Enabled(second, service, 'I', 6, probe));
+    CHECK(calls == 2);
+    CHECK(!mode.Enabled(second, service, 'A', 505, probe));
+    CHECK(calls == 3);
+    // A new focus must not inherit the previous window's retry delay.
+    CHECK(mode.Enabled(first, service, 'A', 506, probe));
+    mode.Notify(first, false);
+    CHECK(!mode.Enabled(first, service, 'A', 2000, probe));
+    mode.Notify(first, true);
+    CHECK(mode.Enabled(first, service, 'A', 2001, probe));
+    CHECK(calls == 4);
+}
+
 int main() {
+    TestLocalMode();
     CHECK(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)));
     {
         ComPtr<ITfThreadMgrEx> thread;
