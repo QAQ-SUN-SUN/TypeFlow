@@ -32,6 +32,7 @@ foreach (var terminal in new[] { "WindowsTerminal.exe", "wt", "powershell", "pws
         throw new Exception($"Missing terminal {terminal}");
 }
 LearningCenterTests.Run();
+CompatibilityDiagnosticsTests.Run();
 await LocalInputTests.Run();
 LearningTests.Run();
 var queue = new List<System.Text.Json.JsonElement>();

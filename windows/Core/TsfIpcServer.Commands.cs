@@ -92,6 +92,7 @@ public sealed partial class TsfIpcServer
                 !clock.Target.Matches(hwnd, service, epoch) || clock.Revision != seq) return "{}";
             pendingCommand = null;
             commandSignal?.Reset();
+            if (commandSignal != null) Diagnostics.Observe(CompatibilitySignal.FallbackCommand, hwnd, pid, service);
             return JsonSerializer.Serialize(new { ok = true, command = action });
         }
     }

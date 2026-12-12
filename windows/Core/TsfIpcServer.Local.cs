@@ -100,8 +100,9 @@ public sealed partial class TsfIpcServer
             if (hwnd == 0 || hwnd != _focusedWindow() ||
                 !Win32Api.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var pid) ||
                 !_ownsFocusedWindow(hwnd, service, pid)) return "{}";
-            return UseLocalMode(ConfigStore.Shared.Config, WindowsAppCategory.ProcessName(hwnd) ?? "")
-                ? "{\"ok\":true}" : "{}";
+            var enabled = UseLocalMode(ConfigStore.Shared.Config, WindowsAppCategory.ProcessName(hwnd) ?? "");
+            Diagnostics.Observe(CompatibilitySignal.ModeQuery, hwnd, pid, service, enabled, _rime.Ready);
+            return enabled ? "{\"ok\":true}" : "{}";
         }
     }
 
@@ -121,6 +122,8 @@ public sealed partial class TsfIpcServer
                 ResetLocal();
             }
             modePostFailed = !Win32Api.PostMessage(_activeTsfMsgHwnd, Win32Api.WM_APP + 0x105, localMode ? 1 : 0, _activeFocusHwnd);
+            Diagnostics.Observe(modePostFailed ? CompatibilitySignal.ModePostFailed : CompatibilitySignal.ModePosted,
+                _activeFocusHwnd, _activePid, _activeTsfMsgHwnd, localMode, _rime.Ready);
         }
     }
     private void EndPreedit()
@@ -167,6 +170,7 @@ public sealed partial class TsfIpcServer
                 if (key < 32 || key > 126 || epoch <= _focusSequence || !clock.CanStart(epoch, seq) ||
                     !_ownsFocusedWindow(hwnd, service, clientPid)) return "{}";
                 ActivateFocus(hwnd, service, clientPid, seq);
+                Diagnostics.Observe(CompatibilitySignal.Recovered, hwnd, clientPid, service);
             }
             else if (clientPid != _activePid) return "{}";
             if (!localMode) return "{}";
@@ -175,6 +179,8 @@ public sealed partial class TsfIpcServer
             {
                 if (clock.Target == target && clock.Revision == seq && deferredView is { } view)
                 {
+                    Diagnostics.Observe(key == -10 ? CompatibilitySignal.DesktopRequested : CompatibilitySignal.DesktopSuppressed,
+                        hwnd, clientPid, service);
                     if (key == -10) ShowComposing?.Invoke(view);
                     else HideHud?.Invoke();
                 }
@@ -194,6 +200,7 @@ public sealed partial class TsfIpcServer
             if (!clock.Advance(target, hwnd, _activeTsfMsgHwnd, seq, out var changed)) return "{}";
             DiscardCommand(endSession: false);
             if (key < 0) { ResetLocal(); return "{}"; }
+            Diagnostics.Observe(CompatibilitySignal.LocalRequest, hwnd, _activePid, service);
             if (changed) { EndPreedit(); ClearLearning(); }
             ObserveLearning(key, hwnd);
             var caret = ParseCaretRect(root);
@@ -224,10 +231,12 @@ public sealed partial class TsfIpcServer
                 if (GetBoolProperty(root, "candidateUI", false))
                 {
                     deferredView = view;
+                    Diagnostics.Observe(CompatibilitySignal.Negotiating, hwnd, _activePid, service);
                     return JsonSerializer.Serialize(new { ok = true, text = preedit, commit = committed,
                         candidateUI = true, candidates = choices, selection = highlight, signal }, ResponseJsonOptions);
                 }
                 deferredView = null;
+                Diagnostics.Observe(CompatibilitySignal.DesktopRequested, hwnd, _activePid, service);
                 ShowComposing?.Invoke(view);
                 return JsonSerializer.Serialize(new { ok = true, text = preedit, commit = committed }, ResponseJsonOptions);
             }
@@ -273,6 +282,7 @@ public sealed partial class TsfIpcServer
                 return Finish(((char)key).ToString());
             var state = _rime.Key(key, ConfigStore.Shared.Config.ProgrammerPunctuation);
             if (state == null) { if (preedit.Length != 0) return Show(); return "{}"; }
+            Diagnostics.Observe(CompatibilitySignal.EngineResponse, hwnd, _activePid, service);
             if (state.Preedit.Length == 0) return Finish(state.Commit, key != 0xff0d && choices.Length > 0 && state.Commit == choices[highlight]);
             preedit = state.Preedit;
             page = state.Page;
