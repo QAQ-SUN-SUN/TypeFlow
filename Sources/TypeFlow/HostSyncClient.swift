@@ -104,8 +104,9 @@ public final class HostSyncClient: ObservableObject {
 
     func configure(_ next: TypeFlowConfig) {
         let hostChanged = scope != next.learningScope
-        if hostChanged || !next.enableLearningUpload || next.learningQueueID != config.learningQueueID
-            || next.excludedLearningApps != config.excludedLearningApps || next.excludedLearningTerms != config.excludedLearningTerms {
+        let discardPrevious = hostChanged || !next.enableLearningUpload || next.learningQueueID != config.learningQueueID
+            || next.excludedLearningApps != config.excludedLearningApps || next.excludedLearningTerms != config.excludedLearningTerms
+        if discardPrevious {
             pendingEvents = LearningEventQueue(capacity: 200)
         } else if !next.enableAIFeedback {
             pendingEvents.removeAll { $0["type"] as? String == "ai_fix" }
@@ -123,12 +124,12 @@ public final class HostSyncClient: ObservableObject {
             loadVersions()
             lastSyncStatus = "尚未同步"
         }
-        persistQueue()
+        persistQueue(discardPrevious: discardPrevious)
     }
 
-    private func persistQueue() {
+    private func persistQueue(discardPrevious: Bool = false) {
         do {
-            try storage.save(pendingEvents.snapshot().events, scope: queueScope)
+            try storage.save(pendingEvents.snapshot().events, scope: queueScope, discardPrevious: discardPrevious)
         } catch {
             lastSyncStatus = "无法安全保存待发队列，仅保留在内存"
         }

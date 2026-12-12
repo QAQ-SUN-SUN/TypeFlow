@@ -1,8 +1,38 @@
 import Foundation
+import CryptoKit
+import Security
 import Testing
 @testable import TypeFlow
 
 struct DesktopParityTests {
+    @Test func inaccessibleQueueKeyDoesNotPromptOrDiscardPendingData() throws {
+        func interactionAllowed() -> Bool {
+            var flag = DarwinBoolean(false)
+            #expect(SecKeychainGetUserInteractionAllowed(&flag) == errSecSuccess)
+            return flag.boolValue
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let previous = LearningQueueStorage(file: file, key: SymmetricKey(size: .bits256))
+        try previous.save([["text": "你好"]], scope: "local")
+        let original = try Data(contentsOf: file)
+        let before = interactionAllowed()
+        var requests = 0
+        let queue = LearningQueueStorage(file: file) {
+            requests += 1
+            #expect(!interactionAllowed())
+            throw CocoaError(.fileReadNoPermission)
+        }
+        #expect(throws: CocoaError.self) { try queue.load(scope: "local") }
+        #expect(interactionAllowed() == before)
+        #expect(throws: CocoaError.self) { try queue.save([["text": "再见"]], scope: "local") }
+        #expect(throws: CocoaError.self) { try queue.save([], scope: "local") }
+        #expect(requests == 1)
+        #expect(try Data(contentsOf: file) == original)
+        try queue.save([], scope: "local", discardPrevious: true)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
     @Test func settingsOpenOnlyInCompatibleInputSource() {
         let personal = NSHomeDirectory() + "/Library/Input Methods/TypeFlow.app"
         let system = "/Library/Input Methods/TypeFlow.app"
