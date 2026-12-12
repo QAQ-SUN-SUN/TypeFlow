@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit and end-to-end tests for TypeFlow Host Server."""
 
+import io
 import json
 import os
 import tempfile
@@ -9,6 +10,8 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -706,11 +709,11 @@ class TypeFlowServerTests(unittest.TestCase):
                 self.assertNotIn("用户个人词库", captured_prompts[-1])
 
                 # 4. Feedback accepted_other learns "哈基米" (hits=1 < min_hits=2 -> not injected yet)
-                for _ in range(2):
+                for idx in (1, 1, 2):
                     req_fb = urllib.request.Request(
                         f"http://127.0.0.1:{port}/v1/feedback",
                         data=json.dumps({
-                            "request_id": "tf_test_1",
+                            "request_id": f"tf_test_{idx}",
                             "outcome": "accepted_other",
                             "selected_index": 1,
                             "original": "jintianhajimiyouzaimoyu",
@@ -1328,6 +1331,152 @@ class TypeFlowServerTests(unittest.TestCase):
 
 
 class TestPrivacyRedactorAndLearning(unittest.TestCase):
+    def test_event_receipts_survive_restarts_concurrency_and_failed_save(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = learning_engine.ContinuousLearningStore(Path(tmpdir))
+            event_id = str(uuid.uuid4()).upper()
+            event = dict(type="commit", event_id=event_id, code="da", text="打", rank=2,
+                         prev_text="准备", app_category="private-app.exe")
+            with mock.patch("transform_log.atomic_write_text", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    store.ingest_events([event])
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(lambda _: store.ingest_events([event, event], "pc"), range(6)))
+            self.assertEqual(sum(res["accepted"] for res in results), 1)
+            self.assertTrue(all(res["acked_ids"] == [event_id] for res in results))
+            self.assertEqual(len({res["bundle_version"] for res in results}), 1)
+            self.assertNotIn("private-app", store.file_path.read_text(encoding="utf-8"))
+
+            second = dict(event, event_id=str(uuid.uuid4()))
+            store = learning_engine.ContinuousLearningStore(Path(tmpdir))
+            result = store.ingest_events([dict(event, event_id=event_id.lower()), second], "mac")
+            self.assertEqual(result["accepted"], 1)
+            self.assertEqual(result["acked_ids"], [event_id.lower(), second["event_id"]])
+            store = learning_engine.ContinuousLearningStore(Path(tmpdir))
+            replay = store.ingest_events([event, second])
+            self.assertEqual(replay["acked_ids"], [event_id, second["event_id"]])
+            self.assertEqual(replay["accepted"], 0)
+            self.assertEqual(replay["bundle_version"], result["bundle_version"])
+            overview = store.overview()
+            self.assertEqual({d["id"] for d in overview["devices"]}, {"pc", "mac"})
+            self.assertEqual({row["kind"]: row["count"] for row in overview["items"]}, {"word": 2, "context": 2})
+            self.assertEqual(next(row for row in overview["items"] if row["kind"] == "context")["previous"], "准备")
+
+    def test_ack_excludes_sensitive_invalid_and_explicit_ai_first(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = learning_engine.ContinuousLearningStore(Path(tmpdir))
+            ai = dict(type="ai_fix", raw_code="hajimi", accepted="哈基米", event_id=str(uuid.uuid4()))
+            events = [
+                dict(ai, event_id="bad"), dict(ai, event_id=None), dict(ai, outcome="accepted_first"),
+                dict(ai, outcome="cancelled"), dict(ai, accepted="13800138000"),
+                dict(ai, type="commit"), dict(ai, type="future_event"),
+                dict(ai, type="trim_commit", original_text="词语", original_code="ci yu", kept_text="语"),
+            ]
+            result = store.ingest_events(events, "ignored")
+            self.assertEqual(result["acked_ids"], [])
+            self.assertEqual(result["dropped_sensitive"], 1)
+            self.assertEqual(result["dropped_invalid"], len(events) - 1)
+            self.assertFalse(store.file_path.exists())
+            result = store.ingest_events([dict(ai, outcome="accepted_other"), ai,
+                                          {"type": "ai_fix", "raw_code": "hajimi", "accepted": "哈基米"}])
+            self.assertEqual(result["acked_ids"], [ai["event_id"]])
+            self.assertEqual(result["accepted"], 2)
+            item, = store.overview()["items"]
+            self.assertEqual((item["kind"], item["code"], item["count"]), ("typo", "hajimi", 3))
+
+    def test_bundle_revision_tracks_legacy_learning_lexicon_and_feedback(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            config = root / "config.json"
+            config.write_text("{}", encoding="utf-8")
+            (root / "learning_state.json").write_text('{"version": 51}', encoding="utf-8")
+            state = srv.ServerState(config)
+            try:
+                upgraded = state.learning.export_bundle(since=51)
+                self.assertGreater(upgraded["version"], 51)
+                self.assertTrue(state.learning.export_bundle(upgraded["version"])["not_modified"])
+                state.lexicon.upsert_entry("同步", "tongbu")
+                lex = state.learning.export_bundle(upgraded["version"])
+                self.assertGreater(lex["version"], upgraded["version"])
+                self.assertIn("同步\ttong bu", lex["rime_user_dict_yaml"])
+                self.assertIn(f'version: "v{lex["version"]}"', lex["rime_user_dict_yaml"])
+                self.assertEqual(state.learning.ingest_events([])["bundle_version"], lex["version"])
+                state.lexicon.delete_entry("同步")
+                deleted = state.learning.export_bundle(lex["version"])
+                self.assertGreater(deleted["version"], lex["version"])
+                self.assertNotIn("同步", deleted["rime_user_dict_yaml"])
+                fb = dict(outcome="accepted_other", original="hajimi", rejected="哈吉米", accepted="哈基米")
+                for key in ("first", "first", "second"):
+                    state.memory.learn_from_feedback(dict(fb, request_id=key))
+                synced = state.learning.export_bundle(deleted["version"])
+                self.assertGreater(synced["version"], deleted["version"])
+                self.assertIn("哈基米\tha ji mi", synced["rime_user_dict_yaml"])
+                self.assertNotIn("feedback_receipts", state.memory.get_all())
+            finally:
+                state.close()
+            state = srv.ServerState(config)
+            try:
+                for key in ("first", "second"):
+                    self.assertEqual(state.memory.learn_from_feedback(dict(fb, request_id=key)), [])
+                self.assertEqual(state.memory.get_all()["learned"][0]["hits"], 2)
+                self.assertTrue(state.learning.export_bundle(synced["version"])["not_modified"])
+            finally:
+                state.close()
+
+    def test_whole_word_ignores_ai_and_preserves_pins_until_unblock_or_expiry(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = Path(tmpdir) / "config.json"
+            config.write_text("{}", encoding="utf-8")
+            state = srv.ServerState(config)
+            try:
+                state.memory.add_pinned("哈基米", "hajimi")
+                state.memory.add_pinned("米饭", "mifan")
+                fb = dict(outcome="accepted_other", original="hajimi", rejected="哈吉米", accepted="哈基米")
+                state.memory.learn_from_feedback(fb)
+                state.learning.ingest_events([dict(type="explicit", op="pin", code="hajimi", text="哈基米")])
+                before = state.memory.get_all()
+                deletion = dict(type="delete_entry", text="哈基米", event_id=str(uuid.uuid4()))
+                result = state.learning.ingest_events([deletion])
+                bundle = state.learning.export_bundle()
+                self.assertEqual(bundle["version"], result["bundle_version"])
+                self.assertNotIn("哈基米", bundle["rime_user_dict_yaml"])
+                self.assertNotIn("hajimi", bundle["unigram_boost"])
+                self.assertEqual(state.memory.match_top_k("hajimi"), [])
+                self.assertEqual(state.memory.match_top_k("hajimifan", k=1)[0]["term"], "米饭")
+                state.memory.learn_from_feedback(dict(fb, request_id="while-blocked"))
+                self.assertEqual(state.memory.get_all(), before)
+                block, = state.learning.overview()["items"]
+                self.assertEqual(block["kind"], "blocked")
+                self.assertEqual(block["expires_at"] - block["last_ts"], 90 * 86400)
+                self.assertTrue(state.learning.unblock_item("", "哈基米"))
+                self.assertFalse(state.learning.unblock_item("", "哈基米"))
+                replay = state.learning.ingest_events([deletion])
+                self.assertEqual(replay["acked_ids"], [deletion["event_id"]])
+                restored = state.learning.export_bundle(bundle["version"])
+                self.assertEqual(restored["deleted_ids"], [])
+                self.assertIn("hajimi", restored["unigram_boost"])
+                self.assertIn("哈基米", state.lexicon.export_rime_dict()[1])
+                self.assertEqual(state.memory.match_top_k("hajimi")[0]["_source"], "pinned")
+                state.learning.block_item("hajimi", "哈基米")
+                state.learning.block_item("", "哈基米")
+                state.learning.unblock_item("", "哈基米")
+                self.assertNotIn("哈基米", state.lexicon.export_rime_dict()[1])
+                with mock.patch("learning_engine.time.time", return_value=time.time() + 91 * 86400):
+                    self.assertEqual(state.learning.export_bundle()["deleted_ids"], [])
+                    self.assertIn("哈基米", state.lexicon.export_rime_dict()[1])
+                state.learning.block_item("", "新词")
+                pinned = state.memory.add_pinned("新词", "xinci")
+                self.assertNotIn("新词", state.lexicon.export_rime_dict()[1])
+                state.learning.unblock_item("", "新词")
+                self.assertIn("新词\txin ci", state.lexicon.export_rime_dict()[1])
+                state.learning.block_item("", "新词")
+                state.memory.delete_entry(pinned["id"])
+                state.lexicon.delete_entry("新词", device_id="host-memory")
+                state.learning.unblock_item("", "新词")
+                self.assertNotIn("新词", state.lexicon.export_rime_dict()[1])
+            finally:
+                state.close()
+
     def test_privacy_redactor_blocks_sensitive_and_allows_normal(self):
         import privacy_redactor
 
@@ -1454,9 +1603,9 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
             th = threading.Thread(target=httpd.serve_forever, daemon=True)
             th.start()
 
-            def req(method: str, path: str, body=None):
+            def req(method: str, path: str, body=None, authorized=True):
                 data = json.dumps(body).encode("utf-8") if body is not None else None
-                headers = {"Authorization": "Bearer tok_learn"}
+                headers = {"Authorization": "Bearer tok_learn"} if authorized else {}
                 if data is not None:
                     headers["Content-Type"] = "application/json"
                 r = urllib.request.Request(
@@ -1470,6 +1619,19 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
                     return e.code, (json.loads(raw) if raw else {})
 
             try:
+                for method, path in (("GET", "/v1/learning/overview"), ("POST", "/v1/learning/unblock")):
+                    self.assertEqual(req(method, path, authorized=False)[0], 401)
+                state.config["logging"] = {"enabled": False}
+                state.config["sensitive_terms"] = ["私密术语"]
+                feedback = dict(request_id="fb_1", outcome="accepted_other", original="hajimi",
+                                accepted="哈基米", rejected="哈吉米")
+                timing = dict(request_sent_ms=1, first_token_ms=2, committed_ms=3)
+                self.assertEqual(req("POST", "/v1/feedback", dict(request_id="fb_1", timing=timing))[0], 200)
+                self.assertEqual(req("POST", "/v1/feedback", dict(feedback, accepted="私密术语"))[0], 422)
+                for _ in range(2):
+                    self.assertEqual(req("POST", "/v1/feedback", feedback)[0], 200)
+                self.assertEqual(state.memory.get_all()["learned"][0]["hits"], 1)
+                self.assertFalse(state.logger.log_path.exists())
                 status, res = req(
                     "POST",
                     "/v1/learning/events",
@@ -1526,7 +1688,10 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
 
                 # Block item -> tombstone prevents re-learning
                 q = urllib.parse.urlencode({"code": "da", "text": "打"})
-                status_del, _ = req("DELETE", f"/v1/learning/item?{q}")
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as log:
+                    status_del, _ = req("DELETE", f"/v1/learning/item?{q}")
+                    self.assertNotIn("text=", log.getvalue())
+                    self.assertNotIn("code=da", log.getvalue())
                 self.assertEqual(status_del, 200)
 
                 req(
@@ -1581,9 +1746,30 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
                 req("POST", "/v1/learning/events", {"events": [trim, trim]})
                 _, bundle3 = req("GET", "/v1/learning/bundle")
                 self.assertEqual(bundle3["unigram_boost"]["yu"][0][0], "语")
+                status, overview = req("GET", "/v1/learning/overview")
+                self.assertEqual(status, 200)
+                self.assertIn("mac-test", [d["id"] for d in overview["devices"]])
+                self.assertEqual({item["kind"] for item in overview["items"]}, {"word", "context", "typo", "blocked"})
+                blocks = {item["text"]: item["code"] for item in overview["items"] if item["kind"] == "blocked"}
+                self.assertEqual(blocks, {"地址": "", "误词": "", "打": "da"})
+                self.assertEqual(req("POST", "/v1/learning/unblock", {"text": []})[0], 400)
+                self.assertEqual(req("POST", "/v1/learning/unblock", {"code": "", "text": "地址"}),
+                                 (200, {"ok": True, "unblocked": True}))
+                status, released = req("GET", f"/v1/learning/bundle?since={bundle3['version']}")
+                self.assertEqual(status, 200)
+                self.assertNotIn("地址", released["deleted_ids"])
+                self.assertNotIn("\n地址\t", released["rime_user_dict_yaml"])
+                commits = [dict(type="commit", text="地址", code="dizhi", rank=2,
+                                event_id=str(uuid.uuid4())) for _ in range(2)]
+                _, ack = req("POST", "/v1/learning/events", {"events": commits})
+                self.assertEqual(ack["acked_ids"], [item["event_id"] for item in commits])
+                _, relearned = req("GET", f"/v1/learning/bundle?since={released['version']}")
+                self.assertIn("地址\tdi zhi", relearned["rime_user_dict_yaml"])
+                self.assertEqual(relearned["version"], ack["bundle_version"])
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+                state.close()
 
 
 if __name__ == "__main__":
