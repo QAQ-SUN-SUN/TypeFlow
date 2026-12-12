@@ -150,16 +150,7 @@ internal static class LocalInputTests
         using var server = new TsfIpcServer($"TypeFlow-Focus-{Guid.NewGuid():N}", () => focused,
             (window, owner, sender) => window == editor && owner == service && sender == pid, engine);
         server.Start();
-        async Task<JsonElement> Send(object message)
-        {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            using var pipe = new NamedPipeClientStream(".", server.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-            await pipe.ConnectAsync(timeout.Token);
-            await pipe.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(message), timeout.Token);
-            await pipe.WriteAsync(new byte[] { 10 }, timeout.Token);
-            using var reader = new StreamReader(pipe);
-            return JsonSerializer.Deserialize<JsonElement>(await reader.ReadLineAsync(timeout.Token) ?? "");
-        }
+        Task<JsonElement> Send(object message) => SendToPipe(server.PipeName, message);
         Task<JsonElement> Key(int key, int epoch, int seq, int hwnd = editor, int owner = service) =>
             Send(new { type = "local", hwnd, service = owner, epoch, seq, key });
         Task<JsonElement> Focus(bool active, int hwnd, int msgHwnd, int seq) =>
@@ -217,7 +208,52 @@ internal static class LocalInputTests
             if (hadMode) modes[""] = previous;
             else modes.Remove("");
         }
+        if (engine.Ready)
+        {
+            using var literals = new TsfIpcServer($"TypeFlow-Literal-{Guid.NewGuid():N}", () => editor,
+                (window, owner, sender) => window == editor && owner == service && sender == pid, engine);
+            ComposingView? view = null;
+            literals.ShowComposing += current => view = current;
+            literals.Start();
+            int sequence = 1;
+            async Task CheckLiteral(string input, int finish, string expected)
+            {
+                int epoch = sequence++;
+                Task<JsonElement> TypeKey(int key) => SendToPipe(literals.PipeName,
+                    new { type = "local", hwnd = editor, service, epoch, seq = sequence++, key });
+                string typed = "";
+                foreach (var letter in input)
+                {
+                    view = null;
+                    var reply = await TypeKey(letter == '\b' ? 0xff08 : letter);
+                    typed = letter == '\b' ? typed[..^1] : typed + letter;
+                    if (reply.GetProperty("commit").GetString() != "" || view?.Preedit.Replace(" ", "") != typed)
+                        throw new Exception("A mixed-case key was committed early or lost");
+                    if (typed.Any(char.IsAsciiLetterUpper) && (view.Items.FirstOrDefault() != typed ||
+                        view.Items.Count(item => item == typed) != 1 || view.Highlight != 0))
+                        throw new Exception("Missing or duplicate literal candidate for " + typed);
+                }
+                if ((await TypeKey(finish)).GetProperty("commit").GetString() != expected)
+                    throw new Exception("Incorrect literal selection or cancellation");
+            }
+            await CheckLiteral("ABC", ' ', "ABC");
+            await CheckLiteral("TypeFlow", '1', "TypeFlow");
+            await CheckLiteral("niABC", 0xff0d, "niABC");
+            await CheckLiteral("ABC", 0xff1b, "");
+            await CheckLiteral("niA\bhao", ' ', "你好");
+        }
         Console.WriteLine("TSF idle focus, first-key recovery and uninterrupted composition passed.");
+    }
+
+    private static async Task<JsonElement> SendToPipe(string name, object message)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
+        await pipe.ConnectAsync(timeout.Token);
+        await pipe.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(message), timeout.Token);
+        await pipe.WriteAsync(new byte[] { 10 }, timeout.Token);
+        using var reader = new StreamReader(pipe);
+        return JsonSerializer.Deserialize<JsonElement>(await reader.ReadLineAsync(timeout.Token) ?? "");
     }
 
     private static async Task Deploy(RimeEngine engine)
