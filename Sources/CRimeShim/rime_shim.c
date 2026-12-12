@@ -1,6 +1,10 @@
 #include "rime_shim.h"
 
 #include <dlfcn.h>
+#ifdef __APPLE__
+#include <limits.h>
+#include <unistd.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -266,53 +270,62 @@ bool tf_rime_is_loaded(void) {
     return g_rime_api != NULL;
 }
 
-bool tf_rime_initialize(
-    const char* shared_data_dir,
-    const char* user_data_dir,
-    const char* log_dir,
-    const char* app_version
-) {
+#ifdef __APPLE__
+// Full maintenance in librime 1.18 builds independent tables concurrently.
+// On macOS this can fault in Table::OnBuildFinish while mapping small tables.
+// Deploy one schema at a time, with dependencies before the active schema.
+static bool tf_deploy_schema(const RimeTraits* traits, const char* file) {
+    const char* roots[] = { traits->user_data_dir, traits->shared_data_dir };
+    char path[PATH_MAX];
+    for (size_t i = 0; i < 2; ++i) {
+        int n = snprintf(path, sizeof(path), "%s/%s", roots[i], file);
+        if (n < 0 || (size_t)n >= sizeof(path)) return false;
+        if (access(path, R_OK) == 0) return g_rime_api->deploy_schema(path) != 0;
+    }
+    return false;
+}
+#endif
+
+static bool tf_start(const char* shared_data_dir, const char* user_data_dir,
+                     const char* log_dir, const char* app_version,
+                     bool use_personal, bool redeploy) {
     if (!g_rime_api) return false;
+    if (redeploy && g_rime_api->finalize) g_rime_api->finalize();
 
     RimeTraits traits;
     tf_fill_traits(&traits, shared_data_dir, user_data_dir, log_dir, app_version);
-
     if (!g_setup_done && g_rime_api->setup) {
         g_rime_api->setup(&traits);
         g_setup_done = true;
     }
-
     g_rime_api->initialize(&traits);
-    if (g_rime_api->start_maintenance) {
-        if (g_rime_api->start_maintenance(0) && g_rime_api->join_maintenance_thread) {
-            g_rime_api->join_maintenance_thread();
-        }
+#ifdef __APPLE__
+    if (!g_rime_api->deployer_initialize || !g_rime_api->deploy_config_file ||
+        !g_rime_api->deploy_schema) return false;
+    g_rime_api->deployer_initialize(&traits);
+    return g_rime_api->deploy_config_file("default.yaml", "config_version") &&
+           tf_deploy_schema(&traits, "melt_eng.schema.yaml") &&
+           tf_deploy_schema(&traits, "typeflow_shortcodes.schema.yaml") &&
+           (!use_personal || tf_deploy_schema(&traits, "typeflow_user.schema.yaml")) &&
+           tf_deploy_schema(&traits, "typeflow_pinyin.schema.yaml");
+#else
+    (void)use_personal;
+    if (g_rime_api->start_maintenance && g_rime_api->start_maintenance(redeploy) &&
+        g_rime_api->join_maintenance_thread) {
+        g_rime_api->join_maintenance_thread();
     }
     return true;
+#endif
 }
 
-bool tf_rime_redeploy(
-    const char* shared_data_dir,
-    const char* user_data_dir,
-    const char* log_dir,
-    const char* app_version
-) {
-    if (!g_rime_api) return false;
+bool tf_rime_initialize(const char* shared_data_dir, const char* user_data_dir,
+                        const char* log_dir, const char* app_version, bool use_personal) {
+    return tf_start(shared_data_dir, user_data_dir, log_dir, app_version, use_personal, false);
+}
 
-    if (g_rime_api->finalize) {
-        g_rime_api->finalize();
-    }
-
-    RimeTraits traits;
-    tf_fill_traits(&traits, shared_data_dir, user_data_dir, log_dir, app_version);
-    g_rime_api->initialize(&traits);
-
-    if (g_rime_api->start_maintenance) {
-        if (g_rime_api->start_maintenance(1) && g_rime_api->join_maintenance_thread) {
-            g_rime_api->join_maintenance_thread();
-        }
-    }
-    return true;
+bool tf_rime_redeploy(const char* shared_data_dir, const char* user_data_dir,
+                      const char* log_dir, const char* app_version, bool use_personal) {
+    return tf_start(shared_data_dir, user_data_dir, log_dir, app_version, use_personal, true);
 }
 
 void tf_rime_finalize(void) {

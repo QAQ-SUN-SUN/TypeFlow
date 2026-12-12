@@ -62,9 +62,9 @@ public final class HostSyncClient: ObservableObject {
     // Avoid publishing the computer name or linking installations across hosts.
     private var deviceID: String {
         let key = "com.local.inputmethod.TypeFlow.learningDevice.\(scope)"
-        if let id = UserDefaults.standard.string(forKey: key) { return id }
+        if let id = AppEnvironment.defaults.string(forKey: key) { return id }
         let id = "macos-" + UUID().uuidString.lowercased()
-        UserDefaults.standard.set(id, forKey: key)
+        AppEnvironment.defaults.set(id, forKey: key)
         return id
     }
 
@@ -93,8 +93,8 @@ public final class HostSyncClient: ObservableObject {
     }
 
     private func loadVersions() {
-        lexiconVersion = UserDefaults.standard.integer(forKey: versionDefaultsKey)
-        learningVersion = min(reranker.currentVersion, UserDefaults.standard.integer(forKey: learningVersionKey))
+        lexiconVersion = AppEnvironment.defaults.integer(forKey: versionDefaultsKey)
+        learningVersion = min(reranker.currentVersion, AppEnvironment.defaults.integer(forKey: learningVersionKey))
     }
 
     private func isCurrent(_ snapshot: TypeFlowConfig) -> Bool {
@@ -395,7 +395,7 @@ public final class HostSyncClient: ObservableObject {
                     guard isCurrent(config) else { return }
                     scheduleIdleRedeploy()
                     lexiconVersion = remoteVer
-                    UserDefaults.standard.set(remoteVer, forKey: versionDefaultsKey)
+                    AppEnvironment.defaults.set(remoteVer, forKey: versionDefaultsKey)
                 }
             }
 
@@ -463,7 +463,7 @@ public final class HostSyncClient: ObservableObject {
 
         guard isCurrent(config) else { return false }
         learningVersion = remoteVer
-        UserDefaults.standard.set(remoteVer, forKey: learningVersionKey)
+        AppEnvironment.defaults.set(remoteVer, forKey: learningVersionKey)
         return true
     }
 

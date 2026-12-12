@@ -3,6 +3,25 @@ import Testing
 @testable import TypeFlow
 
 struct DesktopParityTests {
+    @Test func inputSourceRequiresInstallation() {
+        for path in [NSHomeDirectory() + "/Library/Input Methods", "/Library/Input Methods", "/Network/Library/Input Methods"] {
+            #expect(AppEnvironment.isInputSource(at: URL(fileURLWithPath: path + "/TypeFlow.app")))
+        }
+        for path in ["/tmp/build", "/tmp/Library/Input Methods", "/Applications"] {
+            #expect(!AppEnvironment.isInputSource(at: URL(fileURLWithPath: path + "/TypeFlow.app")))
+        }
+    }
+
+    @Test func emptyPersonalDictionaryDoesNotBlockPinyin() {
+        let header = "---\r\nname: typeflow_user\r\n...\r\n  # no entries\r\n"
+        #expect(!RimeEngine.hasUserEntries(header))
+        #expect(RimeEngine.hasUserEntries(header + "你好\tni hao\t10\r\n"))
+        #expect(RimeEngine.hasUserEntries("---\nimport_tables:\n  - personal\n...\n"))
+        let schema = "  - typeflow_user\n  - table_translator@typeflow_user\n  - script_translator\n"
+        #expect(RimeEngine.preparePersonalSchema(schema, usePersonal: false) == "  - script_translator\n")
+        #expect(RimeEngine.preparePersonalSchema(schema, usePersonal: true) == schema)
+    }
+
     @Test func desktopNavigation() {
         #expect(SettingsPage.allCases.map(\.rawValue) == ["主机与模型", "热键与行为", "词库与学习", "保护词表", "实时测试台", "延迟诊断"])
     }

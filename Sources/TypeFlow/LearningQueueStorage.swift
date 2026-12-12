@@ -8,7 +8,7 @@ final class LearningQueueStorage {
     private let file: URL
     private var key: SymmetricKey?
 
-    init(file: URL = URL.applicationSupportDirectory.appending(path: "TypeFlow/pending-learning.v1"), key: SymmetricKey? = nil) {
+    init(file: URL = AppEnvironment.dataDirectory.appending(path: "pending-learning.v1"), key: SymmetricKey? = nil) {
         self.file = file
         self.key = key
     }

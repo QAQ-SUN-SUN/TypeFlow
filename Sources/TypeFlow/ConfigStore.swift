@@ -350,10 +350,10 @@ public final class ConfigStore: ObservableObject {
     }
 
     private init() {
-        if let data = UserDefaults.standard.data(forKey: defaultsKey),
+        if let data = AppEnvironment.defaults.data(forKey: defaultsKey),
            var decoded = try? JSONDecoder().decode(TypeFlowConfig.self, from: data),
            !decoded.profiles.isEmpty {
-            if let legacy = UserDefaults.standard.object(forKey: "typeflow.programmerPunctuation") as? Bool,
+            if let legacy = AppEnvironment.defaults.object(forKey: "typeflow.programmerPunctuation") as? Bool,
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                json["enableProgrammerPunctuation"] == nil {
                 decoded.enableProgrammerPunctuation = legacy
@@ -367,7 +367,7 @@ public final class ConfigStore: ObservableObject {
 
     public func save() {
         if let data = try? JSONEncoder().encode(config) {
-            UserDefaults.standard.set(data, forKey: defaultsKey)
+            AppEnvironment.defaults.set(data, forKey: defaultsKey)
         }
     }
 

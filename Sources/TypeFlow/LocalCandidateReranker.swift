@@ -29,9 +29,7 @@ public final class LocalCandidateReranker {
 
     private init() {
         let fm = FileManager.default
-        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
-        let dir = appSupport.appendingPathComponent("TypeFlow", isDirectory: true)
+        let dir = AppEnvironment.dataDirectory
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         self.cacheURL = dir.appendingPathComponent("learning-\(ConfigStore.shared.config.learningScope).json")
         loadCache()

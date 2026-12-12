@@ -4,7 +4,25 @@ import InputMethodKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var server: IMKServer?
 
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        AppEnvironment.preview
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if AppEnvironment.preview {
+            PreferencesWindowController.shared.show()
+            return false
+        }
+        return true
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if AppEnvironment.preview {
+            NSApp.setActivationPolicy(.regular)
+            PreferencesWindowController.shared.show()
+            return
+        }
+
         let connectionName = Bundle.main.object(forInfoDictionaryKey: "InputMethodConnectionName") as? String
             ?? "TypeFlow_1_Connection"
         let bundleIdentifier = Bundle.main.bundleIdentifier ?? "com.local.inputmethod.TypeFlow"

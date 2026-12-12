@@ -20,6 +20,7 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate {
         }
 
         if let existing = window {
+            if existing.isMiniaturized { existing.deminiaturize(nil) }
             existing.collectionBehavior.insert(.moveToActiveSpace)
             existing.orderFrontRegardless()
             existing.makeKeyAndOrderFront(nil)
@@ -31,7 +32,7 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate {
         let hosting = NSHostingController(rootView: rootView)
 
         let win = NSWindow(contentViewController: hosting)
-        win.title = "TypeFlow"
+        win.title = AppEnvironment.preview ? "TypeFlow 设置预览 · v\(UpdateClient.currentAppVersion)（独立配置）" : "TypeFlow"
         win.delegate = self
         win.appearance = NSAppearance(named: .aqua)
         hosting.sizingOptions = []
@@ -107,6 +108,7 @@ struct PreferencesRootView: View {
         .tint(DesktopStyle.accent).buttonStyle(DesktopButton())
         .textFieldStyle(DesktopField()).toggleStyle(DesktopSwitch())
         .environment(\.colorScheme, .light)
+        .defaultAppStorage(AppEnvironment.defaults)
     }
 }
 
@@ -247,8 +249,14 @@ private struct UpdateSettings: View {
                 Toggle("自动检查", isOn: $automatic)
                 Toggle("后台下载更新", isOn: $download).disabled(!automatic)
             }
-            Text(updater.status).foregroundStyle(DesktopStyle.muted).textSelection(.enabled)
+            if AppEnvironment.preview {
+                Text("设置预览使用独立配置。安装到「输入法」目录并切换到 TypeFlow 后，可使用系统输入和更新。")
+                    .foregroundStyle(DesktopStyle.muted)
+            } else {
+                Text(updater.status).foregroundStyle(DesktopStyle.muted).textSelection(.enabled)
+            }
         }
+        .disabled(AppEnvironment.preview)
         .onChange(of: automatic) {
             if !automatic { download = false }
             updater.configure()

@@ -54,7 +54,7 @@ struct CompatibilityView: View {
             Spacer()
             Button(probe.remaining == nil ? "启动兼容诊断（60 秒）" : "关闭并清除") {
                 if probe.remaining == nil { probe.start() } else { probe.clear() }
-            }
+            }.disabled(AppEnvironment.preview).help(AppEnvironment.preview ? "从已安装的输入源打开设置后可用" : "观察当前输入法的兼容状态")
         }
         if let remaining = probe.remaining {
             SettingsCard(remaining == 0 ? "诊断结束" : "兼容诊断 · 剩余 \(remaining) 秒") {

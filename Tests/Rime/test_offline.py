@@ -1,4 +1,5 @@
-"""Exercise the checked-in schema with small, deterministic offline dictionary fixtures."""
+"""Exercise the offline schema with fixtures or a complete macOS build (--mac-bundle)."""
+import argparse
 from ctypes.util import find_library
 from pathlib import Path
 import shutil
@@ -7,11 +8,24 @@ import tempfile
 
 root = Path(__file__).resolve().parents[2]
 shim = root / "Sources/CRimeShim"
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--mac-bundle", type=Path, help="Path to the built TypeFlow.app")
+args = parser.parse_args()
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp)
     binary = work / "offline"
     subprocess.run(["cc", "-I", shim / "include", shim / "rime_shim.c", root / "Tests/Rime/offline.c",
                     "-ldl", "-o", binary], check=True)
+    if args.mac_bundle:
+        contents = args.mac_bundle.resolve() / "Contents"
+        library = contents / "Frameworks/librime.1.dylib"
+        shared = contents / "Resources/rime"
+        # Keep the full dictionaries in shared data, just as the app does on first launch.
+        for source in [shared / "default.custom.yaml", *shared.glob("typeflow*.yaml")]:
+            shutil.copy(source, work)
+        subprocess.run([binary, library, shared, work, "--redeploy"],
+                       input="nihao 你好\nd 的\nw 我\n" * 1000, text=True, encoding="utf8", check=True)
+        raise SystemExit(0)
     for source in (root / "rime").glob("*.yaml"):
         shutil.copy(source, work)
     # Only dictionaries are fixtures. Production processors, translators and ranking run unmodified.
