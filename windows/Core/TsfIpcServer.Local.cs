@@ -230,7 +230,12 @@ public sealed partial class TsfIpcServer
                 LearningPolicy.AllowsText(settings, preedit, previous) ? sessionHints : null;
             var ranker = LocalCandidateReranker.Shared;
             indices = ranker.Rank(state.Items, preedit, previous, hints, learningCategory);
-            choices = indices.Select(i => state.Items[i]).ToArray();
+            // Rime may offer only completions ("ABC" for "AB") or split a mixed-case
+            // name into Chinese syllables. Keep the literal selectable as one unit.
+            bool literal = page == 0 && preedit.Any(char.IsAsciiLetterUpper) && preedit.All(char.IsAsciiLetter);
+            if (literal)
+                indices = [-1, .. indices.Where(i => state.Items[i] != preedit).Take(8)];
+            choices = indices.Select(i => i < 0 ? preedit : state.Items[i]).ToArray();
             highlight = 0;
             if (page == 0 && OfflineTools.Calendar(preedit.Replace(" ", ""), DateTime.Now) is string date)
             { choices = [date, .. choices.Take(8)]; indices = [-1, .. indices.Take(8)]; }
