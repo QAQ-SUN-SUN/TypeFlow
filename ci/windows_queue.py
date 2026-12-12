@@ -11,7 +11,7 @@ import tempfile
 import zipfile
 
 from cloud_check import ROOT, check
-from release import API, REPO, WIN, TAG, PREFIX, digest, gh, reject_tag
+from release import API, REPO, URL, WIN, TAG, PREFIX, digest, gh, verify_tag
 
 
 def cmake():
@@ -67,6 +67,61 @@ def build(work, output, tag):
     return hashes
 
 
+def releases():
+    pages = json.loads(gh("api", "--paginate", "--slurp", API + "?per_page=100"))
+    return {r["tag_name"] for page in pages for r in page}
+
+
+def fetch_main():
+    ref = "refs/typeflow/queue-main"
+    subprocess.run(["git", "fetch", "--no-tags", URL, "refs/heads/main:" + ref],
+                   cwd=ROOT, check=True, timeout=300)
+    return subprocess.check_output(["git", "rev-parse", ref], cwd=ROOT, text=True).strip()
+
+
+def prepare(tag, sha):
+    output = ROOT / "build/offline" / tag / sha
+    with tempfile.TemporaryDirectory() as folder:
+        work = Path(folder)
+        source = work / "snapshot.zip"
+        subprocess.run(["git", "archive", "-o", source, sha], cwd=ROOT, check=True)
+        with zipfile.ZipFile(source) as archive:
+            archive.extractall(work)
+        hashes = build(work, output, tag)
+    print("Windows packages:", output, flush=True)
+    return output, hashes
+
+
+def enqueue(tag, *, publish, vps=False, tagged_sha=None):
+    if not TAG.fullmatch(tag):
+        raise ValueError("Expected vX.Y.Z")
+    verify_tag(tag, tagged_sha)
+    if tag in releases():
+        raise ValueError("Release or draft already exists: " + tag)
+    tip = fetch_main()
+    sha = tagged_sha or tip
+    if tagged_sha:
+        subprocess.run(["git", "merge-base", "--is-ancestor", sha, tip], cwd=ROOT, check=True)
+    output, hashes = prepare(tag, sha)
+    verify_tag(tag, tagged_sha)
+    if vps:
+        statuses = json.loads(gh("api", f"repos/{REPO}/commits/{sha}/status"))["statuses"]
+        if not any(s["context"] == "typeflow/vps-linux" and s["state"] == "success"
+                   for s in statuses):
+            raise ValueError("No successful VPS status for " + sha)
+    else:
+        check(sha)
+    request = dict(sha=sha, tag=tag, publish=publish, dll=hashes, from_tag=bool(tagged_sha),
+                   windows={name: digest(output / name) for name in WIN})
+    verify_tag(tag, tagged_sha)
+    if tag in releases():
+        raise ValueError("A release appeared during the build: " + tag)
+    print(gh("release", "create", tag, "--repo", REPO, "--target", sha, "--draft",
+             *(["--verify-tag"] if tagged_sha else []),
+             "--title", "TypeFlow " + tag, "--notes", PREFIX + json.dumps(request),
+             *(output / name for name in WIN)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag", help="vX.Y.Z")
@@ -76,38 +131,11 @@ def main():
     args = parser.parse_args()
     if not TAG.fullmatch(args.tag) or ((args.publish or args.vps) and not args.queue):
         parser.error("Expected vX.Y.Z. --publish and --vps require --queue.")
-    os.chdir(ROOT)
     if args.queue:
-        subprocess.run(["git", "fetch", "--no-tags", f"https://github.com/{REPO}.git",
-                        "refs/heads/main:refs/typeflow/queue-main"], check=True)
-        reject_tag(args.tag)
-        releases = json.loads(gh("api", "--paginate", "--slurp", API + "?per_page=100"))
-        if any(r["tag_name"] == args.tag for page in releases for r in page):
-            raise ValueError("Release or draft already exists: " + args.tag)
-    ref = "refs/typeflow/queue-main" if args.queue else "HEAD"
-    sha = subprocess.check_output(["git", "rev-parse", ref], text=True).strip()
-    output = ROOT / "build/offline" / args.tag / sha
-    with tempfile.TemporaryDirectory() as folder:
-        work = Path(folder)
-        source = work / "snapshot.zip"
-        subprocess.run(["git", "archive", "-o", source, sha], check=True)
-        with zipfile.ZipFile(source) as archive:
-            archive.extractall(work)
-        hashes = build(work, output, args.tag)
-    print("Windows packages:", output, flush=True)
-    if args.queue:
-        if args.vps:
-            statuses = json.loads(gh("api", f"repos/{REPO}/commits/{sha}/status"))["statuses"]
-            if not any(s["context"] == "typeflow/vps-linux" and s["state"] == "success"
-                       for s in statuses):
-                raise ValueError("No successful VPS status for " + sha)
-        else:
-            check(sha)
-        request = dict(sha=sha, tag=args.tag, publish=args.publish, dll=hashes,
-                       windows={name: digest(output / name) for name in WIN})
-        print(gh("release", "create", args.tag, "--repo", REPO, "--target", sha, "--draft",
-                 "--title", "TypeFlow " + args.tag, "--notes", PREFIX + json.dumps(request),
-                 *(output / name for name in WIN)))
+        enqueue(args.tag, publish=args.publish, vps=args.vps)
+    else:
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        prepare(args.tag, sha)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ import re
 import subprocess
 
 REPO = "QAQ-SUN-SUN/TypeFlow"
+URL = f"https://github.com/{REPO}.git"
 API = "repos/" + REPO + "/releases"
 WIN = ("TypeFlow.exe", "TypeFlow-Windows-TSF-x64.zip", "TypeFlow-Windows-x64.zip")
 APPLE = ("TypeFlow-macOS-universal.zip", "TypeFlow-iOS-unsigned.ipa")
@@ -26,10 +27,25 @@ def digest(path):
     return checksum.hexdigest()
 
 
-def reject_tag(tag):
-    if subprocess.check_output(["git", "ls-remote", "--tags", f"https://github.com/{REPO}.git",
-                                "refs/tags/" + tag]):
-        raise ValueError("Already tagged: " + tag)
+def remote_tags():
+    """Prefer the peeled commit of annotated tags over the tag object itself."""
+    lines = subprocess.check_output(["git", "ls-remote", "--tags", URL, "refs/tags/v*"],
+                                    encoding="utf-8", timeout=90)
+    refs = {}
+    for line in lines.splitlines():
+        oid, ref = line.split("\t", 1)
+        refs[ref.removeprefix("refs/tags/")] = oid
+    return {name: refs.get(name + "^{}", oid) for name, oid in refs.items() if TAG.fullmatch(name)}
+
+
+def verify_tag(tag, expected=None):
+    # A manual request reserves a new name. A tag-triggered one must keep its original commit.
+    if remote_tags().get(tag) != expected:
+        raise ValueError(f"Unexpected remote tag {tag}, expected {expected or 'unused name'}")
+
+
+def verify_job_tag(job):
+    verify_tag(job["tag"], job["sha"] if job.get("from_tag") else None)
 
 
 def parse_request(draft):
@@ -39,7 +55,9 @@ def parse_request(draft):
     job = json.loads(body[len(PREFIX):])
     if (not TAG.fullmatch(job["tag"]) or draft["tag_name"] != job["tag"]
             or not re.fullmatch("[a-f0-9]{40}", job["sha"])
-            or draft["target_commitish"] != job["sha"] or type(job["publish"]) is not bool
+            or type(job.get("from_tag", False)) is not bool
+            or (not job.get("from_tag") and draft["target_commitish"] != job["sha"])
+            or type(job["publish"]) is not bool
             or set(job["windows"]) != set(WIN)
             or set(job["dll"]) not in ({"tsf_dll_sha256"}, {"tsf_dll_sha256", "tsf_x86_dll_sha256"})
             or not all(re.fullmatch("[a-f0-9]{64}", h) for h in job["dll"].values())):
