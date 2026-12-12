@@ -89,7 +89,7 @@ class OfflineTest(unittest.TestCase):
                         patches.append(args)
                     return json.dumps(draft)
 
-                with patch.object(mac_worker, "gh", fake), patch.object(mac_worker, "reject_tag"), \
+                with patch.object(mac_worker, "gh", fake), patch.object(mac_worker, "verify_job_tag"), \
                         patch.object(mac_worker, "notify"):
                     mac_worker.finish(draft, job, folder)
                 self.assertEqual(len(patches), 1)

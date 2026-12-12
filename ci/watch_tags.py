@@ -1,0 +1,110 @@
+"""Poll the TypeFlow release tags from an isolated, per-user Windows installation."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import traceback
+
+from cloud_check import ROOT
+from release import remote_tags
+from windows_queue import enqueue, releases
+
+STATE = ROOT / "build/tag-state.json"
+LOG = ROOT / "build/tag-worker.log"
+MAX_TRIES = 3
+
+
+def save(path, state):
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    temp.replace(path)
+
+
+def poll(path, *, init=False, dry_run=False, retry=None):
+    tags = remote_tags()
+    if not path.exists():
+        if not init:
+            raise RuntimeError("Missing baseline. Run the Windows installer first.")
+        # Never submit releases that predate this installation.
+        save(path, {tag: dict(sha=sha, status="baseline") for tag, sha in tags.items()})
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if init:
+        print(f"Tracking {len(state)} known versions")
+        return
+    if retry:
+        record = state.get(retry)
+        if not record or record["status"] not in ("failed", "running") or tags.get(retry) != record["sha"]:
+            raise ValueError("Retry requires a failed, unchanged tag")
+        record.update(attempts=0, after=0)
+    pending = []
+    for tag, sha in sorted(tags.items(), key=lambda item: tuple(map(int, item[0][1:].split(".")))):
+        if retry and tag != retry:
+            continue
+        record = state.setdefault(tag, dict(sha=sha, status="new"))
+        if record["sha"] != sha:
+            print("Ignoring retargeted version", tag)
+            continue
+        if record["status"] in ("baseline", "queued", "existing"):
+            continue
+        if record.get("attempts", 0) < MAX_TRIES and record.get("after", 0) <= time.time():
+            pending.append(tag)
+    if not dry_run:
+        save(path, state)
+    existing = releases() if pending else set()
+    print("Pending:", [t for t in pending if t not in existing])
+    if dry_run:
+        return
+    for tag in pending:
+        record = state[tag]
+        if tag in existing:
+            record.update(status="existing")
+            save(path, state)
+            continue
+        record.update(status="running", attempts=record.get("attempts", 0) + 1, after=time.time() + 3600)
+        save(path, state)
+        try:
+            print("Building", tag, record["sha"], "attempt", record["attempts"], flush=True)
+            enqueue(tag, tagged_sha=record["sha"], publish=True)
+            record.update(status="queued")
+        except Exception:
+            traceback.print_exc()
+            record.update(status="failed", after=time.time() + 3600)
+        save(path, state)
+    if any(state[tag]["status"] == "failed" for tag in pending):
+        raise RuntimeError("One or more releases failed. See tag-worker.log")
+
+
+def scheduled():
+    # pythonw keeps scheduled polls invisible. Give the CLI tools real output handles.
+    python = Path(sys.executable).with_name("python.exe")
+    if LOG.exists() and LOG.stat().st_size > 5_000_000:
+        LOG.replace(LOG.with_suffix(".previous.log"))
+    with LOG.open("a", encoding="utf-8") as log:
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), file=log, flush=True)
+        return subprocess.call([python, "-X", "utf8", "-u", __file__], cwd=ROOT, stdin=subprocess.DEVNULL,
+                               stdout=log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--init", action="store_true")
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--scheduled", action="store_true")
+    mode.add_argument("--retry", metavar="TAG")
+    args = parser.parse_args()
+    os.environ.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", GH_PROMPT_DISABLED="1",
+                      GH_HOST="github.com", CLOUDSDK_CORE_DISABLE_PROMPTS="1")
+    if args.scheduled:
+        sys.exit(scheduled())
+    import msvcrt
+    with STATE.with_suffix(".lock").open("a+b") as lock:
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        poll(STATE, init=args.init, dry_run=args.dry_run, retry=args.retry)
+
+
+if __name__ == "__main__":
+    main()

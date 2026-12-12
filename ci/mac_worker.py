@@ -9,11 +9,11 @@ import tempfile
 import time
 import traceback
 
-from release import API, APPLE, GUIDE, META, REPO, WIN, digest, gh, metadata, parse_request, reject_tag, verify
+from release import (API, APPLE, GUIDE, META, REPO, URL, WIN, digest, gh, metadata,
+                     parse_request, verify, verify_job_tag)
 
 HOME = Path.home() / "Library/Application Support/TypeFlowBuild"
 ICE = "31ab2d1b4d0b12e94ec7346d9994998c4b02ff25"
-URL = f"https://github.com/{REPO}.git"
 
 
 def run(*args, cwd=HOME, **kwargs):
@@ -70,13 +70,14 @@ def finish(draft, job, folder):
         else:
             missing.append(folder / name)
     if missing:
+        verify_job_tag(job)
         gh("release", "upload", tag, *missing, "--repo", REPO)
     current = json.loads(gh("api", endpoint))
     if parse_request(current) != job or {a["name"] for a in current["assets"]} != set(WIN + names):
         raise ValueError("Unexpected release contents")
     for name in names:
         verify(current, name, digest(folder / name))
-    reject_tag(tag)
+    verify_job_tag(job)
     fields = ["-f", "body=TypeFlow " + tag + " (" + job["sha"] + ")"]
     if job["publish"]:
         fields += ["-F", "draft=false"]
@@ -92,7 +93,7 @@ def process(draft, tip):
     folder = HOME / ((tag or "dev") + "-" + sha)
     if job:
         run("git", "merge-base", "--is-ancestor", sha, tip, cwd=HOME / "main.git")
-        reject_tag(tag)
+        verify_job_tag(job)
     compile_apple(sha, tag, folder)
     if job:
         finish(draft, job, folder)

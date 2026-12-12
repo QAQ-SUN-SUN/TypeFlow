@@ -63,7 +63,8 @@
 
 ## 三、CI 自动构建与发布
 
-`.github/workflows/build-and-release.yml` 在打 `v*` tag（或手动触发 `workflow_dispatch` 填写 `release_tag`）时自动执行：
-1. 运行服务端单元测试；
-2. 构建 Windows 单文件 `TypeFlow.exe`、`TypeFlow-Windows-TSF-x64.zip`（含 `TypeFlowTSF.dll` 与安装脚本）、iOS 未签名 `TypeFlow-iOS-unsigned.ipa`；
-3. 自动生成 `update-manifest.json`（含全平台 SHA256）与 `SHA256SUMS.txt`，并创建/更新 GitHub Release。
+默认使用[版本标签自动发布](../使用说明.md#tag-release)。GitHub Actions 仅提供手动入口。
+
+1. Windows 任务每五分钟检查新推送的 `vX.Y.Z` 标签，解析到具体提交并核对它在远端 main 历史中。打包 Windows 主程序和 TSF 后在 Cloud Build 运行 Rime 与服务端测试。
+2. 测试通过后，Windows 建立 Release 草稿，记录版本、提交、附件哈希及发布意图。Mac 读取草稿，验证原标签仍指向同一提交，然后构建通用 macOS 安装包和 iOS 未签名 IPA。
+3. Mac 生成 `update-manifest.json` 和 `SHA256SUMS.txt`，上传剩余附件，核对完整的 8 个附件和标签后发布。手动队列若未指定 `--publish` 则保留草稿。

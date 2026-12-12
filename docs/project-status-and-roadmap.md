@@ -153,9 +153,9 @@ TypeFlow/
 ### 4.5 iOS 端（`ios/`）
 - 包含宿主 App（`TypeFlowApp`）与自定义键盘扩展（`TypeFlowKeyboard`）工程、App Group / 剪贴板配置同步、停顿预计算与 `UpdateClient.swift`。
 
-### 4.6 CI / CD（`.github/workflows/build-and-release.yml`）
-- 自动运行 `server/` 单元测试；合入 `main` 后可自动触发远端主机热更新。
-- 自动构建并产出 Windows 单文件 EXE（随包 `rime/` 模板）、Windows TSF x64 COM DLL 压缩包、macOS 通用安装包（内置 `librime` 与雾凇词库）及 iOS 未签名 IPA，并支持打 Tag 自动生成 `SHA256SUMS` 与 `update-manifest.json` 发布 GitHub Release。
+### 4.6 CI / CD（`ci/`）
+- [版本标签自动发布](../使用说明.md#tag-release)由 Windows 计划任务与 Mac LaunchAgent 协作执行。GCP Cloud Build 运行服务端和 Rime 测试，Windows 和 Mac 分别完成原生打包。
+- Mac 可离线后补编译，生成 `SHA256SUMS.txt` 与 `update-manifest.json` 后发布 GitHub Release。GitHub Actions 仅手动运行，主机更新定时器独立运行。
 
 ---
 
