@@ -60,6 +60,13 @@ internal static class LearningTests
         var temp = Directory.CreateTempSubdirectory("TypeFlow-learning-");
         try
         {
+            var device = LearningSyncManager.DeviceId(c, temp.FullName);
+            var other = c.Clone();
+            other.AccessToken += "-another";
+            Check(device == LearningSyncManager.DeviceId(c.Clone(), temp.FullName) &&
+                device != LearningSyncManager.DeviceId(other, temp.FullName) &&
+                device != LearningSyncManager.DeviceId(c, Path.Combine(temp.FullName, "second")),
+                "Device identity must be stable and scoped to installation and host credentials");
             QueueChecks(c, fix, temp.FullName);
             SnapshotChecks(Path.Combine(temp.FullName, "learning_cache.json"));
         }
@@ -105,6 +112,12 @@ internal static class LearningTests
     private static void SnapshotChecks(string path)
     {
         var ranker = new LocalCandidateReranker(path);
+        var hints = new SessionPreferences();
+        for (int i = 0; i < 2; i++) hints.Record("chat", "da", "打", "");
+        Check(ranker.Rank(["大", "打"], "da", "", hints, "chat")[0] == 1 &&
+            ranker.Rank(["大", "打"], "da", "", hints, "code")[0] == 0, "Scene ranking");
+        ranker.ApplyBundle(JsonSerializer.SerializeToElement(new { version = 1, deleted_ids = new[] { "da\t打" } }));
+        Check(ranker.Rank(["大", "打"], "da", "", hints, "chat")[0] == 0, "Blocked scene ranking");
         ranker.Record("ci", "词", 2, "新", "event1");
         ranker.Record("ci", "词", 2, "新", "event2");
         ranker.Settle(new HashSet<string>(), new HashSet<string> { "event1", "event2" }, 5);

@@ -208,7 +208,8 @@ public final class LocalCandidateReranker {
     public func rerank(
         candidates: [RimeCandidateItem],
         code: String,
-        prevText: String
+        prevText: String,
+        sceneBoost: ((String) -> Double)? = nil
     ) -> (items: [RimeCandidateItem], indexMap: [Int]) {
         let cleanCode = Self.compactCode(code)
         let cleanPrev = prevText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -223,7 +224,7 @@ public final class LocalCandidateReranker {
         lock.unlock()
 
         let initials = cleanCode.count >= 2 && cleanCode.allSatisfy { "bcdfghjklmnpqrstvwxyz".contains($0) }
-        if uMap == nil && bMap == nil && !initials {
+        if uMap == nil && bMap == nil && !initials && sceneBoost == nil {
             return (visible.map(\.element), visible.map(\.offset))
         }
 
@@ -234,7 +235,8 @@ public final class LocalCandidateReranker {
             // Require meaningful learned signal before overtaking base Rime rank
             let effectiveU = uBoost >= 2.0 ? min(6.0, uBoost * 0.45) : 0.0
             let effectiveB = bBoost >= 1.5 ? min(6.0, bBoost * 0.55) : 0.0
-            return (idx, item, base + effectiveU + effectiveB + (initials && item.text.count == cleanCode.count ? 2.5 : 0))
+            let scene = sceneBoost?(item.text) ?? 0
+            return (idx, item, base + effectiveU + effectiveB + scene + (initials && item.text.count == cleanCode.count ? 2.5 : 0))
         }
 
         let sorted = scored.sorted { lhs, rhs in

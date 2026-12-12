@@ -130,7 +130,12 @@ internal sealed class LocalCandidateReranker
     private static string Normalize(string code) => LearningPolicy.Compact(code.Trim());
     private static int Length(string text) => new StringInfo(text).LengthInTextElements;
 
-    internal int[] Rank(IReadOnlyList<string> words, string code, string previous)
+    internal bool IsBlocked(string code, string word)
+    {
+        lock (gate) return IsDeleted("unigram_boost", Normalize(code), word);
+    }
+    internal int[] Rank(IReadOnlyList<string> words, string code, string previous,
+        SessionPreferences? hints = null, string category = "")
     {
         code = Normalize(code);
         bool initials = code.Length >= 2 && code.All("bcdfghjklmnpqrstvwxyz".Contains);
@@ -140,7 +145,9 @@ internal sealed class LocalCandidateReranker
             {
                 double u = scores.GetValueOrDefault(("unigram_boost", code, words[i]));
                 double b = scores.GetValueOrDefault(("context_bigrams", previous, words[i]));
-                return words.Count - i + (u >= 2 ? Math.Min(6, .45 * u) : 0) +
+                double scene = hints == null || IsDeleted("unigram_boost", code, words[i])
+                    ? 0 : hints.Boost(category, code, words[i]);
+                return words.Count - i + scene + (u >= 2 ? Math.Min(6, .45 * u) : 0) +
                     (b >= 1.5 ? Math.Min(6, .55 * b) : 0) + (initials && Length(words[i]) == code.Length ? 2.5 : 0);
             }).ToArray();
         }

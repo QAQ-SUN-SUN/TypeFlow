@@ -68,13 +68,13 @@ public sealed partial class HostClient
 
     internal Task PinLearningItem(TypeFlowConfig c, LearningItem item) =>
         item.Kind == "memory" ? LearningRequest(c, HttpMethod.Post, "/v1/memory",
-            new { promote_id = item.Id, pinyin = item.Code }, [item.Text, item.Code])
+            () => new { promote_id = item.Id, pinyin = item.Code }, [item.Text, item.Code])
         : AddTerm(c, item.Text, item.Code, true);
 
     internal Task ChangeLearningItem(TypeFlowConfig c, LearningItem item) => item.Kind switch
     {
         "blocked" => LearningRequest(c, HttpMethod.Post, "/v1/learning/unblock",
-            new { code = item.Code, text = item.Text }, [item.Code, item.Text]),
+            () => new { code = item.Code, text = item.Text }, [item.Code, item.Text]),
         "memory" when item.Id.Length > 0 => DeleteMemory(c, item.Id),
         "word" or "typo" or "entry" or "context" => LearningRequest(c, HttpMethod.Delete,
             "/v1/learning/item?code=" + Uri.EscapeDataString(item.Code.Replace(" ", "").Replace("'", "")) +

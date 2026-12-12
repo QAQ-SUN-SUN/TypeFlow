@@ -2,6 +2,34 @@ import XCTest
 @testable import TypeFlow
 
 final class LearningCenterTests: XCTestCase {
+    func testShortLivedContextAndCorrections() {
+        var hints = SessionPreferences()
+        hints.record(category: "code", code: "di zhi", word: "地址", previous: "主机")
+        XCTAssertNil(hints.complete(category: "code", previous: "主机", prefix: "di"))
+        hints.record(category: "code", code: "dizhi", word: "地址", previous: "主机")
+        XCTAssertEqual(hints.complete(category: "code", previous: "主机", prefix: "di")?.word, "地址")
+        XCTAssertNil(hints.complete(category: "chat", previous: "主机", prefix: "di"))
+        XCTAssertNil(hints.complete(category: "code", previous: "主机", prefix: "d"))
+        XCTAssertNil(hints.complete(category: "code", previous: "主机", prefix: "dizhi"))
+        XCTAssertGreaterThan(hints.boost(category: "code", code: "dizhi", word: "地址"), 1)
+        XCTAssertEqual(hints.boost(category: "chat", code: "dizhi", word: "地址"), 0)
+        let cache = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let ranker = LocalCandidateReranker(cacheURL: cache)
+        let candidates = [RimeCandidateItem(id: 0, text: "抵制", comment: ""),
+                          RimeCandidateItem(id: 1, text: "地址", comment: "")]
+        func ranked(_ scene: String) -> [Int] {
+            ranker.rerank(candidates: candidates, code: "dizhi", prevText: "",
+                          sceneBoost: { hints.boost(category: scene, code: "dizhi", word: $0) }).indexMap
+        }
+        XCTAssertEqual(ranked("code"), [1, 0])
+        XCTAssertEqual(ranked("chat"), [0, 1])
+        ranker.blockLocalTerm("地址")
+        XCTAssertEqual(ranked("code"), [0])
+        hints.record(category: "code", code: "dizhi", word: "抵制", previous: "主机")
+        XCTAssertEqual(hints.boost(category: "code", code: "dizhi", word: "地址"), 0)
+        XCTAssertNil(hints.complete(category: "code", previous: "主机", prefix: "di"))
+    }
     func testHostGeneratedLearningRecords() throws {
         guard let directory = ProcessInfo.processInfo.environment["TYPEFLOW_LEARNING_FIXTURES"] else {
             throw XCTSkip("Run Tests/Learning/desktop_contract.py first to compare host responses")

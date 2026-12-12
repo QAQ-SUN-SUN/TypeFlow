@@ -4,6 +4,18 @@ internal static class LearningCenterTests
 {
     internal static void Run()
     {
+        var hints = new SessionPreferences();
+        hints.Record("code", "di zhi", "地址", "主机");
+        if (hints.Complete("code", "主机", "di") != null) throw new Exception("Single event promoted");
+        hints.Record("code", "dizhi", "地址", "主机");
+        if (hints.Complete("code", "主机", "di")?.Word != "地址" ||
+            hints.Complete("chat", "主机", "di") != null || hints.Complete("code", "主机", "d") != null ||
+            hints.Complete("code", "主机", "dizhi") != null || hints.Boost("code", "dizhi", "地址") <= 1 ||
+            hints.Boost("chat", "dizhi", "地址") != 0) throw new Exception("Context matching or scene isolation");
+        hints.Record("code", "dizhi", "抵制", "主机");
+        if (hints.Boost("code", "dizhi", "地址") != 0 || hints.Complete("code", "主机", "di") != null)
+            throw new Exception("Correction did not invalidate the earlier hint");
+        hints.Clear();
         if (Environment.GetEnvironmentVariable("TYPEFLOW_LEARNING_FIXTURES") is string directory)
         {
             string Sample(string name) => File.ReadAllText(Path.Combine(directory, name + ".json"));

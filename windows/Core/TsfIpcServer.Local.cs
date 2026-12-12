@@ -90,6 +90,8 @@ public sealed partial class TsfIpcServer
             if (!_isTsfActive || _activeTsfMsgHwnd == 0) return;
             var c = ConfigStore.Shared.Config;
             var process = WindowsAppCategory.ProcessName(_activeFocusHwnd) ?? "";
+            learningCategory = c.EnableLearning && LearningPolicy.AllowsApp(c, process)
+                ? WindowsAppCategory.Classify(process) : "";
             var dev = WindowsAppCategory.IsDevelopmentApp(process, c.DevProcesses);
             localMode = c.IsEnabled && c.EnableLocalRime && _rime.Ready &&
                 !c.AppAsciiModes.GetValueOrDefault(process, dev && c.EnableAutoAsciiForDevApps);
@@ -223,11 +225,21 @@ public sealed partial class TsfIpcServer
             preedit = state.Preedit;
             page = state.Page;
             pageSize = state.PageSize;
-            indices = LocalCandidateReranker.Shared.Rank(state.Items, preedit, previous);
+            var settings = ConfigStore.Shared.Config;
+            var hints = settings.EnableLearning && learningCategory.Length > 0 &&
+                LearningPolicy.AllowsText(settings, preedit, previous) ? sessionHints : null;
+            var ranker = LocalCandidateReranker.Shared;
+            indices = ranker.Rank(state.Items, preedit, previous, hints, learningCategory);
             choices = indices.Select(i => state.Items[i]).ToArray();
             highlight = 0;
             if (page == 0 && OfflineTools.Calendar(preedit.Replace(" ", ""), DateTime.Now) is string date)
             { choices = [date, .. choices.Take(8)]; indices = [-1, .. indices.Take(8)]; }
+            if (page == 0 && choices.Length is > 0 and < 9 &&
+                hints?.Complete(learningCategory, previous, preedit) is { } next &&
+                !choices.Contains(next.Word) && !ranker.IsBlocked(next.Code, next.Word) &&
+                !ranker.IsBlocked(preedit, next.Word) && !ranker.IsBlocked("", previous) &&
+                LearningPolicy.AllowsText(settings, next.Code, next.Word))
+            { choices = [.. choices, next.Word]; indices = [.. indices, -1]; }
             return Show(state.Commit);
         }
     }

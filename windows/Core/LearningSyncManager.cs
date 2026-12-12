@@ -24,6 +24,21 @@ internal sealed class LearningSyncManager
     internal static string Destination(TypeFlowConfig c) => Convert.ToHexString(SHA256.HashData(
         Encoding.UTF8.GetBytes(c.HostUrl.TrimEnd('/') + "\n" + c.AccessToken)));
 
+    private static readonly object DeviceLock = new();
+    internal static string DeviceId(TypeFlowConfig c, string? root = null)
+    {
+        var path = Path.Combine(root ?? Root, "learning", Destination(c), "device_id");
+        lock (DeviceLock)
+        {
+            if (!File.Exists(path) || !Guid.TryParse(File.ReadAllText(path), out var id))
+            {
+                id = Guid.NewGuid();
+                AtomicWrite(path, Encoding.ASCII.GetBytes(id.ToString("N")));
+            }
+            return $"windows-{id:N}";
+        }
+    }
+
     internal static IEnumerable<string> TextFields(JsonElement item) => item.EnumerateObject()
         .Where(p => p.Value.ValueKind == JsonValueKind.String &&
             p.Name is not ("type" or "event_id" or "app_category" or "edge" or "outcome"))

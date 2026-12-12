@@ -54,6 +54,7 @@ public final class TypeFlowInputController: IMKInputController {
     private var abandonedPreeditCode: String = ""
     private var abandonedPreeditTime: TimeInterval = 0
     private var learningGeneration: UUID?
+    private var sessionHints = SessionPreferences()
     private var pendingSelectedRank: Int?
     private func displayedRank(_ index: Int) -> Int {
         ShortLearning.rank(page: lastRimeSnapshot.pageNo, pageSize: lastRimeSnapshot.pageSize, displayIndex: index)
@@ -327,6 +328,7 @@ public final class TypeFlowInputController: IMKInputController {
 
             if learningGeneration != config.learningGeneration {
                 resetTypingContext()
+                sessionHints = SessionPreferences()
                 learningGeneration = config.learningGeneration
             }
 
@@ -867,6 +869,11 @@ public final class TypeFlowInputController: IMKInputController {
                 let multiRetype = trackDraftCommit(
                     text: committed, code: activePreeditCode, prev: prevUsed, now: now, client: client
                 )
+                if settings.enableLocalLearning && !multiRetype &&
+                    !LocalCandidateReranker.shared.isBlocked(code: codeUsed, text: committed) {
+                    sessionHints.record(category: MacAppCategory.classify(bundleID), code: codeUsed,
+                                        word: committed, previous: prevUsed)
+                }
                 lastCommittedWord = ShortLearning.word(committed, limit: 6) ? committed : ""
                 if committed.count >= 2 && committed.count <= 4 && !codeUsed.isEmpty {
                     recentCommitText = committed
@@ -921,10 +928,17 @@ public final class TypeFlowInputController: IMKInputController {
             activePreeditCode = snap.preedit
             lastRimeSnapshot = snap
 
+            let settings = ConfigStore.shared.config
+            let bundleID = client.bundleIdentifier()
+            let category = MacAppCategory.classify(bundleID)
+            let useHints = settings.enableLocalLearning && learningGeneration == settings.learningGeneration &&
+                settings.permitsLearning([snap.preedit], context: lastCommittedWord, bundleID: bundleID)
+            let hints = sessionHints
             let reranked = LocalCandidateReranker.shared.rerank(
                 candidates: snap.candidates,
                 code: snap.preedit,
-                prevText: lastCommittedWord
+                prevText: lastCommittedWord,
+                sceneBoost: useHints ? { hints.boost(category: category, code: snap.preedit, word: $0) } : nil
             )
             currentDisplayedCandidates = reranked.items
             currentRerankedIndexMap = reranked.indexMap
@@ -932,6 +946,16 @@ public final class TypeFlowInputController: IMKInputController {
                !LocalCandidateReranker.shared.isBlocked(code: snap.preedit, text: value) {
                 currentDisplayedCandidates.insert(RimeCandidateItem(id: -1, text: value, comment: ""), at: 0)
                 currentRerankedIndexMap.insert(-1, at: 0)
+            }
+            if useHints, snap.pageNo == 0, (1...8).contains(currentDisplayedCandidates.count),
+               let next = hints.complete(category: category, previous: lastCommittedWord, prefix: snap.preedit),
+               !currentDisplayedCandidates.contains(where: { $0.text == next.word }),
+               !LocalCandidateReranker.shared.isBlocked(code: next.code, text: next.word),
+               !LocalCandidateReranker.shared.isBlocked(code: snap.preedit, text: next.word),
+               !LocalCandidateReranker.shared.isBlocked(text: lastCommittedWord),
+               settings.permitsLearning([next.code, next.word], context: lastCommittedWord, bundleID: bundleID) {
+                currentDisplayedCandidates.append(RimeCandidateItem(id: -1, text: next.word, comment: "联想"))
+                currentRerankedIndexMap.append(-1)
             }
             if snap.pageNo == 0 { activeOriginalTop1 = currentDisplayedCandidates.first?.text ?? "" }
             if preeditOrPageChanged || currentHighlightedDisplayIndex >= currentDisplayedCandidates.count {

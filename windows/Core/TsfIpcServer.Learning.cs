@@ -5,6 +5,8 @@ namespace TypeFlow.Core;
 public sealed partial class TsfIpcServer
 {
     private readonly CompositionLearning corrections = new();
+    private readonly SessionPreferences sessionHints = new();
+    private string learningCategory = "";
     private sealed record PendingLearning(long Seq, ConfirmedWord Word, LearningSignal[] Corrections,
         TypeFlowConfig Config, string Process, long Time);
     private PendingLearning? learning, lastCommit;
@@ -26,6 +28,7 @@ public sealed partial class TsfIpcServer
         if (revision != learningRevision)
         {
             ClearLearning();
+            sessionHints.Clear();
             learningRevision = revision;
         }
         if (learning != null) ClearLearning(); // No success acknowledgement for the previous edit.
@@ -79,6 +82,9 @@ public sealed partial class TsfIpcServer
             {
                 if (clock.Target != target || pending.Config.LearningRevision != ConfigStore.Shared.Config.LearningRevision) return;
                 if (blocked) { ClearLearning(); return; }
+                if (pending.Config.EnableLearning && word.Edge == null &&
+                    !LocalCandidateReranker.Shared.IsBlocked(word.Code, word.Word))
+                    sessionHints.Record(WindowsAppCategory.Classify(pending.Process), word.Code, word.Word, word.Previous);
                 if (clock.Revision == seq && (deleted > 0 || lastCommit == pending) &&
                     LearningPolicy.ShortWord(word.Word) && word.Word.Length <= 6) previous = word.Word;
             }
