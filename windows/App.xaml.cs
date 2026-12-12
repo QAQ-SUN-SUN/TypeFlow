@@ -100,32 +100,8 @@ public partial class App : System.Windows.Application
 
     private static Icon CreateTrayIcon()
     {
-        using var bmp = new Bitmap(32, 32);
-        using (var g = Graphics.FromImage(bmp))
-        {
-            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.Clear(Color.Transparent);
-            using var bgBrush = new SolidBrush(Color.FromArgb(64, 136, 255));
-            g.FillEllipse(bgBrush, 1, 1, 30, 30);
-            using var font = new Font("Segoe UI", 16, System.Drawing.FontStyle.Bold, GraphicsUnit.Pixel);
-            using var textBrush = new SolidBrush(Color.White);
-            var sf = new StringFormat
-            {
-                Alignment = StringAlignment.Center,
-                LineAlignment = StringAlignment.Center
-            };
-            g.DrawString("T", font, textBrush, new RectangleF(0, 1, 32, 31), sf);
-        }
-
-        IntPtr hIcon = bmp.GetHicon();
-        try
-        {
-            return (Icon)Icon.FromHandle(hIcon).Clone();
-        }
-        finally
-        {
-            Win32Api.DestroyIcon(hIcon);
-        }
+        using var stream = GetResourceStream(new Uri("/Assets/TypeFlow.ico", UriKind.Relative)).Stream;
+        return new Icon(stream, System.Windows.Forms.SystemInformation.SmallIconSize);
     }
 
     private void SetupTrayIcon()
@@ -134,7 +110,7 @@ public partial class App : System.Windows.Application
         {
             Icon = CreateTrayIcon(),
             Visible = true,
-            Text = "TypeFlow — 免切换 AI 输入法"
+            Text = "TypeFlow"
         };
         _trayIcon.DoubleClick += (_, _) => Dispatcher.Invoke(ShowPreferences);
         _trayIcon.MouseClick += (_, args) =>

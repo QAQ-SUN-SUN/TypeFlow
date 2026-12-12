@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(TypeFlowTSF VERSION 0.1.0 LANGUAGES CXX)
+project(TypeFlowTSF VERSION 0.1.0 LANGUAGES CXX RC)
 
 if(NOT WIN32)
     message(FATAL_ERROR "TypeFlowTSF can only be built on Windows.")
@@ -24,6 +24,7 @@ add_library(TypeFlowTSF SHARED
     PipeBridge.h
     PipeBridge.cpp
     TypeFlowTSF.def
+    TypeFlowTSF.rc
 )
 
 target_compile_definitions(TypeFlowTSF PRIVATE
