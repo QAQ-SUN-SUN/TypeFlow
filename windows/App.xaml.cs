@@ -22,11 +22,13 @@ public partial class App : System.Windows.Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        var background = LoginStartup.IsBackgroundLaunch(e.Args);
 
         _singleInstanceMutex = new Mutex(true, "Global\\TypeFlow_Windows_SingleInstance", out bool createdNew);
         if (!createdNew)
         {
-            System.Windows.MessageBox.Show("TypeFlow 已经在后台运行，请查看系统托盘图标。", "TypeFlow");
+            if (!background)
+                System.Windows.MessageBox.Show("TypeFlow 已经在后台运行，请查看系统托盘图标。", "TypeFlow");
             Shutdown();
             return;
         }
@@ -77,7 +79,7 @@ public partial class App : System.Windows.Application
         TsfIpcServer.Shared.Start();
         LearningSyncManager.Shared.Start();
         _engine.Start();
-        ShowPreferences();
+        if (!background) ShowPreferences();
         _ = SyncProfilesQuietlyAsync();
         ConfigureUpdateChecks();
     }
@@ -189,6 +191,32 @@ public partial class App : System.Windows.Application
         };
         enabledItem.Click += (_, _) => ConfigStore.Shared.Update(c => c.IsEnabled = !c.IsEnabled);
         menu.Items.Add(enabledItem);
+
+        var loginItem = new System.Windows.Forms.ToolStripMenuItem("登录 Windows 时自动启动");
+        menu.Opening += (_, _) =>
+        {
+            try
+            {
+                loginItem.Checked = LoginStartup.IsEnabled();
+                loginItem.Enabled = true;
+                loginItem.ToolTipText = "";
+            }
+            catch (Exception ex)
+            {
+                loginItem.Enabled = false;
+                loginItem.ToolTipText = ex.Message;
+            }
+        };
+        loginItem.Click += (_, _) =>
+        {
+            try { LoginStartup.SetEnabled(!loginItem.Checked); }
+            catch (Exception ex)
+            {
+                System.Windows.MessageBox.Show($"无法更改自动启动设置：{ex.Message}", "TypeFlow",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        };
+        menu.Items.Add(loginItem);
 
         var periodItem = new System.Windows.Forms.ToolStripMenuItem("禁止句尾自动加句号")
         {
