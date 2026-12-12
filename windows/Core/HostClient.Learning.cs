@@ -1,12 +1,19 @@
 using System.Net;
 using System.Net.Http;
-using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 
 namespace TypeFlow.Core;
 
 public sealed partial class HostClient
 {
+    private static readonly JsonSerializerOptions LearningJson = new(JsonSerializerDefaults.Web);
+
+    // The host reads exactly Content-Length bytes. Streaming JsonContent can use
+    // chunked HTTP/1.1, which older hosts interpret as an empty JSON object.
+    internal static StringContent LearningContent(object body) =>
+        new(JsonSerializer.Serialize(body, LearningJson), Encoding.UTF8, "application/json");
+
     private async Task<string> LearningRequest(TypeFlowConfig config, HttpMethod method, string endpoint,
         Func<object>? body = null, IEnumerable<string>? privateFields = null, CancellationToken ct = default)
     {
@@ -15,7 +22,7 @@ public sealed partial class HostClient
             throw new HostClientException("内容受本地隐私保护");
         using var request = new HttpRequestMessage(method, NormalizeBaseUrl(config.HostUrl) + endpoint);
         ApplyAuth(request, config.AccessToken);
-        if (body != null) request.Content = JsonContent.Create(body());
+        if (body != null) request.Content = LearningContent(body());
         using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.NotModified) return "";
         response.EnsureSuccessStatusCode();

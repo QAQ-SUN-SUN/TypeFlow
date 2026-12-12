@@ -10,6 +10,7 @@ internal static class LearningTests
 
     internal static void Run()
     {
+        CheckLearningContent();
         var old = JsonSerializer.Deserialize<TypeFlowConfig>("""{"EnableLearning":true,"EnableAutoLexiconSync":true}""")!.Clone();
         Check(old.EnableLearning && old.EnableAutoLexiconSync && !old.EnableLearningUpload && !old.EnableAiFeedback, "Consent migration");
         var c = new TypeFlowConfig { EnableLearningUpload = true, NoLearningApps = "Chat,Code.EXE",
@@ -63,6 +64,14 @@ internal static class LearningTests
             var device = LearningSyncManager.DeviceId(c, temp.FullName);
             var other = c.Clone();
             other.AccessToken += "-another";
+            const string entries = """{"entries":[{"term":"词语","pinyin":"ci yu"}]}""";
+            var host = LearningSyncManager.Destination(c);
+            File.WriteAllText(Path.Combine(temp.FullName, "lexicon_entries.json"), entries);
+            Check(LearningSyncManager.ReadEntries(temp.FullName, host) == null, "Unattributed entries must stay hidden");
+            File.WriteAllText(Path.Combine(temp.FullName, "learning_host"), host);
+            Check(LearningSyncManager.ReadEntries(temp.FullName, host) == entries &&
+                LearningSyncManager.ReadEntries(temp.FullName, LearningSyncManager.Destination(other)) == null,
+                "Only the current host's personal lexicon may be shown offline");
             Check(device == LearningSyncManager.DeviceId(c.Clone(), temp.FullName) &&
                 device != LearningSyncManager.DeviceId(other, temp.FullName) &&
                 device != LearningSyncManager.DeviceId(c, Path.Combine(temp.FullName, "second")),
@@ -72,6 +81,25 @@ internal static class LearningTests
         }
         finally { temp.Delete(true); }
         Console.WriteLine("Learning consent, corrections, DPAPI retry, partial ACK and snapshot reconciliation passed.");
+    }
+
+    private static void CheckLearningContent()
+    {
+        var id = Guid.NewGuid().ToString("D");
+        var item = JsonSerializer.SerializeToElement(new { type = "commit", code = "ciyu", text = "词语", event_id = id });
+        using var content = HostClient.LearningContent(new { device_id = "windows-test", events = new[] { item } });
+        // Query length before reading. Reading first would buffer streaming content
+        // and hide the exact HTTP/1.1 regression this test protects against.
+        var length = content.Headers.ContentLength;
+        var bytes = content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+        Check(length > 0 && length == bytes.Length && content.Headers.ContentType?.MediaType == "application/json",
+            "Learning upload must advertise its JSON byte length before sending");
+        using var doc = JsonDocument.Parse(bytes);
+        var root = doc.RootElement;
+        var received = root.GetProperty("events")[0];
+        Check(root.GetProperty("device_id").GetString() == "windows-test" &&
+            received.GetProperty("event_id").GetString() == id && received.GetProperty("text").GetString() == "词语",
+            "Learning body must preserve Chinese text and retry identifiers");
     }
 
     private static void QueueChecks(TypeFlowConfig c, JsonElement fix, string root)
