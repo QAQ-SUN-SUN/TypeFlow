@@ -10,7 +10,8 @@ public sealed partial class TsfIpcServer
     // A notification is only a wake-up. The owning TSF thread has to present
     // its full 64-bit session and page numbers before it can consume a command.
     private const int CancelComposition = -1;
-    private const uint WakeCommand = Win32Api.WM_APP + 0x108;
+    // WM_TYPEFLOW_TAKE_COMMAND in TextService.h. 0x108 belongs to host UI actions.
+    private const uint WakeCommand = Win32Api.WM_APP + 0x109;
     private bool commandCapable, modePostFailed;
     private int? pendingCommand;
     private EventWaitHandle? commandSignal;

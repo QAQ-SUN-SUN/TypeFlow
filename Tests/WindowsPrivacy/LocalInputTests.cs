@@ -141,22 +141,27 @@ internal static class LocalInputTests
                 await CheckIdleFocus(engine);
                 if (Environment.GetEnvironmentVariable("TYPEFLOW_TEST_COMMAND_CLIENTS") is string clients)
                     foreach (var client in clients.Split(';', StringSplitOptions.RemoveEmptyEntries))
-                        await CheckNativeCommand(engine, client);
+                    {
+                        await CheckNativeCommand(engine, client, false);
+                        await CheckNativeCommand(engine, client, true);
+                    }
                 Console.WriteLine("Official x64 Rime deployed, committed 你好 and loaded the synced dictionary after redeployment.");
             }
         }
         finally { temporary.Delete(true); }
         Console.WriteLine("Local input, focus, fallback and ranking checks passed.");
     }
-    private static async Task CheckNativeCommand(RimeEngine engine, string path)
+    private static async Task CheckNativeCommand(RimeEngine engine, string path, bool direct)
     {
         const int editor = 0x7fffffe0, service = 0x7fffffe2;
         int pid = 0;
         using var server = new TsfIpcServer($"TypeFlow-Command-Test-{Guid.NewGuid():N}", () => editor,
-            (hwnd, owner, sender) => hwnd == editor && owner == service && sender == Volatile.Read(ref pid), engine);
+            (hwnd, owner, sender) => hwnd == editor && sender == Volatile.Read(ref pid) &&
+                (direct ? Win32Api.GetWindowThreadProcessId(owner, out var actual) != 0 && actual == sender
+                        : owner == service), engine);
         server.ShowComposing += view => view.Pick(1);
         server.Start();
-        var info = new System.Diagnostics.ProcessStartInfo(path, server.PipeName)
+        var info = new System.Diagnostics.ProcessStartInfo(path, server.PipeName + (direct ? " window" : " event"))
             { UseShellExecute = false, RedirectStandardInput = true, CreateNoWindow = true };
         using var process = System.Diagnostics.Process.Start(info) ?? throw new Exception("Missing native client");
         Volatile.Write(ref pid, process.Id);

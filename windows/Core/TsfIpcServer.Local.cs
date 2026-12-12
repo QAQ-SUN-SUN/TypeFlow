@@ -242,7 +242,19 @@ public sealed partial class TsfIpcServer
             }
 
             if (key == 0xff1b) return Finish("");
-            if (key is >= 0x10000 and < 0x10009) key = calculator.Length > 0 ? 32 : '1' + key - 0x10000;
+            // Absolute indices into the displayed, reranked page. Moving the
+            // highlight must never feed a selection key into Rime.
+            if (key is >= 0x10010 and < 0x10019)
+            {
+                if (key - 0x10010 >= choices.Length) return "{}";
+                highlight = key - 0x10010;
+                return Show();
+            }
+            if (key is >= 0x10000 and < 0x10009)
+            {
+                if (key - 0x10000 >= choices.Length) return "{}";
+                key = calculator.Length > 0 ? 32 : '1' + key - 0x10000;
+            }
             if (calculator.Length > 0 || key == '=' && preedit.Length == 0)
             {
                 if (key is 32 or 0xff0d) return choices.Length > 0 ? Finish(choices[0]) : Show();

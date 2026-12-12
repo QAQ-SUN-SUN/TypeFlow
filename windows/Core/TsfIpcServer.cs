@@ -345,13 +345,15 @@ public sealed partial class TsfIpcServer : IDisposable
     private async Task AcceptLoopAsync(CancellationToken ct)
     {
         var pipeSecurity = CreatePipeSecurity();
+        NamedPipeServerStream? standby = null;
 
         while (!ct.IsCancellationRequested)
         {
             NamedPipeServerStream? serverPipe = null;
             try
             {
-                serverPipe = CreateServerPipe(pipeSecurity);
+                serverPipe = standby ?? CreateServerPipe(pipeSecurity);
+                standby = null;
 
                 lock (_lifecycleLock)
                 {
@@ -373,6 +375,12 @@ public sealed partial class TsfIpcServer : IDisposable
                     }
                 }
 
+                // A TSF click has two back-to-back requests: fetch the command,
+                // then apply it to the same page. Publish the next instance before
+                // the current handler can reply and close the last pipe handle.
+                // Never retry a key that might already have been processed.
+                try { standby = CreateServerPipe(pipeSecurity); }
+                catch (IOException) { /* Service this connection even at the instance limit. */ }
                 var connectedPipe = serverPipe;
                 serverPipe = null;
                 _ = Task.Run(() => HandleClientAsync(connectedPipe, ct), CancellationToken.None);
@@ -409,6 +417,7 @@ public sealed partial class TsfIpcServer : IDisposable
                 await DelayQuietlyAsync(100, ct).ConfigureAwait(false);
             }
         }
+        standby?.Dispose();
     }
 
     private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationToken serverCt)

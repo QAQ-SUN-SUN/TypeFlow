@@ -14,6 +14,8 @@
 namespace typeflow::tsf {
 
 inline constexpr UINT WM_TYPEFLOW_CANDIDATE = WM_APP + 0x104;
+inline constexpr UINT WM_TYPEFLOW_TAKE_COMMAND = WM_APP + 0x109;
+static_assert(WM_TYPEFLOW_TAKE_COMMAND != WM_TYPEFLOW_PAGE_ACTION);
 inline constexpr UINT WM_TYPEFLOW_PREVIEW = WM_APP + 0x103;
 inline constexpr UINT WM_TYPEFLOW_TRIGGER = WM_APP + 0x101;
 inline constexpr UINT WM_TYPEFLOW_APPLY_RESULT = WM_APP + 0x102;
@@ -118,6 +120,7 @@ private:
 
     LocalMode localMode;
     HANDLE commandSignal = nullptr;
+    bool deferredCommand = false;
     std::string signalId;
     void WatchCommands(const std::string& id);
     void TakeCommand();
@@ -132,8 +135,13 @@ private:
     Microsoft::WRL::ComPtr<ITfContext> localContext;
     Microsoft::WRL::ComPtr<ITfComposition> composition;
     int LocalKeyCode(WPARAM vk, LPARAM flags);
+    bool localBusy = false, deferredAction = false;
+    bool HasLocalFocus(ITfContext* context) const;
     bool HandleLocalKey(ITfContext* context, int key);
-    bool WriteLocal(ITfContext* context, const std::wstring& text, bool finish, bool watchTail = false);
+    bool ProcessLocalKey(ITfContext* context, int key);
+    enum class LocalWrite { Rejected, Uncertain, Applied };
+    LocalWrite WriteLocal(ITfContext* context, const std::wstring& commit,
+                          const std::wstring& preedit, bool watchTail = false);
     void ReleaseLocal();
     bool AllowsLocalInput(ITfContext* context);
     void CheckTail();
