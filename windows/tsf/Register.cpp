@@ -211,6 +211,26 @@ HRESULT RegisterCategories() noexcept {
     return hr;
 }
 
+// Machine-wide profile registration alone does not add the TIP to the
+// installing user's saved keyboard list. Leave their default layout intact.
+HRESULT SetUserProfileEnabled(bool enabled) {
+    const auto clsid = GuidToString(CLSID_TypeFlowTextService);
+    const auto profile = GuidToString(GUID_TypeFlowProfile);
+    if (clsid.empty() || profile.empty()) return E_FAIL;
+    wchar_t prefix[8]{};
+    swprintf_s(prefix, L"0x%04X:", static_cast<unsigned>(kTypeFlowLangId));
+    const auto tip = prefix + clsid + profile;
+
+    HMODULE input = LoadLibraryExW(L"input.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!input) return HRESULT_FROM_WIN32(GetLastError());
+    using InstallLayoutOrTipFn = BOOL (WINAPI*)(LPCWSTR, DWORD);
+    const auto install = reinterpret_cast<InstallLayoutOrTipFn>(GetProcAddress(input, "InstallLayoutOrTip"));
+    constexpr DWORD kUninstall = 0x00000001; // ILOT_UNINSTALL
+    const BOOL success = install && install(tip.c_str(), enabled ? 0 : kUninstall);
+    FreeLibrary(input);
+    return success ? S_OK : E_FAIL;
+}
+
 void UnregisterProfiles() noexcept {
     ITfInputProcessorProfileMgr* pProfileMgr = nullptr;
     const HRESULT hr = CoCreateInstance(
@@ -288,12 +308,13 @@ HRESULT RegisterServer() noexcept {
         }
 
         hr = RegisterCategories();
+        if (SUCCEEDED(hr)) {
+            hr = SetUserProfileEnabled(true);
+        }
         if (FAILED(hr)) {
             UnregisterServer();
-            return hr;
         }
-
-        return S_OK;
+        return hr;
     } catch (...) {
         return E_OUTOFMEMORY;
     }
@@ -303,6 +324,7 @@ HRESULT UnregisterServer() noexcept {
     try {
         ComScope com;
         if (SUCCEEDED(com.hr)) {
+            SetUserProfileEnabled(false);
             UnregisterCategories();
             UnregisterProfiles();
         }

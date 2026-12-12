@@ -1,6 +1,21 @@
 using System.Net;
 using System.Net.Sockets;
 using TypeFlow.Core;
+using TypeFlow.Native;
+
+if (LoginStartup.IsBackgroundLaunch([]) || LoginStartup.IsBackgroundLaunch(["--startup-test"]) ||
+    !LoginStartup.IsBackgroundLaunch(["--startup"]) ||
+    LoginStartup.CommandFor(@"C:\输入 法\TypeFlow.exe") != "\"C:\\输入 法\\TypeFlow.exe\" --startup")
+    throw new Exception("Login launch must quote the executable and start in the tray only");
+foreach (var invalid in new[] { "TypeFlow.exe", @"C:\dotnet\dotnet.exe", @"C:\" + new string('a', 245) + @"\TypeFlow.exe" })
+{
+    try
+    {
+        LoginStartup.CommandFor(invalid);
+        throw new Exception("Invalid login command accepted");
+    }
+    catch (InvalidOperationException) { }
+}
 
 foreach (var terminal in new[] { "WindowsTerminal.exe", "wt", "powershell", "pwsh", "cmd", "wezterm-gui", "mintty", "conhost" })
 {
