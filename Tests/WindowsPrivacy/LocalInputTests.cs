@@ -18,6 +18,8 @@ internal static class LocalInputTests
                   OfflineTools.Calendar("xq", now) == "星期五", "Calendar");
             Check(OfflineTools.Calculate("-2+3*4.5/-2") == "-8.75" && OfflineTools.Calculate("1/0") == null &&
                   OfflineTools.Calculate("1..2") == null, "Calculator");
+            Check(TsfIpcServer.CandidateIndex(0xff0d, 2) == -1 && TsfIpcServer.CandidateIndex(' ', 2) == 2 &&
+                  TsfIpcServer.CandidateIndex('1', 2) == 0, "Return must bypass highlighted candidates");
             Check(OfflineTools.UseAscii('.', false, true) && OfflineTools.UseAscii(':', false, true) &&
                   OfflineTools.UseAscii(',', false, true) && !OfflineTools.UseAscii('.', false, false) &&
                   OfflineTools.UseAscii('!', true, false), "Punctuation");
@@ -91,6 +93,15 @@ internal static class LocalInputTests
                 RimeEngine.Output? result = null;
                 foreach (char key in "nihao") result = engine.Key(key);
                 Check(result?.Items.Contains("你好") == true, "Native Rime lookup");
+                Check(engine.Key(0xff0d) is { Commit: "nihao", Preedit: "" }, "Return commits unsegmented raw input");
+                foreach (char key in "nihaox") engine.Key(key);
+                engine.Key(0xff08);
+                Check(engine.Key(0xff0d)?.Commit == "nihao", "Return respects backspace");
+                foreach (char key in "localhost") engine.Key(key);
+                Check(engine.Key(0xff0d)?.Commit == "localhost", "Return preserves English words");
+                foreach (char key in "nihao") engine.Key(key);
+                Check(engine.Key(' ')?.Commit == "你好", "Space still selects Chinese");
+                foreach (char key in "nihao") engine.Key(key);
                 engine.Redeploy();
                 Check(engine.Ready && engine.Key('1')?.Commit == "你好", "Idle-safe deploy and native commit");
                 engine.SetComposing(false);

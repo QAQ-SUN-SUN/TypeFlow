@@ -2,7 +2,6 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
-using System.Windows.Media;
 using System.Windows.Threading;
 using TypeFlow.Core;
 using TypeFlow.Native;
@@ -38,22 +37,46 @@ public partial class FloatingCandidateWindow : Window
             Win32Api.SWP_NOMOVE | Win32Api.SWP_NOSIZE | Win32Api.SWP_NOACTIVATE | Win32Api.SWP_FRAMECHANGED);
     }
 
+    private Border Choice(int index, string text, bool selected, Action<int> pick, bool local)
+    {
+        var row = new DockPanel();
+        row.Children.Add(new TextBlock
+        {
+            Text = (index + 1).ToString(),
+            FontWeight = FontWeights.SemiBold,
+            FontSize = 12,
+            Foreground = System.Windows.Media.Brushes.White,
+            Opacity = selected ? 1 : 0.7,
+            Margin = new Thickness(0, 2, 7, 0)
+        });
+        row.Children.Add(new TextBlock
+        {
+            Text = text,
+            FontSize = local ? 16 : 14,
+            FontWeight = selected ? FontWeights.SemiBold : FontWeights.Normal,
+            TextWrapping = TextWrapping.Wrap,
+            MaxWidth = 390
+        });
+        var choice = new Border
+        {
+            Style = (Style)FindResource("Choice"),
+            Tag = selected ? "selected" : null,
+            Child = row
+        };
+        choice.MouseLeftButtonUp += (_, _) => pick(index);
+        return choice;
+    }
+
     internal void ShowComposing(ComposingView view)
     {
         _autoHideTimer.Stop();
         ReadyPanel.Visibility = LoadingPanel.Visibility = ErrorPanel.Visibility = Visibility.Collapsed;
         ComposingPanel.Visibility = Visibility.Visible;
-        PreeditText.Text = $"{view.Preedit}    第 {view.Page + 1} 页";
+        PreeditText.Text = view.Preedit;
+        PageText.Text = $"第 {view.Page + 1} 页";
         LocalChoices.Children.Clear();
         for (int i = 0; i < view.Items.Length; i++)
-        {
-            int index = i;
-            var label = new TextBlock { Text = $"{i + 1} {view.Items[i]}", Padding = new Thickness(5, 3, 5, 3),
-                Foreground = System.Windows.Media.Brushes.White, Background = i == view.Highlight ?
-                System.Windows.Media.Brushes.SteelBlue : System.Windows.Media.Brushes.Transparent };
-            label.MouseLeftButtonUp += (_, _) => view.Pick(index);
-            LocalChoices.Children.Add(label);
-        }
+            LocalChoices.Children.Add(Choice(i, view.Items[i], i == view.Highlight, view.Pick, local: true));
         PositionAndShow(view.Caret);
     }
 
@@ -65,6 +88,7 @@ public partial class FloatingCandidateWindow : Window
         ReadyPanel.Visibility = Visibility.Collapsed;
         ErrorPanel.Visibility = Visibility.Collapsed;
 
+        CancelHint.Visibility = Visibility.Visible;
         LoadingTitleText.Text = $"{action.GetTitle()}中…";
         if (string.IsNullOrEmpty(preview))
         {
@@ -89,68 +113,12 @@ public partial class FloatingCandidateWindow : Window
 
         CandidatesHost.Children.Clear();
         for (int i = 0; i < session.Candidates.Count; i++)
-        {
-            int idx = i;
-            bool selected = i == session.SelectedIndex;
-
-            var rowBorder = new Border
-            {
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(7, 5, 7, 5),
-                Margin = new Thickness(0, 1, 0, 1),
-                Background = selected
-                    ? new SolidColorBrush(System.Windows.Media.Color.FromArgb(48, 86, 156, 255))
-                    : System.Windows.Media.Brushes.Transparent,
-                Cursor = System.Windows.Input.Cursors.Hand
-            };
-
-            var rowPanel = new StackPanel
-            {
-                Orientation = System.Windows.Controls.Orientation.Horizontal
-            };
-
-            var badge = new Border
-            {
-                Width = 17,
-                Height = 17,
-                CornerRadius = new CornerRadius(4),
-                Margin = new Thickness(0, 1, 8, 0),
-                VerticalAlignment = VerticalAlignment.Top,
-                Background = selected
-                    ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(64, 136, 255))
-                    : new SolidColorBrush(System.Windows.Media.Color.FromArgb(30, 255, 255, 255)),
-                Child = new TextBlock
-                {
-                    Text = (i + 1).ToString(),
-                    Foreground = selected ? System.Windows.Media.Brushes.White : new SolidColorBrush(System.Windows.Media.Color.FromRgb(165, 175, 190)),
-                    FontSize = 10.5,
-                    FontWeight = FontWeights.Bold,
-                    FontFamily = new System.Windows.Media.FontFamily("Consolas"),
-                    HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
-                }
-            };
-
-            var text = new TextBlock
-            {
-                Text = session.Candidates[i],
-                Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(245, 247, 250)),
-                FontSize = 13.5,
-                FontWeight = selected ? FontWeights.Medium : FontWeights.Normal,
-                TextWrapping = TextWrapping.Wrap,
-                MaxWidth = 390
-            };
-
-            rowPanel.Children.Add(badge);
-            rowPanel.Children.Add(text);
-            rowBorder.Child = rowPanel;
-            rowBorder.MouseLeftButtonUp += (_, _) => CandidateClicked?.Invoke(idx);
-            CandidatesHost.Children.Add(rowBorder);
-        }
+            CandidatesHost.Children.Add(Choice(i, session.Candidates[i], i == session.SelectedIndex,
+                index => CandidateClicked?.Invoke(index), local: false));
 
         SwitchHintText.Visibility = session.Candidates.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
         SwitchHintText.Text = $"1-{session.Candidates.Count} 切换";
-        LatencyText.Text = $"{session.LatencyMs}ms";
+        LatencyText.Text = $"{session.LatencyMs} ms";
 
         PositionAndShow(session.CaretRect);
 
@@ -184,6 +152,7 @@ public partial class FloatingCandidateWindow : Window
         ComposingPanel.Visibility = Visibility.Collapsed;
         LoadingPanel.Visibility = Visibility.Visible;
         ReadyPanel.Visibility = ErrorPanel.Visibility = LoadingPreviewText.Visibility = Visibility.Collapsed;
+        CancelHint.Visibility = Visibility.Collapsed;
         LoadingTitleText.Text = mode;
         PositionAndShow(Win32Api.GetCaretScreenRect());
         _autoHideTimer.Stop();
