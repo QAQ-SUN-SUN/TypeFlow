@@ -7,7 +7,7 @@ namespace TypeFlow.Core;
 
 internal sealed class LocalCandidateReranker
 {
-    internal static readonly LocalCandidateReranker Shared = new(Path.Combine(LearningSyncManager.Root, "learning_cache.json"));
+    internal static LocalCandidateReranker Shared => LearningSyncManager.Shared.Ranker;
     private readonly object gate = new();
     private readonly string path;
     private JsonObject cache;
@@ -21,6 +21,10 @@ internal sealed class LocalCandidateReranker
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { cache = new(); }
         Index();
     }
+
+    internal long Version { get { lock (gate) return (long?)cache["version"] ?? 0; } }
+    internal string TypoYaml { get { lock (gate) return (string?)cache["rime_typo_custom_yaml"] ?? ""; } }
+    internal string LearnedYaml { get { lock (gate) return (string?)cache["rime_user_dict_yaml"] ?? ""; } }
 
     private void Index()
     {
@@ -46,6 +50,25 @@ internal sealed class LocalCandidateReranker
                         continue;
                     }
                     var id = (group, key, text);
+                    // Local rows contain [word, total, pending deltas by UUID, acknowledged total, version].
+                    if (field.StartsWith("local_") && scores.ContainsKey(id))
+                    {
+                        // Old caches lack event attribution. Keep the stronger weight on overlap.
+                        if (entry.Count == 2)
+                        {
+                            value = Math.Max(0, value - scores[id]);
+                            entry.Add(new JsonObject());
+                            entry.Add(0d);
+                            entry.Add(0L);
+                        }
+                        else if (entry.Count >= 5 && (long)entry[4]! <= Version)
+                        {
+                            value = Math.Max(0, value - (double)entry[3]!);
+                            entry[3] = 0d;
+                            entry[4] = 0L;
+                        }
+                        entry[1] = value;
+                    }
                     scores[id] = scores.GetValueOrDefault(id) + value;
                 }
             }
@@ -66,6 +89,7 @@ internal sealed class LocalCandidateReranker
         lock (gate)
         {
             var next = JsonNode.Parse(bundle.GetRawText())!.AsObject();
+            if ((long?)next["version"] is long version && version < Version) return;
             foreach (var field in new[] { "local_unigram_boost", "local_context_bigrams" })
                 next[field] = cache[field]?.DeepClone();
             cache = next;
@@ -73,10 +97,45 @@ internal sealed class LocalCandidateReranker
             Save();
         }
     }
-    private static string Normalize(string code) => code.Trim().ToLowerInvariant().Replace(" ", "").Replace("'", "");
+    // The server may omit a rare word or context for several snapshots. Keep its
+    // confirmed delta until that specific row returns, even across restarts.
+    internal void Settle(ISet<string> queued, ISet<string> acknowledged, long version)
+    {
+        lock (gate)
+        {
+            bool dirty = false;
+            foreach (var field in new[] { "local_unigram_boost", "local_context_bigrams" })
+            {
+                if (cache[field] is not JsonObject table) continue;
+                foreach (var rows in table.Select(x => x.Value).OfType<JsonArray>())
+                foreach (var row in rows.OfType<JsonArray>())
+                {
+                    if (row.Count < 5 || row[2] is not JsonObject pending || pending.Count == 0) continue;
+                    foreach (var (id, delta) in pending.ToArray())
+                    {
+                        if (queued.Contains(id)) continue;
+                        if (acknowledged.Contains(id))
+                        {
+                            row[3] = (double)row[3]! + (double)delta!;
+                            row[4] = Math.Max(version, (long)row[4]!);
+                        }
+                        pending.Remove(id);
+                        dirty = true;
+                    }
+                }
+            }
+            if (dirty) Save();
+        }
+    }
+    private static string Normalize(string code) => LearningPolicy.Compact(code.Trim());
     private static int Length(string text) => new StringInfo(text).LengthInTextElements;
 
-    internal int[] Rank(IReadOnlyList<string> words, string code, string previous)
+    internal bool IsBlocked(string code, string word)
+    {
+        lock (gate) return IsDeleted("unigram_boost", Normalize(code), word);
+    }
+    internal int[] Rank(IReadOnlyList<string> words, string code, string previous,
+        SessionPreferences? hints = null, string category = "")
     {
         code = Normalize(code);
         bool initials = code.Length >= 2 && code.All("bcdfghjklmnpqrstvwxyz".Contains);
@@ -86,12 +145,14 @@ internal sealed class LocalCandidateReranker
             {
                 double u = scores.GetValueOrDefault(("unigram_boost", code, words[i]));
                 double b = scores.GetValueOrDefault(("context_bigrams", previous, words[i]));
-                return words.Count - i + (u >= 2 ? Math.Min(6, .45 * u) : 0) +
+                double scene = hints == null || IsDeleted("unigram_boost", code, words[i])
+                    ? 0 : hints.Boost(category, code, words[i]);
+                return words.Count - i + scene + (u >= 2 ? Math.Min(6, .45 * u) : 0) +
                     (b >= 1.5 ? Math.Min(6, .55 * b) : 0) + (initials && Length(words[i]) == code.Length ? 2.5 : 0);
             }).ToArray();
         }
     }
-    internal void Record(string code, string word, int rank, string previous)
+    internal void Record(string code, string word, int rank, string previous, string? eventId = null)
     {
         if (word.Length == 0 || new[] { code, word, previous }.Any(LocalPrivacyGate.IsSensitive)) return;
         lock (gate)
@@ -101,10 +162,17 @@ internal sealed class LocalCandidateReranker
                 if (key.Length == 0 || IsDeleted(group, key, word)) return;
                 var table = (JsonObject)(cache["local_" + group] ??= new JsonObject());
                 var list = (JsonArray)(table[key] ??= new JsonArray());
-                var row = list.OfType<JsonArray>().FirstOrDefault(x => x.Count == 2 && (string?)x[0] == word);
+                var row = list.OfType<JsonArray>().FirstOrDefault(x => x.Count >= 2 && (string?)x[0] == word);
                 if (row == null) { row = new JsonArray(word, 0.0); list.Add(row); }
                 var old = (double)row[1]!;
                 var next = Math.Min(30, old + delta);
+                if (row.Count == 2)
+                {
+                    row.Add(new JsonObject());
+                    row.Add(0d);
+                    row.Add(0L);
+                }
+                if (eventId != null) row[2]![eventId] = next - old;
                 row[1] = next;
                 var id = (group, key, word);
                 scores[id] = scores.GetValueOrDefault(id) + next - old;

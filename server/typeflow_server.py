@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import ssl
 import sys
 import threading
@@ -619,6 +620,8 @@ class ServerState:
             on_lexicon_upsert=self.lexicon.upsert_entry,
             lexicon_exporter=self.lexicon.export_rime_dict,
             on_lexicon_block=self.lexicon.block_learning_term,
+            on_lexicon_unblock=self.lexicon.reconcile_learning_block,
+            lexicon_revision=self.lexicon.revision,
         )
         self.memory = user_memory.UserMemoryStore(
             data_dir=self.data_dir,
@@ -626,11 +629,11 @@ class ServerState:
             pinyin_completer=pinyin_completer or self._complete_pinyin_with_active_profile,
             on_auto_sync=self._on_memory_auto_sync,
             on_pinned_sync=self._on_memory_pinned_sync,
+            blocked_terms=self.learning.blocked_terms,
         )
         self.logger = transform_log.TransformLogger(
             data_dir=self.data_dir,
             config_getter=lambda: self.config,
-            on_feedback=self.memory.learn_from_feedback,
         )
         self.updater = update_manager.UpdateManager(config=self.config)
 
@@ -706,6 +709,8 @@ class ServerState:
             self.memory.update_data_dir(self.data_dir)
         if self.lexicon is not None:
             self.lexicon.update_data_dir(self.data_dir)
+        if self.learning is not None:
+            self.learning.update_data_dir(self.data_dir)
         if self.logger is not None:
             self.logger.update_data_dir(self.data_dir)
         if getattr(self, "updater", None) is not None:
@@ -790,6 +795,11 @@ def make_handler(
 
         def log_message(self, format: str, *args: Any) -> None:
             sys.stderr.write(f"[TypeFlowHost] {self.address_string()} - {format % args}\n")
+
+        def log_request(self, code: Any = "-", size: Any = "-") -> None:
+            # Query strings can contain a user's deleted word and its pinyin.
+            path = getattr(self, "path", "").partition("?")[0]
+            self.log_message("%s %s %s %s", self.command, path, code, size)
 
         def _check_auth(self) -> bool:
             token = str(state.config.get("access_token", "")).strip()
@@ -904,6 +914,13 @@ def make_handler(
                 raw_inc = str((query.get("include_deleted") or ["false"])[0]).strip().lower()
                 include_deleted = raw_inc in ("1", "true", "yes")
                 self._send_json(200, state.lexicon.list_entries(include_deleted=include_deleted))
+                return
+
+            if path == "/v1/learning/overview":
+                if state.learning is None:
+                    self._send_json(500, {"error": "持续学习引擎未初始化"})
+                    return
+                self._send_json(200, state.learning.overview())
                 return
 
             if path == "/v1/learning/bundle":
@@ -1106,6 +1123,18 @@ def make_handler(
                 self._handle_learning_events_post(req_json)
                 return
 
+            if path == "/v1/learning/unblock":
+                if state.learning is None:
+                    self._send_json(500, {"error": "持续学习引擎未初始化"})
+                    return
+                try:
+                    changed = state.learning.unblock_item(req_json.get("code", ""), req_json.get("text"))
+                except ValueError as e:
+                    self._send_json(400, {"error": str(e)})
+                    return
+                self._send_json(200, {"ok": True, "unblocked": changed})
+                return
+
             self._send_json(404, {"error": f"未知路径: {path}"})
 
         def _handle_learning_events_post(self, req_json: Dict[str, Any]) -> None:
@@ -1113,9 +1142,13 @@ def make_handler(
                 self._send_json(500, {"error": "持续学习引擎未初始化"})
                 return
             events = req_json.get("events", [])
-            device_id = str(req_json.get("device_id", "") or self.headers.get("X-TypeFlow-Client", "") or "unknown").strip()
+            raw_device = req_json.get("device_id") or self.headers.get("X-TypeFlow-Client", "")
+            device_id = raw_device.strip() if isinstance(raw_device, str) else ""
             try:
                 res = state.learning.ingest_events(events=events, device_id=device_id)
+            except (OSError, sqlite3.Error):
+                self._send_json(503, {"error": "学习记录暂时无法保存"})
+                return
             except ValueError as e:
                 self._send_json(400, {"error": str(e)})
                 return
@@ -1186,7 +1219,8 @@ def make_handler(
             self._send_json(201, {"ok": True, "item": item})
 
         def _handle_feedback(self, req_json: Dict[str, Any]) -> None:
-            request_id = str(req_json.get("request_id", "")).strip()
+            raw_id = req_json.get("request_id")
+            request_id = raw_id.strip() if isinstance(raw_id, str) else ""
             outcome = str(req_json["outcome"]).strip() if "outcome" in req_json else None
             if not request_id:
                 self._send_json(400, {"error": "缺少 request_id"})
@@ -1210,7 +1244,9 @@ def make_handler(
                     self._send_json(400, {"error": "selected_index 必须为整数"})
                     return
 
-            if any(privacy_redactor.is_sensitive(str(req_json.get(key) or ""))[0] for key in ("original", "accepted", "rejected")):
+            custom_terms = state.learning.custom_sensitive_terms() if state.learning else []
+            if any(privacy_redactor.is_sensitive(str(req_json.get(key) or ""), custom_terms=custom_terms)[0]
+                   for key in ("original", "accepted", "rejected")):
                 self._send_json(422, {"error": "敏感内容已拦截"})
                 return
             fb_payload = {
@@ -1223,8 +1259,18 @@ def make_handler(
                 "accepted": str(req_json.get("accepted", "") or ""),
                 "timing": timing,
             }
+            # Persist learning before acknowledging. Timing-only messages may
+            # arrive independently and must not consume the feedback receipt.
+            if state.memory is not None and outcome == "accepted_other":
+                try:
+                    state.memory.learn_from_feedback(fb_payload)
+                except (OSError, sqlite3.Error):
+                    self._send_json(503, {"error": "反馈记录暂时无法保存"})
+                    return
             if state.logger is not None:
-                state.logger.enqueue_feedback(fb_payload)
+                state.logger.enqueue_feedback({key: fb_payload[key] for key in (
+                    "request_id", "ts", "outcome", "selected_index", "timing",
+                )})
             self._send_json(200, {"ok": True, "request_id": request_id})
 
         def _handle_transform(self, req_json: Dict[str, Any]) -> None:

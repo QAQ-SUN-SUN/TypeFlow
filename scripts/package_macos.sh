@@ -2,7 +2,7 @@
 # Build both executable slices and package the verified universal Rime runtime.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-tag="${1:-v0.6.0}"
+tag="${1:-v0.7.0}"
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
 mkdir -p build/rime-deps build/vendor
 archive=build/vendor/librime.tar.bz2

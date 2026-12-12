@@ -7,7 +7,7 @@ namespace TypeFlow.Core;
 internal sealed class RimeEngine : IDisposable
 {
     internal static readonly RimeEngine Shared = new();
-    internal sealed record Output(string Preedit, string Commit, string[] Items, int Page, int Highlight);
+    internal sealed record Output(string Preedit, string Commit, string[] Items, int Page, int Highlight, int PageSize = 5);
     private readonly object gate = new();
     private readonly string[] roots;
     private readonly string templates, user;
@@ -262,7 +262,7 @@ internal sealed class RimeEngine : IDisposable
                 if (preedit.Any(char.IsAsciiLetterUpper) && preedit.All(c => char.IsAsciiLetter(c) || c == ' '))
                     preedit = preedit.Replace(" ", "");
                 composing = preedit.Length > 0;
-                return new(preedit, text, items, ctx.menu.page, ctx.menu.highlight);
+                return new(preedit, text, items, ctx.menu.page, ctx.menu.highlight, Math.Clamp(ctx.menu.size, 1, 9));
             }
             finally { Fn<FreeContext>(24)(ref ctx); }
         }

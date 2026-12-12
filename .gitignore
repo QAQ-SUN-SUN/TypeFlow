@@ -5,6 +5,9 @@ dist/
 *.xcodeproj/
 server/config.json
 server/user_memory.json
+server/learning_state.json
+server/lexicon_sync.json
+*.tflearn
 server/logs/
 windows/bin/
 windows/obj/

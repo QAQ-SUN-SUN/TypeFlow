@@ -23,7 +23,9 @@ foreach (var terminal in new[] { "WindowsTerminal.exe", "wt", "powershell", "pws
         !TypeFlow.Native.WindowsAppCategory.IsDevelopmentApp(terminal, TypeFlow.Native.WindowsAppCategory.DefaultDevProcesses))
         throw new Exception($"Missing terminal {terminal}");
 }
+LearningCenterTests.Run();
 await LocalInputTests.Run();
+LearningTests.Run();
 var queue = new List<System.Text.Json.JsonElement>();
 for (int i = 0; i < 205; i++)
     LearningSyncManager.AppendBounded(queue, System.Text.Json.JsonSerializer.SerializeToElement(new { type = "commit", code = "ci", text = "词", rank = i }));

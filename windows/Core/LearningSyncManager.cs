@@ -11,16 +11,38 @@ internal sealed class LearningSyncManager
     internal static readonly string UserDir = Path.Combine(Root, "rime", "user");
     internal static readonly LearningSyncManager Shared = new();
     private readonly SemaphoreSlim _sync = new(1);
-    private readonly List<JsonElement> _queue = [];
-    private readonly string _queueFile = Path.Combine(Root, "learning_queue.bin");
+    private readonly object gate = new();
+    private readonly LearningQueue queue = new(Path.Combine(Root, "learning_queue.bin"));
     private readonly CancellationTokenSource _stop = new();
-    private string _destination = "";
+    private CancellationTokenSource uploads = new();
+    private TypeFlowConfig? settings;
+    private string destination = "";
     private DateTime _retryAfter;
-    private static string Destination(TypeFlowConfig c) => Convert.ToHexString(SHA256.HashData(
+    private volatile LocalCandidateReranker? ranker;
+    internal LocalCandidateReranker Ranker => ranker ??= new LocalCandidateReranker(
+        Path.Combine(Root, "learning", Destination(ConfigStore.Shared.Config), "learning_cache.json"));
+    internal static string Destination(TypeFlowConfig c) => Convert.ToHexString(SHA256.HashData(
         Encoding.UTF8.GetBytes(c.HostUrl.TrimEnd('/') + "\n" + c.AccessToken)));
 
-    internal static IEnumerable<string> TextFields(JsonElement item) =>
-        item.EnumerateObject().Where(p => p.Value.ValueKind == JsonValueKind.String).Select(p => p.Value.GetString()!);
+    private static readonly object DeviceLock = new();
+    internal static string DeviceId(TypeFlowConfig c, string? root = null)
+    {
+        var path = Path.Combine(root ?? Root, "learning", Destination(c), "device_id");
+        lock (DeviceLock)
+        {
+            if (!File.Exists(path) || !Guid.TryParse(File.ReadAllText(path), out var id))
+            {
+                id = Guid.NewGuid();
+                AtomicWrite(path, Encoding.ASCII.GetBytes(id.ToString("N")));
+            }
+            return $"windows-{id:N}";
+        }
+    }
+
+    internal static IEnumerable<string> TextFields(JsonElement item) => item.EnumerateObject()
+        .Where(p => p.Value.ValueKind == JsonValueKind.String &&
+            p.Name is not ("type" or "event_id" or "app_category" or "edge" or "outcome"))
+        .Select(p => p.Value.GetString()!);
     internal static void AppendBounded(List<JsonElement> queue, JsonElement item)
     {
         if (queue.Count == 200) queue.RemoveAt(0);
@@ -28,44 +50,55 @@ internal sealed class LearningSyncManager
     }
     internal void Start()
     {
-        var c = ConfigStore.Shared.Config;
-        _destination = Destination(c);
-        try
-        {
-            if (c.EnableLearning && File.Exists(_queueFile))
-            {
-                var bytes = ProtectedData.Unprotect(File.ReadAllBytes(_queueFile), Encoding.UTF8.GetBytes(_destination), DataProtectionScope.CurrentUser);
-                foreach (var item in JsonSerializer.Deserialize<JsonElement[]>(bytes) ?? [])
-                    if (!TextFields(item).Any(LocalPrivacyGate.IsSensitive)) AppendBounded(_queue, item);
-            }
-        }
-        catch (Exception ex) when (ex is IOException or CryptographicException or JsonException) { _queue.Clear(); }
         SettingsChanged();
         ConfigStore.Shared.ConfigChanged += SettingsChanged;
         _ = RunAsync();
     }
     internal void Stop() => _stop.Cancel();
+
     private void SettingsChanged()
     {
-        lock (_queue)
+        var c = ConfigStore.Shared.Config.Clone();
+        bool redeploy = false;
+        lock (gate)
         {
-            var c = ConfigStore.Shared.Config;
-            if (!c.EnableLearning || Destination(c) != _destination)
+            var host = Destination(c);
+            var switched = destination != host;
+            var policyChanged = settings?.NoLearningApps != c.NoLearningApps || settings?.NoLearningTerms != c.NoLearningTerms;
+            if (!switched && !policyChanged && settings?.EnableLearningUpload == c.EnableLearningUpload &&
+                settings.EnableAiFeedback == c.EnableAiFeedback) return;
+            uploads.Cancel();
+            uploads.Dispose();
+            uploads = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+            if (switched)
             {
-                _destination = Destination(c);
-                _queue.Clear();
-                Persist();
+                var marker = Path.Combine(Root, "learning_host");
+                var firstRun = !File.Exists(marker);
+                var cache = Path.Combine(Root, "learning", host, "learning_cache.json");
+                var old = Path.Combine(Root, "learning_cache.json");
+                if (firstRun && File.Exists(old) && !File.Exists(cache)) AtomicWrite(cache, File.ReadAllBytes(old));
+                ranker = new LocalCandidateReranker(cache);
+                // Rime uses one active user directory. Never deploy the last host's dictionary.
+                if (!firstRun && File.ReadAllText(marker) != host)
+                {
+                    var template = Path.Combine(AppContext.BaseDirectory, "rime", "typeflow_user.dict.yaml");
+                    UpdateDictionary("typeflow_user.dict.yaml", File.Exists(template) ? File.ReadAllText(template) : "");
+                    UpdateDictionary("typeflow_typo.custom.yaml", "");
+                    File.Delete(Path.Combine(Root, "lexicon_entries.json"));
+                    redeploy = settings != null && c.EnableLocalRime;
+                }
+                AtomicWrite(marker, Encoding.UTF8.GetBytes(host));
+                destination = host;
             }
+            settings = c;
+            if (switched || policyChanged) queue.Open(c, host);
+            else queue.Filter(c);
+            Ranker.Settle(queue.Ids, new HashSet<string>(), 0);
         }
+        if (redeploy) RimeEngine.Shared.Redeploy(whenIdle: false);
     }
-    private void Persist()
-    {
-        if (_queue.Count == 0) { File.Delete(_queueFile); return; }
-        var data = ProtectedData.Protect(JsonSerializer.SerializeToUtf8Bytes(_queue),
-            Encoding.UTF8.GetBytes(_destination), DataProtectionScope.CurrentUser);
-        AtomicWrite(_queueFile, data);
-    }
-    private static void AtomicWrite(string path, byte[] bytes)
+
+    internal static void AtomicWrite(string path, byte[] bytes)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllBytes(path + ".tmp", bytes);
@@ -80,15 +113,25 @@ internal sealed class LearningSyncManager
         return true;
     }
 
-    internal void Record(object value, TypeFlowConfig config)
+    internal void Record(object value, TypeFlowConfig config, string process, LocalPreference? preference = null)
     {
-        var item = JsonSerializer.SerializeToElement(value);
-        if (!config.EnableLearning || TextFields(item).Any(LocalPrivacyGate.IsSensitive) || LocalPrivacyGate.BlocksForeground()) return;
-        lock (_queue)
+        lock (gate)
         {
-            if (!ConfigStore.Shared.Config.EnableLearning || Destination(config) != _destination) return;
-            AppendBounded(_queue, item);
-            Persist();
+            var current = ConfigStore.Shared.Config;
+            if (config.LearningRevision != current.LearningRevision || Destination(config) != destination || !LearningPolicy.SameHost(config, current) ||
+                !LearningPolicy.AllowsApp(current, process) || !LearningPolicy.AllowsApp(config, process)) return;
+            var item = JsonSerializer.SerializeToElement(value);
+            var fields = TextFields(item).ToArray();
+            if (!LearningPolicy.AllowsText(config, fields) || !LearningPolicy.AllowsText(current, fields)) return;
+            string? id = null;
+            if (LearningPolicy.CanUpload(config, item) && LearningPolicy.CanUpload(current, item))
+            {
+                var full = queue.Full;
+                id = queue.Enqueue(current, item, process);
+                if (full) Ranker.Settle(queue.Ids, new HashSet<string>(), 0);
+            }
+            if (preference is { } p && config.EnableLearning && current.EnableLearning)
+                Ranker.Record(p.Code, p.Word, p.Rank, p.Previous, id);
         }
     }
 
@@ -106,7 +149,7 @@ internal sealed class LearningSyncManager
                 {
                     try
                     {
-                        await SyncAsync(c, pull);
+                        await SyncAsync(c, pull, automatic: true);
                         if (pull) nextPull = DateTime.UtcNow.AddMinutes(5);
                     }
                     catch (Exception) { _retryAfter = DateTime.UtcNow.AddMinutes(1); }
@@ -117,35 +160,57 @@ internal sealed class LearningSyncManager
         catch (OperationCanceledException) { }
     }
 
-    internal async Task SyncAsync(TypeFlowConfig c, bool pull = true)
+    internal async Task SyncAsync(TypeFlowConfig c, bool pull = true, bool automatic = false)
     {
         await _sync.WaitAsync(_stop.Token);
         try
         {
             var host = HostClient.Shared;
             JsonElement[] batch;
-            lock (_queue) batch = c.EnableLearning && Destination(c) == _destination ? _queue.ToArray() : [];
+            CancellationToken token;
+            long since;
+            lock (gate)
+            {
+                if (Destination(c) != destination || !LearningPolicy.SameHost(c, ConfigStore.Shared.Config)) return;
+                token = uploads.Token;
+                batch = c.EnableLearningUpload && ConfigStore.Shared.Config.EnableLearningUpload &&
+                    c.LearningRevision == ConfigStore.Shared.Config.LearningRevision ? queue.Batch : [];
+                since = Ranker.Version;
+            }
             if (batch.Length > 0)
             {
-                await host.SendEvents(c, batch);
-                lock (_queue)
+                var response = await host.SendEvents(c, batch, token);
+                lock (gate)
                 {
-                    _queue.RemoveAll(batch.Contains);
-                    Persist();
+                    if (token.IsCancellationRequested || Destination(c) != destination) return;
+                    var ack = queue.Acknowledge(batch, response);
+                    Ranker.Settle(queue.Ids, ack.Ids, ack.Version);
                 }
             }
-            if (!pull) return;
+            if (!pull || automatic && !ConfigStore.Shared.Config.EnableAutoLexiconSync) return;
             var entries = await host.Entries(c);
-            var yaml = await host.Lexicon(c, rime: true);
-            var bundle = JsonSerializer.Deserialize<JsonElement>(await host.Bundle(c, 0));
-            var learned = bundle.GetProperty("rime_user_dict_yaml").GetString() ?? "";
-            var lines = learned.Split('\n').SkipWhile(line => line.Trim() != "...").Skip(1);
-            var merged = yaml.TrimEnd() + "\n" + string.Join("\n", lines.Where(line => line.Contains('\t'))) + "\n";
-            bool changed = UpdateDictionary("typeflow_user.dict.yaml", merged);
-            changed |= UpdateDictionary("typeflow_typo.custom.yaml", bundle.GetProperty("rime_typo_custom_yaml").GetString() ?? "");
-            LocalCandidateReranker.Shared.ApplyBundle(bundle);
+            // A legacy server does not advance its learning version for manual lexicon edits.
+            var entriesPath = Path.Combine(Root, "lexicon_entries.json");
+            if (!File.Exists(entriesPath) || File.ReadAllText(entriesPath) != entries) since = 0;
+            var data = await host.Bundle(c, since);
+            bool changed;
+            lock (gate)
+            {
+                if (token.IsCancellationRequested || Destination(c) != destination || !LearningPolicy.SameHost(c, ConfigStore.Shared.Config) ||
+                    automatic && !ConfigStore.Shared.Config.EnableAutoLexiconSync) return;
+                if (data.Length > 0)
+                {
+                    var bundle = JsonSerializer.Deserialize<JsonElement>(data);
+                    if (!bundle.TryGetProperty("not_modified", out var same) || !same.GetBoolean())
+                        Ranker.ApplyBundle(bundle);
+                }
+                // The bundle already contains the lexicon and filters blocked readings.
+                // Appending a second export would duplicate weights and resurrect deleted terms.
+                changed = UpdateDictionary("typeflow_user.dict.yaml", Ranker.LearnedYaml);
+                changed |= UpdateDictionary("typeflow_typo.custom.yaml", Ranker.TypoYaml);
+                AtomicWrite(entriesPath, Encoding.UTF8.GetBytes(entries));
+            }
             if (changed && c.EnableLocalRime) RimeEngine.Shared.Redeploy(whenIdle: true);
-            AtomicWrite(Path.Combine(Root, "lexicon_entries.json"), Encoding.UTF8.GetBytes(entries));
         }
         finally { _sync.Release(); }
     }

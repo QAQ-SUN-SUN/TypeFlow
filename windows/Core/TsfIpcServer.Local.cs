@@ -1,4 +1,6 @@
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using TypeFlow.Native;
 
@@ -15,6 +17,9 @@ internal sealed class LocalSessionClock
     internal LocalTarget Target { get; private set; }
     internal long Revision { get; private set; }
     private long endedEpoch;
+
+    internal bool CanStart(long epoch, long seq) =>
+        epoch > endedEpoch && epoch > Target.Epoch && seq > Revision;
 
     internal bool Advance(LocalTarget next, nint focused, nint activeService, long seq, out bool changed)
     {
@@ -39,14 +44,15 @@ internal sealed record ComposingView(string Preedit, string[] Items, int Highlig
 
 public sealed partial class TsfIpcServer
 {
+    private readonly Func<nint> _focusedWindow;
+    private readonly Func<nint, nint, uint, bool> _ownsFocusedWindow;
+    private readonly RimeEngine _rime;
     internal event Action<ComposingView>? ShowComposing;
     private readonly LocalSessionClock clock = new();
     private string preedit = "", previous = "", calculator = "";
     private string[] choices = [];
     private int[] indices = [];
     private int highlight, page;
-    private sealed record LearnedEdit(long Seq, string Code, string Word, string OriginalCode, string OriginalWord, int Rank, string Previous, bool Trim);
-    private LearnedEdit? learning;
     private bool localMode;
     private (bool Enabled, bool Strict)? deploymentSettings;
 
@@ -57,6 +63,15 @@ public sealed partial class TsfIpcServer
         return thread != 0 && Win32Api.GetGUIThreadInfo(thread, ref info) ? info.hwndFocus : 0;
     }
 
+    private static bool OwnsFocusedWindow(nint hwnd, nint service, uint clientPid)
+    {
+        uint thread = Win32Api.GetWindowThreadProcessId(hwnd, out var pid);
+        if (thread == 0 || pid != clientPid ||
+            Win32Api.GetWindowThreadProcessId(service, out var owner) != thread || owner != pid) return false;
+        var name = new StringBuilder(64);
+        return Win32Api.GetClassName(service, name, name.Capacity) > 0 && name.ToString() == "TypeFlowTsfMsgWnd";
+    }
+
     internal void ConfigureLocal()
     {
         var c = ConfigStore.Shared.Config;
@@ -64,7 +79,7 @@ public sealed partial class TsfIpcServer
         if (settings != deploymentSettings)
         {
             deploymentSettings = settings;
-            if (settings.EnableLocalRime) RimeEngine.Shared.Redeploy();
+            if (settings.EnableLocalRime) _rime.Redeploy();
         }
         UpdateLocalMode();
     }
@@ -75,8 +90,10 @@ public sealed partial class TsfIpcServer
             if (!_isTsfActive || _activeTsfMsgHwnd == 0) return;
             var c = ConfigStore.Shared.Config;
             var process = WindowsAppCategory.ProcessName(_activeFocusHwnd) ?? "";
+            learningCategory = c.EnableLearning && LearningPolicy.AllowsApp(c, process)
+                ? WindowsAppCategory.Classify(process) : "";
             var dev = WindowsAppCategory.IsDevelopmentApp(process, c.DevProcesses);
-            localMode = c.IsEnabled && c.EnableLocalRime && RimeEngine.Shared.Ready &&
+            localMode = c.IsEnabled && c.EnableLocalRime && _rime.Ready &&
                 !c.AppAsciiModes.GetValueOrDefault(process, dev && c.EnableAutoAsciiForDevApps);
             if (!localMode) ResetLocal();
             Win32Api.PostMessage(_activeTsfMsgHwnd, Win32Api.WM_APP + 0x105, localMode ? 1 : 0, _activeFocusHwnd);
@@ -87,14 +104,13 @@ public sealed partial class TsfIpcServer
         bool visible = preedit.Length > 0;
         calculator = preedit = "";
         choices = []; indices = []; highlight = page = 0;
-        RimeEngine.Shared.SetComposing(false);
+        _rime.SetComposing(false);
         if (visible) HideHud?.Invoke();
     }
     private void ResetLocal()
     {
         EndPreedit();
-        previous = "";
-        learning = null;
+        ClearLearning();
         clock.End();
     }
 
@@ -106,7 +122,7 @@ public sealed partial class TsfIpcServer
         _ => -1
     };
 
-    private string HandleLocal(JsonElement root)
+    private string HandleLocal(JsonElement root, NamedPipeServerStream pipe)
     {
         lock (_stateLock)
         {
@@ -115,50 +131,50 @@ public sealed partial class TsfIpcServer
             var epoch = GetTimestampProperty(root, "epoch");
             var seq = GetTimestampProperty(root, "seq");
             var target = new LocalTarget(hwnd, service, epoch);
-            if (!localMode || !_isTsfActive || hwnd != _activeFocusHwnd ||
-                !target.Matches(FocusedWindow(), _activeTsfMsgHwnd, epoch)) return "{}";
             var key = GetInt32Property(root, "key", 0);
+            if (hwnd == 0 || service == 0 || hwnd != _focusedWindow()) return "{}";
+            if (!_isTsfActive || hwnd != _activeFocusHwnd || service != _activeTsfMsgHwnd)
+            {
+                // A focus notification can be lost during daemon restart or a focus race.
+                // Only a new physical key from the foreground TSF thread may rebind.
+                if (key < 32 || key > 126 || epoch <= _focusSequence || !clock.CanStart(epoch, seq) ||
+                    !Win32Api.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var clientPid) ||
+                    !_ownsFocusedWindow(hwnd, service, clientPid)) return "{}";
+                ActivateFocus(hwnd, service, clientPid, seq);
+            }
+            if (!localMode) return "{}";
             if (key == -2)
             {
-                if (clock.Target == target && learning is { } ev && ev.Seq == seq)
-                {
-                    learning = null;
-                    var config = ConfigStore.Shared.Config.Clone();
-                    if (config.EnableLearning)
-                    {
-                        _ = Task.Run(() =>
-                        {
-                            if (LocalPrivacyGate.BlocksForeground(hwnd) || !ConfigStore.Shared.Config.EnableLearning ||
-                                new[] { ev.Code, ev.Word, ev.OriginalCode, ev.OriginalWord, ev.Previous }.Any(LocalPrivacyGate.IsSensitive)) return;
-                            LocalCandidateReranker.Shared.Record(ev.Code, ev.Word, ev.Rank, ev.Previous);
-                            object item = ev.Trim ? new { type = "trim_commit", original_code = ev.OriginalCode,
-                                original_text = ev.OriginalWord, kept_text = ev.Word } :
-                                new { type = "commit", code = ev.Code, text = ev.Word, rank = ev.Rank, prev_text = ev.Previous };
-                            LearningSyncManager.Shared.Record(item, config);
-                        });
-                    }
-                }
+                if (clock.Target == target) ConfirmLearning(seq, hwnd);
+                return "{}";
+            }
+            // Native TSF verified that Backspace removed this many trailing characters.
+            if (key is <= -3 and >= -9)
+            {
+                if (clock.Target == target) ConfirmLearning(seq, hwnd, -key - 2);
                 return "{}";
             }
             if (!clock.Advance(target, hwnd, _activeTsfMsgHwnd, seq, out var changed)) return "{}";
             if (key < 0) { ResetLocal(); return "{}"; }
-            if (changed) { EndPreedit(); previous = ""; learning = null; }
+            if (changed) { EndPreedit(); ClearLearning(); }
+            ObserveLearning(key, hwnd);
             var caret = ParseCaretRect(root);
-            string Finish(string text, bool learn = false, bool trim = false, string code = "", string original = "", int rank = 1)
+            string Finish(string text, bool learn = false, string? edge = null, string original = "")
             {
                 if (learn && text.Length > 0)
-                    learning = new(seq, code, text, preedit, original, rank, previous, trim);
-                previous = learn ? text : "";
+                    PrepareLearning(seq, hwnd, text, edge, original);
+                else if (key != 0xff08) ClearLearning();
                 EndPreedit();
-                return JsonSerializer.Serialize(new { ok = true, commit = text }, ResponseJsonOptions);
+                return JsonSerializer.Serialize(new { ok = true, commit = text,
+                    watchTail = learning is { Word.Edge: null } && text.Length > 1 && LearningPolicy.ShortWord(text) }, ResponseJsonOptions);
             }
             string Show(string committed = "")
             {
-                RimeEngine.Shared.SetComposing(true);
+                _rime.SetComposing(true);
                 ShowComposing?.Invoke(new(preedit, choices, highlight, page, caret, index =>
                 {
                     lock (_stateLock)
-                        if (clock.Revision == seq && clock.Target == target && FocusedWindow() == hwnd)
+                        if (clock.Revision == seq && clock.Target == target && _focusedWindow() == hwnd)
                             Win32Api.PostMessage(service, Win32Api.WM_APP + 0x106, index, (nint)seq);
                 }));
                 return JsonSerializer.Serialize(new { ok = true, text = preedit, commit = committed }, ResponseJsonOptions);
@@ -189,7 +205,7 @@ public sealed partial class TsfIpcServer
                 {
                     var word = choices[highlight];
                     var trimmed = OfflineTools.Trim(word, preedit, key == ']');
-                    return Finish(trimmed.Text, true, true, trimmed.Code, word, highlight + 1);
+                    return Finish(trimmed.Text, true, key == ']' ? "last" : "first", word);
                 }
                 int selected = CandidateIndex(key, highlight);
                 if (selected >= 0)
@@ -203,16 +219,27 @@ public sealed partial class TsfIpcServer
             if (preedit.Length == 0 && key < 128 && char.IsPunctuation((char)key) &&
                 OfflineTools.UseAscii((char)key, ConfigStore.Shared.Config.ProgrammerPunctuation, GetBoolProperty(root, "afterDigit", false)))
                 return Finish(((char)key).ToString());
-            var state = RimeEngine.Shared.Key(key, ConfigStore.Shared.Config.ProgrammerPunctuation);
+            var state = _rime.Key(key, ConfigStore.Shared.Config.ProgrammerPunctuation);
             if (state == null) { if (preedit.Length != 0) return Show(); return "{}"; }
-            if (state.Preedit.Length == 0) return Finish(state.Commit, key != 0xff0d && choices.Length > 0, code: preedit, rank: highlight + 1);
+            if (state.Preedit.Length == 0) return Finish(state.Commit, key != 0xff0d && choices.Length > 0 && state.Commit == choices[highlight]);
             preedit = state.Preedit;
             page = state.Page;
-            indices = LocalCandidateReranker.Shared.Rank(state.Items, preedit, previous);
+            pageSize = state.PageSize;
+            var settings = ConfigStore.Shared.Config;
+            var hints = settings.EnableLearning && learningCategory.Length > 0 &&
+                LearningPolicy.AllowsText(settings, preedit, previous) ? sessionHints : null;
+            var ranker = LocalCandidateReranker.Shared;
+            indices = ranker.Rank(state.Items, preedit, previous, hints, learningCategory);
             choices = indices.Select(i => state.Items[i]).ToArray();
             highlight = 0;
             if (page == 0 && OfflineTools.Calendar(preedit.Replace(" ", ""), DateTime.Now) is string date)
             { choices = [date, .. choices.Take(8)]; indices = [-1, .. indices.Take(8)]; }
+            if (page == 0 && choices.Length is > 0 and < 9 &&
+                hints?.Complete(learningCategory, previous, preedit) is { } next &&
+                !choices.Contains(next.Word) && !ranker.IsBlocked(next.Code, next.Word) &&
+                !ranker.IsBlocked(preedit, next.Word) && !ranker.IsBlocked("", previous) &&
+                LearningPolicy.AllowsText(settings, next.Code, next.Word))
+            { choices = [.. choices, next.Word]; indices = [.. indices, -1]; }
             return Show(state.Commit);
         }
     }

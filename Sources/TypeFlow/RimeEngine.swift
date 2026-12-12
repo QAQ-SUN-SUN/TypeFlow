@@ -67,7 +67,9 @@ public final class RimeEngine {
     private(set) public var loadedLibraryPath: String?
     private(set) public var statusMessage: String = "尚未初始化"
 
-    public let userDataDir: URL
+    public private(set) var userDataDir: URL
+    private let baseRimeDir: URL
+    private let originalScope: String
     public let sharedDataDir: URL
     public let logDir: URL
 
@@ -76,7 +78,13 @@ public final class RimeEngine {
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
         let baseRimeDir = appSupport.appendingPathComponent("TypeFlow/rime", isDirectory: true)
-        self.userDataDir = baseRimeDir.appendingPathComponent("user", isDirectory: true)
+        self.baseRimeDir = baseRimeDir
+        let scope = ConfigStore.shared.config.learningScope
+        let key = "typeflow.rime.originalScope"
+        let first = UserDefaults.standard.string(forKey: key) ?? scope
+        self.originalScope = first
+        UserDefaults.standard.set(first, forKey: key)
+        self.userDataDir = baseRimeDir.appendingPathComponent(first == scope ? "user" : "hosts/\(scope)/user", isDirectory: true)
 
         if let resPath = Bundle.main.resourcePath {
             let bundledRime = URL(fileURLWithPath: resPath).appendingPathComponent("rime", isDirectory: true)
@@ -92,6 +100,12 @@ public final class RimeEngine {
         let logsRoot = fm.urls(for: .libraryDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library")
         self.logDir = logsRoot.appendingPathComponent("Logs/TypeFlow", isDirectory: true)
+    }
+
+    func selectLearningScope(_ scope: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        userDataDir = baseRimeDir.appendingPathComponent(originalScope == scope ? "user" : "hosts/\(scope)/user", isDirectory: true)
     }
 
     public func ensureStarted() {
@@ -169,10 +183,14 @@ public final class RimeEngine {
         return redeploy()
     }
 
-    public func writeUserLearningFiles(userDictYAML: String?, typoPatchYAML: String?) throws {
+    public func writeUserLearningFiles(userDictYAML: String?, typoPatchYAML: String?, scope: String? = nil) throws {
         ensureStarted()
         lock.lock()
         defer { lock.unlock() }
+        if let scope {
+            let expected = baseRimeDir.appendingPathComponent(originalScope == scope ? "user" : "hosts/\(scope)/user", isDirectory: true)
+            guard expected == userDataDir else { throw CancellationError() }
+        }
         if let dict = userDictYAML, !dict.isEmpty {
             try writeUserFile(named: "typeflow_user.dict.yaml", content: Self.filterDeletedDictionaryEntries(dict))
         }
@@ -280,6 +298,17 @@ public final class RimeEngine {
         guard isAvailable, let raw = tf_rime_copy_input(sessionID) else { return nil }
         defer { tf_rime_free_string(raw) }
         return String(cString: raw)
+    }
+
+    func setPrivateMode(_ enabled: Bool, sessionID: TFRimeSessionId) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable, sessionID != 0 else { return }
+        "private_mode".withCString { option in
+            if tf_rime_get_option(sessionID, option) != enabled {
+                tf_rime_set_option(sessionID, option, enabled)
+            }
+        }
     }
 
     func setFullShape(_ enabled: Bool, sessionID: TFRimeSessionId) {

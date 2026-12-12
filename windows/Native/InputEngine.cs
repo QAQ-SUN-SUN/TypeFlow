@@ -7,6 +7,7 @@ namespace TypeFlow.Native;
 
 public sealed class ActiveSession
 {
+    internal nint SourceWindow { get; init; }
     internal string RequestId { get; init; } = "";
     internal TypeFlowConfig? RequestConfig { get; init; }
     internal ClientLatencySample? Timing { get; init; }
@@ -99,7 +100,7 @@ public sealed class InputEngine : IDisposable
         _ = HostClient.Shared.SendFeedbackAsync(session.RequestConfig, session.RequestId,
             reverted ? "reverted" : index == 0 ? "accepted_first" : "accepted_other", index,
             session.OriginalText, reverted ? session.Candidates[index] : session.Candidates[0],
-            reverted ? session.OriginalText : session.Candidates[index], timing: session.Timing);
+            reverted ? session.OriginalText : session.Candidates[index], timing: session.Timing, sourceWindow: session.SourceWindow);
     }
 
     public void NotifyHudAutoHidden()
@@ -859,6 +860,7 @@ public sealed class InputEngine : IDisposable
                 newText: primaryResult,
                 replaceSelection: fromSelection);
 
+            if (insertionTimestamp == null) { HideHud?.Invoke(); return; }
             var sample = insertionTimestamp is long timestamp ? timing.Complete(timestamp) : null;
 
             if (trailingEnter)
@@ -874,6 +876,7 @@ public sealed class InputEngine : IDisposable
 
             var session = new ActiveSession
             {
+                SourceWindow = targetWindow,
                 RequestId = result.RequestId,
                 RequestConfig = config,
                 Timing = sample,
@@ -910,7 +913,7 @@ public sealed class InputEngine : IDisposable
             return;
 
         var chosen = session.Candidates[index];
-        await TextInjector.ReplaceTextAsync(session.CurrentCharCount, chosen, replaceSelection: false);
+        if (await TextInjector.ReplaceTextAsync(session.CurrentCharCount, chosen, replaceSelection: false) == null) return;
         if (session.TrailingEnter)
         {
             TextInjector.SendVirtualKey(Win32Api.VK_RETURN);

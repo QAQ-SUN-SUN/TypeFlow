@@ -13,11 +13,13 @@ import json
 import os
 import queue
 import re
+import sqlite3
 import sys
 import threading
 import time
 import uuid
 from collections import defaultdict, deque
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -74,6 +76,25 @@ def atomic_write_text(path: Path, content: str) -> None:
                 tmp_path.unlink()
             except OSError:
                 pass
+
+
+def known_receipts(data_dir: Path, pending: List[str], candidates: List[str]) -> set[str]:
+    """Look up opaque receipt keys under the owning store's lock.
+
+    The latest batch is saved atomically with its effects in the store's JSON.
+    Archive it *before* replacing that batch, so a restart at either boundary
+    cannot lose receipts or mark uncommitted work as done. Only the index grows.
+    """
+    if not candidates:
+        return set()
+    path = data_dir / "learning_receipts.sqlite3"
+    if not pending and not path.exists():
+        return set()
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY) WITHOUT ROWID")
+        db.executemany("INSERT OR IGNORE INTO receipts VALUES (?)", ((key,) for key in pending))
+        return {key for key in candidates
+                if db.execute("SELECT 1 FROM receipts WHERE id = ?", (key,)).fetchone()}
 
 
 def evaluate_quality_flags(

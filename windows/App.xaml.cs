@@ -66,6 +66,7 @@ public partial class App : System.Windows.Application
             RunOnUi(() => _hud?.HideImmediate());
 
         TsfIpcServer.Shared.ShowComposing += view => RunOnUi(() => _hud?.ShowComposing(view));
+        LearningSyncManager.Shared.Start();
         RimeEngine.Shared.Changed += TsfIpcServer.Shared.UpdateLocalMode;
         TsfIpcServer.Shared.ConfigureLocal();
         SetupTrayIcon();
@@ -77,7 +78,6 @@ public partial class App : System.Windows.Application
         });
 
         TsfIpcServer.Shared.Start();
-        LearningSyncManager.Shared.Start();
         _engine.Start();
         if (!background) ShowPreferences();
         _ = SyncProfilesQuietlyAsync();

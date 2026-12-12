@@ -21,7 +21,6 @@ public sealed partial class TsfIpcServer : IDisposable
 
     public static TsfIpcServer Shared { get; } = new();
 
-    private static readonly TimeSpan FocusStaleTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan TransformTimeout = TimeSpan.FromSeconds(35);
     private const int MaxPendingCommitTimings = 64;
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -56,8 +55,15 @@ public sealed partial class TsfIpcServer : IDisposable
     public event Action? HideHud;
 
     public TsfIpcServer(string pipeName = DefaultPipeName)
+        : this(pipeName, FocusedWindow, OwnsFocusedWindow, RimeEngine.Shared) { }
+
+    internal TsfIpcServer(string pipeName, Func<nint> focusedWindow,
+        Func<nint, nint, uint, bool> ownsFocusedWindow, RimeEngine rime)
     {
         _pipeName = string.IsNullOrWhiteSpace(pipeName) ? DefaultPipeName : pipeName;
+        _focusedWindow = focusedWindow;
+        _ownsFocusedWindow = ownsFocusedWindow;
+        _rime = rime;
     }
 
     public string PipeName => _pipeName;
@@ -425,7 +431,7 @@ public sealed partial class TsfIpcServer : IDisposable
                     return;
                 }
 
-                var responseJson = await ProcessMessageAsync(line, serverCt).ConfigureAwait(false);
+                var responseJson = await ProcessMessageAsync(line, pipe, serverCt).ConfigureAwait(false);
                 await writer.WriteLineAsync(responseJson.AsMemory(), serverCt).ConfigureAwait(false);
                 await writer.FlushAsync(serverCt).ConfigureAwait(false);
 
@@ -445,7 +451,7 @@ public sealed partial class TsfIpcServer : IDisposable
         }
     }
 
-    private async Task<string> ProcessMessageAsync(string rawJson, CancellationToken ct)
+    private async Task<string> ProcessMessageAsync(string rawJson, NamedPipeServerStream pipe, CancellationToken ct)
     {
         try
         {
@@ -457,7 +463,7 @@ public sealed partial class TsfIpcServer : IDisposable
             }
 
             var type = GetStringProperty(root, "type");
-            if (type == "local") return HandleLocal(root);
+            if (type == "local") return HandleLocal(root, pipe);
             if (string.Equals(type, "focus", StringComparison.OrdinalIgnoreCase))
             {
                 return HandleFocusMessage(root);
@@ -495,51 +501,54 @@ public sealed partial class TsfIpcServer : IDisposable
         }
     }
 
+    private void ActivateFocus(nint hwnd, nint service, uint pid, long seq)
+    {
+        if (hwnd != _activeFocusHwnd || service != _activeTsfMsgHwnd) ResetLocal();
+        _focusSequence = Math.Max(seq, _focusSequence);
+        _isTsfActive = true;
+        _activeFocusHwnd = hwnd;
+        _activeTsfMsgHwnd = service;
+        _activePid = pid;
+        _lastFocusUtc = DateTime.UtcNow;
+        UpdateLocalMode();
+    }
+
     private string HandleFocusMessage(JsonElement root)
     {
         bool active = GetBoolProperty(root, "active", defaultValue: false);
         IntPtr hwnd = GetHandleProperty(root, "hwnd");
         IntPtr msgHwnd = GetHandleProperty(root, "msgHwnd");
         uint pid = GetUInt32Property(root, "pid");
-        var nowUtc = DateTime.UtcNow;
 
         bool shouldHideHud = false;
         long seq = GetTimestampProperty(root, "seq");
         lock (_stateLock)
         {
             if (seq > 0 && seq <= _focusSequence) return "{\"ok\":true}";
-            if (active || msgHwnd == _activeTsfMsgHwnd) _focusSequence = Math.Max(seq, _focusSequence);
             if (active)
             {
-                if (hwnd != _activeFocusHwnd || msgHwnd != _activeTsfMsgHwnd) ResetLocal();
-                _isTsfActive = true;
-                _activeFocusHwnd = hwnd;
-                _activeTsfMsgHwnd = msgHwnd;
-                _activePid = pid;
-                _lastFocusUtc = nowUtc;
-                UpdateLocalMode();
+                // A background document can also report focus while the foreground editor is idle.
+                if (_isTsfActive && _activeFocusHwnd != 0 && msgHwnd != _activeTsfMsgHwnd &&
+                    _focusedWindow() == _activeFocusHwnd &&
+                    (hwnd != _activeFocusHwnd || !_ownsFocusedWindow(hwnd, msgHwnd, pid)))
+                    return "{\"ok\":true}";
+                ActivateFocus(hwnd, msgHwnd, pid, seq);
             }
-            else
+            // Focus notifications are edges, not heartbeats. A different TSF instance
+            // being torn down cannot expire the current editor's focus, even after hours.
+            else if (msgHwnd != 0 && msgHwnd == _activeTsfMsgHwnd && pid == _activePid)
             {
-                bool matchesCurrent = msgHwnd == IntPtr.Zero
-                    || _activeTsfMsgHwnd == IntPtr.Zero
-                    || msgHwnd == _activeTsfMsgHwnd;
-                bool currentInvalid = _activeTsfMsgHwnd != IntPtr.Zero && !Win32Api.IsWindow(_activeTsfMsgHwnd);
-                bool timedOut = _lastFocusUtc != DateTime.MinValue && (nowUtc - _lastFocusUtc) > FocusStaleTimeout;
-
-                if (matchesCurrent || currentInvalid || timedOut)
+                _focusSequence = Math.Max(seq, _focusSequence);
+                ResetLocal();
+                _isTsfActive = false;
+                _activeFocusHwnd = IntPtr.Zero;
+                _activeTsfMsgHwnd = IntPtr.Zero;
+                _activePid = 0;
+                _lastFocusUtc = DateTime.UtcNow;
+                if (_activeTsfSession != null)
                 {
-                    ResetLocal();
-                    _isTsfActive = false;
-                    _activeFocusHwnd = IntPtr.Zero;
-                    _activeTsfMsgHwnd = IntPtr.Zero;
-                    _activePid = 0;
-                    _lastFocusUtc = nowUtc;
-                    if (_activeTsfSession != null)
-                    {
-                        _activeTsfSession = null;
-                        shouldHideHud = true;
-                    }
+                    _activeTsfSession = null;
+                    shouldHideHud = true;
                 }
             }
         }
@@ -619,6 +628,9 @@ public sealed partial class TsfIpcServer : IDisposable
             var primaryText = result.Candidates.Count > 0 ? result.Candidates[0] : "";
             var session = new ActiveSession
             {
+                RequestId = result.RequestId,
+                RequestConfig = config,
+                SourceWindow = sourceWindow,
                 Action = action,
                 OriginalText = text,
                 Candidates = result.Candidates,
@@ -646,7 +658,8 @@ public sealed partial class TsfIpcServer : IDisposable
                 ["latencyMs"] = result.TotalMs,
                 ["requestId"] = result.RequestId
             };
-            if (timing != null && !linkedCts.IsCancellationRequested &&
+            if (config.EnableAiFeedback && LearningPolicy.AllowsApp(config, WindowsAppCategory.ProcessName(sourceWindow)) &&
+                LearningPolicy.AllowsText(config, text, primaryText) && timing != null && !linkedCts.IsCancellationRequested &&
                 !string.IsNullOrWhiteSpace(result.RequestId) && TryTrackCommit(result.RequestId, timing, config))
             {
                 payload["timingTracked"] = true;
@@ -723,15 +736,14 @@ public sealed partial class TsfIpcServer : IDisposable
 
         if (!string.IsNullOrWhiteSpace(outcome))
         {
-            var config = ConfigStore.Shared.Config.Clone();
-            _ = HostClient.Shared.SendFeedbackAsync(
-                config,
-                requestId,
-                outcome,
-                selectedIndex,
-                original,
-                rejected,
-                accepted);
+            ActiveSession? session;
+            lock (_stateLock) session = _activeTsfSession;
+            if (session?.RequestConfig == null || session.RequestId != requestId || session.OriginalText != original ||
+                selectedIndex < 0 || selectedIndex >= session.Candidates.Count ||
+                outcome != "reverted" && (session.Candidates[selectedIndex] != accepted || session.Candidates[0] != rejected))
+                return "{\"ok\":true}";
+            _ = HostClient.Shared.SendFeedbackAsync(session.RequestConfig, requestId, outcome, selectedIndex,
+                original, rejected, accepted, sourceWindow: session.SourceWindow);
 
             if (string.Equals(outcome, "accepted_first", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(outcome, "accepted_other", StringComparison.OrdinalIgnoreCase)
@@ -739,6 +751,7 @@ public sealed partial class TsfIpcServer : IDisposable
             {
                 lock (_stateLock)
                 {
+                    if (_activeTsfSession != session) return "{\"ok\":true}";
                     _activeTsfSession = null;
                 }
                 HideHud?.Invoke();

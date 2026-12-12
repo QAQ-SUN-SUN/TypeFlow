@@ -31,6 +31,9 @@ public partial class PreferencesWindow : Window
     private void DeployRime(object sender, RoutedEventArgs e) => RimeEngine.Shared.Redeploy(whenIdle: true);
     private void RefreshRime() => Dispatcher.BeginInvoke(() => RimeStatus.Text = ConfigStore.Shared.Config.EnableLocalRime ? RimeEngine.Shared.Status : "已关闭，使用云端模式");
 
+    private void OpenLearningCenter(object sender, RoutedEventArgs e) =>
+        new LearningCenterWindow { Owner = this }.ShowDialog();
+
     private void InitControls()
     {
         HotkeyComboBox.ItemsSource = Enum.GetValues<HotkeyOption>()
@@ -69,6 +72,10 @@ public partial class PreferencesWindow : Window
             Programmer.IsChecked = cfg.ProgrammerPunctuation;
             RefreshRime();
             LearningEnabled.IsChecked = cfg.EnableLearning;
+            UploadEnabled.IsChecked = cfg.EnableLearningUpload;
+            FeedbackEnabled.IsChecked = cfg.EnableAiFeedback;
+            BlockedApps.Text = cfg.NoLearningApps;
+            BlockedTerms.Text = cfg.NoLearningTerms;
             DevAuto.IsChecked = cfg.DisableAutoTriggerInDevApps;
             DevAscii.IsChecked = cfg.EnableAutoAsciiForDevApps;
             DevProcesses.Text = cfg.DevProcesses;
@@ -112,6 +119,8 @@ public partial class PreferencesWindow : Window
         var token = AccessTokenBox.Password.Trim();
         ConfigStore.Shared.Update(cfg =>
         {
+            if (cfg.HostUrl != url || cfg.AccessToken != token)
+                TermsList.ItemsSource = MemoryList.ItemsSource = null;
             cfg.HostUrl = url;
             cfg.AccessToken = token;
         });
@@ -214,6 +223,10 @@ public partial class PreferencesWindow : Window
             cfg.StrictPinyin = Strict.IsChecked == true;
             cfg.ProgrammerPunctuation = Programmer.IsChecked == true;
             cfg.EnableLearning = LearningEnabled.IsChecked == true;
+            cfg.EnableLearningUpload = UploadEnabled.IsChecked == true;
+            cfg.EnableAiFeedback = FeedbackEnabled.IsChecked == true;
+            cfg.NoLearningApps = BlockedApps.Text;
+            cfg.NoLearningTerms = BlockedTerms.Text;
             cfg.DisableAutoTriggerInDevApps = DevAuto.IsChecked == true;
             cfg.EnableAutoAsciiForDevApps = DevAscii.IsChecked == true;
             cfg.DevProcesses = DevProcesses.Text;
@@ -275,6 +288,7 @@ public partial class PreferencesWindow : Window
             await LearningSyncManager.Shared.SyncAsync(cfg);
             var entries = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(await host.Entries(cfg));
             var memories = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(await host.Memory(cfg));
+            if (!LearningPolicy.SameHost(cfg, ConfigStore.Shared.Config)) return;
             TermsList.ItemsSource = Rows(entries, "entries", "同步").ToList();
             MemoryList.ItemsSource = Rows(memories, "pinned", "置顶").Concat(Rows(memories, "learned", "自动学习")).ToList();
             LearningStatus.Text = $"已同步 {DateTime.Now:T}";

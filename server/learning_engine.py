@@ -13,16 +13,17 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import re
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from difflib import SequenceMatcher
 
 import privacy_redactor
+import transform_log
 from lexicon_sync import LEARNING_TOMBSTONE_TTL, compact_pinyin, segment_pinyin_syllables
 
 # QWERTY 物理键位坐标（用于判定高置信度邻键手滑）
@@ -186,6 +187,8 @@ class ContinuousLearningStore:
         on_lexicon_upsert: Optional[Callable[..., Any]] = None,
         lexicon_exporter: Optional[Callable[[], Tuple[int, str]]] = None,
         on_lexicon_block: Optional[Callable[..., Any]] = None,
+        on_lexicon_unblock: Optional[Callable[..., Any]] = None,
+        lexicon_revision: Optional[Callable[[], int]] = None,
     ):
         self.data_dir = Path(data_dir)
         self.file_path = self.data_dir / "learning_state.json"
@@ -193,6 +196,8 @@ class ContinuousLearningStore:
         self._on_lexicon_upsert = on_lexicon_upsert
         self._lexicon_exporter = lexicon_exporter
         self._on_lexicon_block = on_lexicon_block
+        self._on_lexicon_unblock = on_lexicon_unblock
+        self._lexicon_revision = lexicon_revision
         self._lock = threading.RLock()
         self._state: Dict[str, Any] = self._empty_state()
         self._load()
@@ -202,6 +207,8 @@ class ContinuousLearningStore:
         return {
             "version": 0,
             "updated_at": 0,
+            "event_receipts": [],
+            "devices": {},
             "unigrams": {},       # key: "code\ttext" -> {code, text, count, non_top1_count, score, last_ts, source}
             "bigrams": {},        # key: "prev\tnext" -> {prev, next, count, score, last_ts}
             "typos": {},          # key: "wrong_code\ttext" -> {wrong_code, right_code, text, count, score, last_ts, source}
@@ -210,7 +217,7 @@ class ContinuousLearningStore:
             "tombstones": [],     # list of {id, deleted_at}
         }
 
-    def _custom_sensitive_terms(self) -> List[str]:
+    def custom_sensitive_terms(self) -> List[str]:
         if not self._config_getter:
             return []
         cfg = self._config_getter() or {}
@@ -231,11 +238,29 @@ class ContinuousLearningStore:
             except Exception:
                 self._state = self._empty_state()
 
+    def update_data_dir(self, data_dir: Path) -> None:
+        with self._lock:
+            if self.data_dir != data_dir:
+                self.data_dir = data_dir
+                self.file_path = data_dir / "learning_state.json"
+                self._load()
+
     def _save_locked(self) -> None:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self.file_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self.file_path)
+        try:
+            transform_log.atomic_write_text(self.file_path, json.dumps(self._state, ensure_ascii=False, indent=2))
+        except OSError:
+            self._load()
+            raise
+
+    def _bundle_version_locked(self, lexicon_version: Optional[int] = None) -> int:
+        # Both counters are persistent and monotonic. Reserve one revision for
+        # upgrading clients whose last version contained only the learning counter.
+        version = int(self._state["version"])
+        if self._lexicon_exporter is None:
+            return version
+        if lexicon_version is None:
+            lexicon_version = self._lexicon_revision() if self._lexicon_revision else self._lexicon_exporter()[0]
+        return version + lexicon_version + 1
 
     def _bump_version_locked(self, now: float) -> int:
         self._state["version"] = int(self._state.get("version", 0)) + 1
@@ -246,6 +271,59 @@ class ContinuousLearningStore:
         blocked = self._state.get("blocked", {})
         return f"{code}\t{text}" in blocked or text in blocked
 
+    def blocked_terms(self) -> set[str]:
+        with self._lock:
+            cutoff = time.time() - LEARNING_TOMBSTONE_TTL
+            return {key for key, item in self._state["blocked"].items()
+                    if "\t" not in key and item["deleted_at"] > cutoff}
+
+    @staticmethod
+    def _receipt(ev: Dict[str, Any]) -> str:
+        if "event_id" not in ev:
+            return ""
+        raw = ev["event_id"]
+        if not isinstance(raw, str) or len(raw) not in (32, 36):
+            raise ValueError("Invalid event_id")
+        parsed = uuid.UUID(raw)
+        if raw.lower() not in (str(parsed), parsed.hex):
+            raise ValueError("Invalid event_id")
+        return "e:" + parsed.hex
+
+    @staticmethod
+    def _valid_event(ev: Dict[str, Any], kind: str) -> bool:
+        def field(key: str) -> str:
+            value = ev.get(key)
+            return value.strip() if isinstance(value, str) else ""
+
+        def code(key: str) -> bool:
+            return bool(_VALID_CODE_RE.fullmatch(field(key).lower().replace(" ", "")))
+
+        def word(key: str) -> bool:
+            return bool(_CJK_OR_WORD_RE.fullmatch(field(key)))
+
+        if kind == "commit":
+            return code("code") and word("text")
+        if kind == "ai_fix":
+            return (ev.get("outcome", "accepted_other") == "accepted_other" and code("raw_code")
+                    and word("accepted") and 2 <= len(field("accepted")) <= 8)
+        if kind == "retype":
+            return code("abandoned_code") and code("final_code") and word("final_text")
+        if kind == "trim_commit":
+            return (0 < len(field("original_code")) <= 560 and bool(field("original_text"))
+                    and word("kept_text") and ev.get("edge", "first") in ("first", "last"))
+        if kind == "multi_retype":
+            return (isinstance(ev.get("drafts"), list) and bool(ev["drafts"])
+                    and bool(field("final_code")) and bool(field("final_text")))
+        if kind in ("explicit", "delete_entry", "tombstone"):
+            if not 0 < len(field("text")) <= 120 or re.search(r"[\t\r\n]", ev["text"]):
+                return False
+            if kind == "explicit":
+                op = field("op").lower()
+                return ((op == "pin" and code("code"))
+                        or (op in ("block", "delete") and (not ev.get("code") or code("code"))))
+            return True
+        return False
+
     def ingest_events(self, events: List[Dict[str, Any]], device_id: str = "") -> Dict[str, Any]:
         """
         批量处理客户端上报的打字学习事件，执行服务端二次隐私兜底过滤。
@@ -253,34 +331,45 @@ class ContinuousLearningStore:
         if not isinstance(events, list):
             raise ValueError("events 必须为数组")
 
-        custom_terms = self._custom_sensitive_terms()
+        custom_terms = self.custom_sensitive_terms()
         accepted = 0
         dropped_sensitive = 0
         dropped_invalid = 0
         now = time.time()
+        valid = []
+        for ev in events:
+            if not isinstance(ev, dict):
+                dropped_invalid += 1
+                continue
+            if privacy_redactor.is_event_sensitive(ev, custom_terms=custom_terms)[0]:
+                dropped_sensitive += 1
+                continue
+            ev_type = str(ev.get("type", "") or "").strip().lower()
+            if not self._valid_event(ev, ev_type):
+                dropped_invalid += 1
+                continue
+            try:
+                receipt = self._receipt(ev)
+                ev_ts = float(ev.get("ts") or now)
+            except (TypeError, ValueError, OverflowError):
+                dropped_invalid += 1
+                continue
+            if not math.isfinite(ev_ts) or ev_ts <= 0 or abs(ev_ts - now) > 86400 * 365:
+                ev_ts = now
+            valid.append((receipt, ev_type, ev_ts, ev))
 
         with self._lock:
+            seen = transform_log.known_receipts(
+                self.data_dir, self._state["event_receipts"], [key for key, *_ in valid if key],
+            )
+            acked = {}
+            new_receipts = []
+            devices = set()
             mutated = self._expire_tombstones_locked(now)
-            for ev in events:
-                if not isinstance(ev, dict):
-                    dropped_invalid += 1
+            for receipt, ev_type, ev_ts, ev in valid:
+                if receipt in seen:
+                    acked.setdefault(receipt, ev["event_id"])
                     continue
-
-                # Defense-in-depth: server-side privacy redaction gate
-                flagged, _reason = privacy_redactor.is_event_sensitive(ev, custom_terms=custom_terms)
-                if flagged:
-                    dropped_sensitive += 1
-                    continue
-
-                ev_type = str(ev.get("type", "") or "").strip().lower()
-                try:
-                    ev_ts = float(ev.get("ts") or now)
-                except (TypeError, ValueError, OverflowError):
-                    dropped_invalid += 1
-                    continue
-                if not math.isfinite(ev_ts) or ev_ts <= 0 or abs(ev_ts - now) > 86400 * 365:
-                    ev_ts = now
-
                 if ev_type == "commit":
                     changed = self._process_commit_locked(ev, ev_ts)
                 elif ev_type == "retype":
@@ -292,27 +381,37 @@ class ContinuousLearningStore:
                 elif ev_type == "multi_retype":
                     changed = self._process_multi_retype_locked(ev, ev_ts)
                 elif ev_type in ("delete_entry", "tombstone"):
-                    text = ev.get("text")
-                    if not isinstance(text, str) or not 0 < len(text.strip()) <= 120 or re.search(r"[\t\r\n]", text):
-                        dropped_invalid += 1
-                        continue
                     deleted_at = min(ev_ts, now)
                     changed = deleted_at > now - LEARNING_TOMBSTONE_TTL and self.block_item(
-                        code="", text=text, now=deleted_at, save=False, device_id=device_id,
+                        code="", text=ev["text"], now=deleted_at, save=False, device_id=device_id,
                     )
-                elif ev_type == "explicit":
-                    changed = self._process_explicit_locked(ev, ev_ts)
                 else:
+                    changed = self._process_explicit_locked(ev, ev_ts)
+
+                # A well-formed but blocked or low-confidence signal is a
+                # completed no-op (False). Malformed drafts/edges return None.
+                if changed is None:
                     dropped_invalid += 1
                     continue
-
+                if receipt:
+                    seen.add(receipt)
+                    new_receipts.append(receipt)
+                    acked[receipt] = ev["event_id"]
                 accepted += 1
+                device = device_id or ev.get("device")
+                if isinstance(device, str) and 0 < len(device) <= 128 and device.isprintable():
+                    devices.add(device)
                 if changed:
                     mutated = True
 
             if mutated:
                 self._prune_locked(now)
                 self._bump_version_locked(now)
+            if new_receipts:
+                self._state["event_receipts"] = new_receipts
+            for device in devices:
+                self._state["devices"][device] = int(now)
+            if mutated or new_receipts or devices:
                 self._save_locked()
 
             return {
@@ -321,7 +420,8 @@ class ContinuousLearningStore:
                 "dropped_sensitive": dropped_sensitive,
                 "dropped_invalid": dropped_invalid,
                 "supports_delete_entry": True,
-                "bundle_version": int(self._state.get("version", 0)),
+                "bundle_version": self._bundle_version_locked(),
+                "acked_ids": list(acked.values()),
             }
 
     def _process_commit_locked(self, ev: Dict[str, Any], now: float) -> bool:
@@ -330,7 +430,7 @@ class ContinuousLearningStore:
         prev_text = str(ev.get("prev_text", "") or "").strip()
         try:
             rank = max(1, int(ev.get("rank", 1)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             rank = 1
 
         changed = False
@@ -404,13 +504,16 @@ class ContinuousLearningStore:
 
         return changed
 
-    def _process_code_drafts_locked(self, ev: Dict[str, Any], now: float) -> bool:
+    def _process_code_drafts_locked(self, ev: Dict[str, Any], now: float) -> Optional[bool]:
         syllables = re.split(r"[ '\u2019]+", str(ev.get("final_code") or "").strip().lower())
         final = "".join(syllables)
         text = str(ev.get("final_text") or "")
         drafts = ev.get("drafts")
         if (not isinstance(drafts, list) or not 1 <= len(drafts) <= 8 or len(final) > 128
-                or len(syllables) != len(text) or not re.fullmatch(r"[a-z]+", final)):
+                or len(syllables) != len(text) or not re.fullmatch(r"[a-z]+", final)
+                or not any(isinstance(d, str) and re.fullmatch(r"[a-z]{3,128}", d) for d in drafts)):
+            return None
+        if self._is_blocked_locked(final, text):
             return False
         changed = False
         learned = set()
@@ -497,9 +600,7 @@ class ContinuousLearningStore:
     def _process_ai_fix_locked(self, ev: Dict[str, Any], now: float) -> bool:
         raw_code = str(ev.get("raw_code", "") or "").strip().lower().replace(" ", "")
         accepted = str(ev.get("accepted", "") or "").strip()
-        if not (raw_code and accepted and _VALID_CODE_RE.match(raw_code) and 2 <= len(accepted) <= 8):
-            return False
-        if not _CJK_OR_WORD_RE.match(accepted) or self._is_blocked_locked(raw_code, accepted):
+        if self._is_blocked_locked(raw_code, accepted):
             return False
 
         tkey = f"{raw_code}\t{accepted}"
@@ -522,29 +623,27 @@ class ContinuousLearningStore:
             }
         return True
 
-    def _process_trim_commit_locked(self, ev: Dict[str, Any], now: float) -> bool:
+    def _process_trim_commit_locked(self, ev: Dict[str, Any], now: float) -> Optional[bool]:
         """
         处理「以词定字」信号（例如输入 ciyu 选「词语」后立刻 Backspace 删「语」留「词」→ 提权 ci -> 词）。
         """
         orig_code = str(ev.get("original_code", "") or "").strip().lower()
         orig_text = str(ev.get("original_text", "") or "").strip()
         kept_text = str(ev.get("kept_text", "") or "").strip()
-        if not (orig_code and orig_text and kept_text):
-            return False
         edge = ev.get("edge", "first")
-        if len(kept_text) >= len(orig_text) or edge not in ("first", "last"):
-            return False
+        if len(kept_text) >= len(orig_text):
+            return None
         if not (orig_text.endswith(kept_text) if edge == "last" else orig_text.startswith(kept_text)):
-            return False
-        if not _CJK_OR_WORD_RE.match(kept_text):
-            return False
+            return None
 
         syllables = _aligned_syllables(orig_code, len(orig_text))
-        if not syllables or self._is_blocked_locked(compact_pinyin(orig_code), orig_text):
+        if not syllables:
+            return None
+        if self._is_blocked_locked(compact_pinyin(orig_code), orig_text):
             return False
         kept_code = "".join(syllables[-len(kept_text):] if edge == "last" else syllables[:len(kept_text)])
         if not kept_code or not _VALID_CODE_RE.match(kept_code):
-            return False
+            return None
         if self._is_blocked_locked(kept_code, kept_text):
             return False
 
@@ -580,15 +679,15 @@ class ContinuousLearningStore:
             )
         return True
 
-    def _process_multi_retype_locked(self, ev: Dict[str, Any], now: float) -> bool:
+    def _process_multi_retype_locked(self, ev: Dict[str, Any], now: float) -> Optional[bool]:
         drafts = ev.get("drafts")
         if isinstance(drafts, list) and drafts and isinstance(drafts[0], str):
             return self._process_code_drafts_locked(ev, now)
         if not isinstance(drafts, list) or not 2 <= len(drafts) <= _MAX_DRAFTS:
-            return False
+            return None
         final = self._aligned_draft(ev.get("final_text"), ev.get("final_code"))
         if not final:
-            return False
+            return None
         final_text, final_syllables = final
         if self._is_blocked_locked("".join(final_syllables), final_text):
             return False
@@ -600,7 +699,7 @@ class ContinuousLearningStore:
                 if aligned:
                     aligned_drafts.append(aligned)
         if len(aligned_drafts) < 2:
-            return False
+            return None
 
         corrected_spans = set()
         typo_pairs = set()
@@ -689,7 +788,7 @@ class ContinuousLearningStore:
         if (not t or len(t) > 120 or re.search(r"[\t\r\n]", t)
                 or (c and not _VALID_CODE_RE.fullmatch(c))
                 or privacy_redactor.is_event_sensitive(
-                    {"code": c, "text": t}, custom_terms=self._custom_sensitive_terms(),
+                    {"code": c, "text": t}, custom_terms=self.custom_sensitive_terms(),
                 )[0]):
             return False
 
@@ -710,7 +809,8 @@ class ContinuousLearningStore:
                 store = self._state[store_name]
                 to_del = [
                     k for k, v in store.items()
-                    if v.get("text") == t and (not c or c in (v.get("code"), v.get("wrong_code"), v.get("right_code")))
+                    if v.get("text") == t and v.get("source") != "user"
+                    and (not c or c in (v.get("code"), v.get("wrong_code"), v.get("right_code")))
                 ]
                 for k in to_del:
                     store.pop(k, None)
@@ -760,39 +860,84 @@ class ContinuousLearningStore:
             )
             self._state["typos"] = dict(ordered[:_MAX_TYPOS])
 
-    def _expire_tombstones_locked(self, now: float) -> bool:
-        cutoff = now - LEARNING_TOMBSTONE_TTL
-        blocked = self._state["blocked"]
-        expired = [key for key, item in blocked.items() if item.get("deleted_at", 0) <= cutoff]
-        if not expired:
+    def _remove_blocks_locked(self, keys: List[str]) -> bool:
+        if not keys:
             return False
-        for key in expired:
+        blocked = self._state["blocked"]
+        for key in keys:
             del blocked[key]
         self._state["tombstones"] = [item for item in self._state["tombstones"] if item["id"] in blocked]
+        if self._on_lexicon_unblock:
+            remaining = {key.rpartition("\t")[2]: {} for key in keys}
+            for key, item in blocked.items():
+                code, _, text = key.rpartition("\t")
+                if text in remaining:
+                    remaining[text][code] = item["deleted_at"] + LEARNING_TOMBSTONE_TTL
+            for term, guards in remaining.items():
+                self._on_lexicon_unblock(term, guards)
         return True
 
-    def _build_rime_user_dict_yaml_locked(self, now: float) -> str:
+    def _expire_tombstones_locked(self, now: float) -> bool:
+        cutoff = now - LEARNING_TOMBSTONE_TTL
+        return self._remove_blocks_locked([
+            key for key, item in self._state["blocked"].items() if item.get("deleted_at", 0) <= cutoff
+        ])
+
+    def unblock_item(self, code: str, text: str) -> bool:
+        if not isinstance(code, str) or not isinstance(text, str) or re.search(r"[\t\r\n]", text):
+            raise ValueError("无效的 code 或 text")
+        code, text = code.strip().lower().replace(" ", ""), text.strip()
+        if not 0 < len(text) <= 120 or (code and not _VALID_CODE_RE.fullmatch(code)):
+            raise ValueError("无效的 code 或 text")
+        key = f"{code}\t{text}" if code else text
+        with self._lock:
+            if key not in self._state["blocked"]:
+                return False
+            self._remove_blocks_locked([key])
+            self._bump_version_locked(time.time())
+            self._save_locked()
+            return True
+
+    def overview(self) -> Dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            if self._expire_tombstones_locked(now):
+                self._bump_version_locked(now)
+                self._save_locked()
+            items = []
+            for bucket, kind in (("unigrams", "word"), ("bigrams", "context"), ("typos", "typo")):
+                for entry in self._state[bucket].values():
+                    text = entry.get("text") or entry["next"]
+                    code = entry.get("code") or entry.get("wrong_code", "")
+                    if self._is_blocked_locked(code, text):
+                        continue
+                    row = {
+                        "kind": kind, "code": code, "text": text, "count": entry["count"],
+                        "score": round(_decay(entry["score"], entry["last_ts"], now), 4),
+                        "last_ts": int(entry["last_ts"]), "source": entry.get("source", "commit_learned"),
+                    }
+                    if kind == "context":
+                        row["previous"] = entry["prev"]
+                    items.append(row)
+            for key, block in self._state["blocked"].items():
+                code, _, text = key.rpartition("\t")
+                items.append({"kind": "blocked", "code": code, "text": text, "last_ts": block["deleted_at"],
+                              "expires_at": block["deleted_at"] + LEARNING_TOMBSTONE_TTL})
+            devices = [{"id": key, "last_ts": ts} for key, ts in self._state["devices"].items()]
+            items.sort(key=lambda row: -row["last_ts"])
+            devices.sort(key=lambda row: -row["last_ts"])
+            return {"items": items, "devices": devices}
+
+    def _build_rime_user_dict_yaml_locked(self, now: float, version: int, existing_yaml: str) -> str:
         # Start from lexicon_sync export if provided, then merge learned unigrams & typo shortcuts
         base_lines: Dict[Tuple[str, str], int] = {}
-        if self._lexicon_exporter:
-            try:
-                _, existing_yaml = self._lexicon_exporter()
-                in_body = False
-                for line in existing_yaml.splitlines():
-                    if line.strip() == "...":
-                        in_body = True
-                        continue
-                    if not in_body or not line.strip() or line.startswith("#"):
-                        continue
-                    parts = line.split("\t")
-                    if len(parts) >= 2:
-                        term = parts[0].strip()
-                        py = parts[1].strip()
-                        wt = int(parts[2].strip()) if len(parts) >= 3 and parts[2].strip().isdigit() else 100
-                        if term and py:
-                            base_lines[(term, py)] = max(base_lines.get((term, py), 0), wt)
-            except Exception:
-                pass
+        for line in existing_yaml.partition("\n...\n")[2].splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and not line.startswith("#"):
+                term, py = parts[0].strip(), parts[1].strip()
+                wt = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 100
+                if term and py:
+                    base_lines[(term, py)] = max(base_lines.get((term, py), 0), wt)
 
         # Add high-confidence unigram boosts
         for item in self._state["unigrams"].values():
@@ -817,7 +962,7 @@ class ContinuousLearningStore:
             "# encoding: utf-8",
             "---",
             "name: typeflow_user",
-            f'version: "v{int(self._state.get("version", 0))}"',
+            f'version: "v{version}"',
             "sort: by_weight",
             "...",
         ]
@@ -873,14 +1018,15 @@ class ContinuousLearningStore:
             if self._expire_tombstones_locked(now):
                 self._bump_version_locked(now)
                 self._save_locked()
-            ver = int(self._state.get("version", 0))
-            if since > 0 and ver <= since:
+            if since > 0 and since == self._bundle_version_locked():
                 return {
                     "not_modified": True,
-                    "version": ver,
+                    "version": since,
                     "updated_at": int(self._state.get("updated_at", 0)),
                 }
 
+            lex_ver, existing_yaml = self._lexicon_exporter() if self._lexicon_exporter else (0, "")
+            ver = self._bundle_version_locked(lex_ver)
             # Build context_bigrams: prev -> [[next, score], ...]
             grouped_bigrams: Dict[str, List[Tuple[str, float]]] = {}
             for bitem in self._state["bigrams"].values():
@@ -899,6 +1045,8 @@ class ContinuousLearningStore:
             # Build unigram_boost: code -> [[text, score], ...]
             grouped_unigrams: Dict[str, List[Tuple[str, float]]] = {}
             for uitem in self._state["unigrams"].values():
+                if self._is_blocked_locked(uitem["code"], uitem["text"]):
+                    continue
                 score = _decay(float(uitem.get("score", 0.0)), float(uitem.get("last_ts", now)), now)
                 if int(uitem.get("non_top1_count", 0)) >= 2 or score >= 2.5 or uitem.get("source") == "user":
                     grouped_unigrams.setdefault(uitem["code"], []).append((uitem["text"], round(score, 3)))
@@ -914,7 +1062,7 @@ class ContinuousLearningStore:
                 "not_modified": False,
                 "version": ver,
                 "updated_at": int(self._state.get("updated_at", 0)),
-                "rime_user_dict_yaml": self._build_rime_user_dict_yaml_locked(now),
+                "rime_user_dict_yaml": self._build_rime_user_dict_yaml_locked(now, ver, existing_yaml),
                 "rime_typo_custom_yaml": self._build_rime_typo_custom_yaml_locked(),
                 "context_bigrams": context_bigrams,
                 "unigram_boost": unigram_boost,

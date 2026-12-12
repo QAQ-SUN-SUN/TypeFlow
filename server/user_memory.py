@@ -8,6 +8,7 @@ Uses explicit UTF-8, threading.Lock, and atomic os.replace for Windows/macOS/Lin
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import re
 import shutil
@@ -122,12 +123,15 @@ class UserMemoryStore:
         pinyin_completer: Optional[Callable[[str], str]] = None,
         on_auto_sync: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_pinned_sync: Optional[Callable[[Dict[str, Any]], None]] = None,
+        blocked_terms: Optional[Callable[[], set[str]]] = None,
     ) -> None:
         self._data_dir = Path(data_dir)
         self._config_getter = config_getter
         self._pinyin_completer = pinyin_completer
         self._on_auto_sync = on_auto_sync
         self._on_pinned_sync = on_pinned_sync
+        self._blocked_terms = blocked_terms or set
+        self._pending_receipts: List[str] = []
         self._lock = threading.Lock()
         self._data: Dict[str, List[Dict[str, Any]]] = {"pinned": [], "learned": []}
         self._load_locked()
@@ -158,6 +162,7 @@ class UserMemoryStore:
         }
 
     def _load_locked(self) -> None:
+        self._pending_receipts = []
         path = self.memory_path
         if not path.exists():
             self._data = {"pinned": [], "learned": []}
@@ -175,6 +180,7 @@ class UserMemoryStore:
                 "pinned": [item for item in loaded.get("pinned", []) if isinstance(item, dict)],
                 "learned": [item for item in loaded.get("learned", []) if isinstance(item, dict)],
             }
+            self._pending_receipts = loaded.get("feedback_receipts", [])
         except Exception as e:
             sys.stderr.write(f"[TypeFlowHost] Warning: corrupted user_memory.json, backing up to .bak: {e}\n")
             try:
@@ -186,10 +192,13 @@ class UserMemoryStore:
 
     def _save_locked(self) -> None:
         try:
-            content = json.dumps(self._data, ensure_ascii=False, indent=2) + "\n"
+            payload = {**self._data, "feedback_receipts": self._pending_receipts}
+            content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
             transform_log.atomic_write_text(self.memory_path, content)
         except OSError as e:
             sys.stderr.write(f"[TypeFlowHost] Warning: failed to save user_memory.json: {e}\n")
+            self._load_locked()
+            raise
 
     def get_all(self) -> Dict[str, List[Dict[str, Any]]]:
         with self._lock:
@@ -349,7 +358,16 @@ class UserMemoryStore:
         updated: List[Dict[str, Any]] = []
 
         with self._lock:
+            request_id = str(feedback.get("request_id") or "").strip()
+            if request_id:
+                receipt = "f:" + hashlib.sha256(request_id.encode("utf-8")).hexdigest()
+                if transform_log.known_receipts(self._data_dir, self._pending_receipts, [receipt]):
+                    return []
+                self._pending_receipts = [receipt]
+            blocked = self._blocked_terms()
             for wrong_seg, acc_seg, coarse_py in diffs:
+                if acc_seg in blocked or wrong_seg in blocked:
+                    continue
                 matched_item = None
                 for item in self._data["learned"]:
                     if item.get("term") == acc_seg and item.get("wrong") == wrong_seg:
@@ -398,6 +416,7 @@ class UserMemoryStore:
 
         limit = min(8, max(1, int(k if k is not None else cfg["max_inject_items"])))
         min_hits = int(cfg["min_hits_to_inject"])
+        blocked = self._blocked_terms()
         scored: List[Tuple[Tuple[int, int, int, int], Dict[str, Any]]] = []
 
         with self._lock:
@@ -405,6 +424,8 @@ class UserMemoryStore:
             learned_copy = list(self._data["learned"])
 
         def score_entry(entry: Dict[str, Any], is_pinned: bool) -> Optional[Tuple[int, int, int, int]]:
+            if entry.get("term") in blocked or entry.get("wrong") in blocked:
+                return None
             py = normalize_pinyin(str(entry.get("pinyin", "")))
             if not py:
                 return None
