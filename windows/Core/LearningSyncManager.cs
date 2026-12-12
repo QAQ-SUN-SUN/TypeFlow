@@ -17,6 +17,22 @@ internal sealed class LearningSyncManager
     private CancellationTokenSource uploads = new();
     private TypeFlowConfig? settings;
     private string destination = "";
+    private string? cachedEntries;
+    internal event Action? EntriesChanged;
+    internal string? CachedEntries(TypeFlowConfig config)
+    {
+        lock (gate) return Destination(config) == destination ? cachedEntries : null;
+    }
+
+    internal static string? ReadEntries(string root, string host)
+    {
+        try
+        {
+            if (File.ReadAllText(Path.Combine(root, "learning_host")) != host) return null;
+            return File.ReadAllText(Path.Combine(root, "lexicon_entries.json"));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+    }
     private DateTime _retryAfter;
     private volatile LocalCandidateReranker? ranker;
     internal LocalCandidateReranker Ranker => ranker ??= new LocalCandidateReranker(
@@ -59,11 +75,11 @@ internal sealed class LearningSyncManager
     private void SettingsChanged()
     {
         var c = ConfigStore.Shared.Config.Clone();
-        bool redeploy = false;
+        bool redeploy = false, switched;
         lock (gate)
         {
             var host = Destination(c);
-            var switched = destination != host;
+            switched = destination != host;
             var policyChanged = settings?.NoLearningApps != c.NoLearningApps || settings?.NoLearningTerms != c.NoLearningTerms;
             if (!switched && !policyChanged && settings?.EnableLearningUpload == c.EnableLearningUpload &&
                 settings.EnableAiFeedback == c.EnableAiFeedback) return;
@@ -73,6 +89,7 @@ internal sealed class LearningSyncManager
             if (switched)
             {
                 var marker = Path.Combine(Root, "learning_host");
+                cachedEntries = ReadEntries(Root, host);
                 var firstRun = !File.Exists(marker);
                 var cache = Path.Combine(Root, "learning", host, "learning_cache.json");
                 var old = Path.Combine(Root, "learning_cache.json");
@@ -95,6 +112,7 @@ internal sealed class LearningSyncManager
             else queue.Filter(c);
             Ranker.Settle(queue.Ids, new HashSet<string>(), 0);
         }
+        if (switched) EntriesChanged?.Invoke();
         if (redeploy) RimeEngine.Shared.Redeploy(whenIdle: false);
     }
 
@@ -193,7 +211,7 @@ internal sealed class LearningSyncManager
             var entriesPath = Path.Combine(Root, "lexicon_entries.json");
             if (!File.Exists(entriesPath) || File.ReadAllText(entriesPath) != entries) since = 0;
             var data = await host.Bundle(c, since);
-            bool changed;
+            bool changed, entriesChanged;
             lock (gate)
             {
                 if (token.IsCancellationRequested || Destination(c) != destination || !LearningPolicy.SameHost(c, ConfigStore.Shared.Config) ||
@@ -209,7 +227,10 @@ internal sealed class LearningSyncManager
                 changed = UpdateDictionary("typeflow_user.dict.yaml", Ranker.LearnedYaml);
                 changed |= UpdateDictionary("typeflow_typo.custom.yaml", Ranker.TypoYaml);
                 AtomicWrite(entriesPath, Encoding.UTF8.GetBytes(entries));
+                entriesChanged = cachedEntries != entries;
+                cachedEntries = entries;
             }
+            if (entriesChanged) EntriesChanged?.Invoke();
             if (changed && c.EnableLocalRime) RimeEngine.Shared.Redeploy(whenIdle: true);
         }
         finally { _sync.Release(); }

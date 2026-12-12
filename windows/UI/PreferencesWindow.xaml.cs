@@ -24,6 +24,8 @@ public partial class PreferencesWindow : Window
         RimeEngine.Shared.Changed += RefreshRime;
         InitControls();
         LoadFromStore();
+        LearningSyncManager.Shared.EntriesChanged += RefreshTerms;
+        ShowCachedTerms();
     }
 
     protected override void OnClosed(EventArgs e)
@@ -32,6 +34,7 @@ public partial class PreferencesWindow : Window
         _latencyDiagnosis?.Cancel();
         _playRequest?.Cancel();
         RimeEngine.Shared.Changed -= RefreshRime;
+        LearningSyncManager.Shared.EntriesChanged -= RefreshTerms;
         base.OnClosed(e);
     }
 
@@ -272,6 +275,24 @@ public partial class PreferencesWindow : Window
         RefreshRime();
     }
 
+    private void RefreshTerms() => Dispatcher.InvokeAsync(ShowCachedTerms);
+
+    private void ShowCachedTerms()
+    {
+        var entries = LearningSyncManager.Shared.CachedEntries(ConfigStore.Shared.Config);
+        TermsList.ItemsSource = null;
+        if (entries == null) return;
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(entries);
+            TermsList.ItemsSource = Rows(doc.RootElement, "entries", "同步").ToList();
+        }
+        catch (Exception ex) when (ex is System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            LearningStatus.Text = "无法读取个人词库缓存，请点击「立即同步」。";
+        }
+    }
+
     private sealed record LearningRow(string Id, string Term, string Pinyin, string Source)
     {
         public override string ToString() => $"[{Source}]  {Term}   {Pinyin}";
@@ -284,7 +305,7 @@ public partial class PreferencesWindow : Window
             string Field(string name) => entry.TryGetProperty(name, out var value) ? value.ToString() : "";
             var source = Field("source") switch
             {
-                "pinned" => "置顶", "learned" or "auto_learned" or "ai_learned" => "自动学习",
+                "pinned" => "置顶", "learned" or "auto_learned" or "ai_learned" or "commit_learned" or "retype_learned" or "trim_learned" => "自动学习",
                 "frequent" => "常用", _ => fallback
             };
             yield return new LearningRow(Field("id"), Field("term"), Field("pinyin"), source);
@@ -318,10 +339,9 @@ public partial class PreferencesWindow : Window
                     break;
             }
             await LearningSyncManager.Shared.SyncAsync(cfg);
-            var entries = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(await host.Entries(cfg));
             var memories = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(await host.Memory(cfg));
             if (!LearningPolicy.SameHost(cfg, ConfigStore.Shared.Config)) return;
-            TermsList.ItemsSource = Rows(entries, "entries", "同步").ToList();
+            ShowCachedTerms();
             MemoryList.ItemsSource = Rows(memories, "pinned", "置顶").Concat(Rows(memories, "learned", "自动学习")).ToList();
             LearningStatus.Text = $"已同步 {DateTime.Now:T}";
         }
