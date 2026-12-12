@@ -23,6 +23,22 @@ internal static class LearningCenterTests
             LearningItem.Parse(data, "learned").Single() is not { Id: "m", Count: 2, Detail: "哈吉米 → 哈基米" } ||
             LearningItem.Parse(data, "pinned").Single().Label != "手动置顶")
             throw new Exception("Learning center display or operation scope mismatch");
-        Console.WriteLine("Learning center records and action scopes passed.");
+        Exception? error = null;
+        var sta = new Thread(() =>
+        {
+            try
+            {
+                // Instantiate the compiled WPF resources without showing a window or contacting a host.
+                var window = new TypeFlow.UI.LearningCenterWindow();
+                if (window.Category.Items.Count != 7) throw new Exception("Missing learning center categories");
+                window.Close();
+            }
+            catch (Exception ex) { error = ex; }
+        });
+        sta.SetApartmentState(ApartmentState.STA);
+        sta.Start();
+        sta.Join();
+        if (error != null) throw new Exception("Failed to load the learning center", error);
+        Console.WriteLine("Learning center UI, records and action scopes passed.");
     }
 }

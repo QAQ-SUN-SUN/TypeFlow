@@ -1,7 +1,7 @@
 <Window x:Class="TypeFlow.UI.LearningCenterWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Title="个人学习中心 · TypeFlow" Icon="/Assets/TypeFlow.ico"
+    Title="个人学习中心 · TypeFlow" Icon="/TypeFlow;component/Assets/TypeFlow.ico"
     Background="#F8F9FD" Foreground="#20233D" WindowStartupLocation="CenterOwner"
     Width="880" Height="600" MinWidth="640" MinHeight="430"
     FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="13" UseLayoutRounding="True">
