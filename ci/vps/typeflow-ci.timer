@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll TypeFlow main every ten minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/10:00 UTC
+Persistent=true
+RandomizedDelaySec=45s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
