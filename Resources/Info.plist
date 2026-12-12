@@ -14,6 +14,8 @@
     <string>TypeFlow</string>
     <key>CFBundleDisplayName</key>
     <string>TypeFlow</string>
+    <key>CFBundleIconFile</key>
+    <string>TypeFlow.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -33,8 +35,10 @@
         <string>Latn</string>
         <string>Hans</string>
     </array>
+    <key>TISIconIsTemplate</key>
+    <true/>
     <key>tsInputMethodIconFileKey</key>
-    <string>TypeFlowTemplate.pdf</string>
+    <string>TypeFlowInputTemplate.tiff</string>
     <key>TISInputSourceID</key>
     <string>com.local.inputmethod.TypeFlow</string>
     <key>TISIntendedLanguage</key>

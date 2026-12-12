@@ -27,6 +27,21 @@ def request(publish=False):
 
 
 class OfflineTest(unittest.TestCase):
+    def test_mac_input_switcher_icons(self):
+        root = Path(__file__).resolve().parents[1]
+        resources = root / "Resources"
+        info = plistlib.loads((resources / "Info.plist").read_bytes())
+        build = (root / "scripts/build_and_install.sh").read_text()
+        self.assertIs(info["TISIconIsTemplate"], True)
+        template = info["tsInputMethodIconFileKey"]
+        self.assertTrue(template.endswith("Template.tiff"))
+        tiff = (resources / template).read_bytes()
+        self.assertIn(tiff[:4], (b"II*\0", b"MM\0*"))
+        app_icon = info["CFBundleIconFile"]
+        self.assertEqual((resources / app_icon).read_bytes()[:4], b"icns")
+        for name in (template, app_icon):
+            self.assertIn("Resources/" + name, build)
+
     def test_desktop_development_versions_match(self):
         root = Path(__file__).resolve().parents[1]
         mac = plistlib.loads((root / "Resources/Info.plist").read_bytes())["CFBundleShortVersionString"]

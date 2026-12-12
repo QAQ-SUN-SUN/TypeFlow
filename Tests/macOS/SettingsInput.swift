@@ -29,6 +29,22 @@ func inputSource() -> NSRunningApplication? {
     return processes.first
 }
 
+func verifySwitcherIcon() {
+    let filter = [kTISPropertyInputSourceID as String: identifier] as CFDictionary
+    let sources = TISCreateInputSourceList(filter, false).takeRetainedValue() as! [TISInputSource]
+    guard let source = sources.first,
+          let raw = TISGetInputSourceProperty(source, kTISPropertyIconImageURL),
+          let bundle = Bundle(url: installed),
+          let name = bundle.object(forInfoDictionaryKey: "tsInputMethodIconFileKey") as? String,
+          let expected = bundle.resourceURL?.appendingPathComponent(name),
+          (Unmanaged<CFURL>.fromOpaque(raw).takeUnretainedValue() as URL).standardizedFileURL.path == expected.standardizedFileURL.path,
+          bundle.object(forInfoDictionaryKey: "TISIconIsTemplate") as? Bool == true,
+          let image = bundle.image(forResource: name), image.isTemplate, image.isValid,
+          image.size == NSSize(width: 16, height: 16),
+          Set(image.representations.map(\.pixelsWide)).isSuperset(of: [16, 32])
+    else { fail("系统输入源图标路径、模板标记或分辨率异常") }
+}
+
 func verifySettings(owner: pid_t, deadline: TimeInterval) {
     guard let source = inputSource(), source.processIdentifier == owner, source.isActive else {
         if ProcessInfo.processInfo.systemUptime >= deadline { fail("设置窗口没有回到原输入法进程") }
@@ -51,6 +67,7 @@ func send(_ index: Int) {
     }
     if index == keys.count {
         guard text.string == "你好", !text.hasMarkedText() else { fail("nihao + 空格未上屏「你好」") }
+        verifySwitcherIcon()
         guard let source = inputSource(), NSWorkspace.shared.open(launcher) else { fail("请先安装并构建 TypeFlow") }
         verifySettings(owner: source.processIdentifier, deadline: ProcessInfo.processInfo.systemUptime + 10)
         return
