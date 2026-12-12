@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-SERVER_VERSION = "0.6.0"
+SERVER_VERSION = "0.7.0"
 DEFAULT_REPO = "QAQ-SUN-SUN/TypeFlow"
 DEFAULT_CHANNEL = "stable"
 DEFAULT_CACHE_TTL_SECONDS = 600
@@ -413,6 +413,10 @@ class UpdateManager:
 
         platforms_map = manifest.get("platforms") if isinstance(manifest.get("platforms"), dict) else {}
         platform_info = platforms_map.get(norm_platform) if isinstance(platforms_map.get(norm_platform), dict) else {}
+        # A release can ship on only a subset of platforms. A TSF-only asset
+        # cannot replace the Windows app. Server updates track the source tree.
+        if norm_platform != "server" and not platform_info.get("download_url"):
+            has_update = mandatory = False
 
         # 若主机配置了 github_token（私有仓库），将客户端下载地址改写为主机代理接口 /v1/updates/download/{asset_id}
         raw_assets = platform_info.get("assets", {})

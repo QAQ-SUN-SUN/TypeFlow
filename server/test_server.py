@@ -890,6 +890,11 @@ class TypeFlowServerTests(unittest.TestCase):
                 config={"updates": {"github_token": "ghp_test_token"}},
                 http_get_json=lambda url, h, t: fake_release,
             )
+            for platform in ("macos", "ios"):
+                missing = state.updater.check_update(platform, current_version="0.0.1")
+                self.assertFalse(missing["has_update"])
+                self.assertFalse(missing["mandatory"])
+                self.assertFalse(missing["download_url"])
             import io
             state.updater.open_asset_download = lambda aid: (io.BytesIO(b"binary-exe-payload"), 18, "application/octet-stream")
 
