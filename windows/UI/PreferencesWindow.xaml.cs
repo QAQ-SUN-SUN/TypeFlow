@@ -150,15 +150,15 @@ public partial class PreferencesWindow : Window
 
     private async void SaveAndSyncBtn_Click(object sender, RoutedEventArgs e)
     {
-        var url = HostUrlBox.Text.Trim();
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
-            (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp) ||
-            string.IsNullOrWhiteSpace(uri.Host))
+        var uri = HostClient.ParseBaseUrl(HostUrlBox.Text);
+        if (uri == null)
         {
-            SyncStatusText.Text = "请输入完整的 http:// 或 https:// 主机地址。";
+            SyncStatusText.Text = "请填写主机基础地址（如 https://ime.example.com），不要包含账号、查询参数或片段。";
             HostUrlBox.Focus();
             return;
         }
+        var url = uri.OriginalString.TrimEnd('/');
+        HostUrlBox.Text = url;
         var token = AccessTokenBox.Password.Trim();
         ConfigStore.Shared.Update(cfg =>
         {

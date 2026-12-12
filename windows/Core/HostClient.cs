@@ -48,6 +48,7 @@ public sealed partial class HostClient
         var handler = new SocketsHttpHandler
         {
             UseProxy = false,
+            AllowAutoRedirect = false,
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
             ConnectTimeout = TimeSpan.FromSeconds(8)
         };
@@ -57,20 +58,25 @@ public sealed partial class HostClient
         };
     }
 
-    private static string NormalizeBaseUrl(string raw)
+    internal static Uri? ParseBaseUrl(string? raw)
     {
-        var trimmed = (raw ?? "").Trim().TrimEnd('/');
-        if (string.IsNullOrEmpty(trimmed))
+        var value = raw?.Trim();
+        if (string.IsNullOrEmpty(value) || value.Contains('\\')) return null;
+        if (!value.Contains("://"))
         {
-            throw new HostClientException("请先在设置中填写 TypeFlow 主机地址（如 http://192.168.1.10:8765）");
+            if (value.Contains(":/") || value.StartsWith('/')) return null;
+            value = "https://" + value;
         }
-        if (!trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
-            !trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-        {
-            trimmed = "http://" + trimmed;
-        }
-        return trimmed;
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) ||
+            uri.Scheme is not ("https" or "http") || uri.Host.Length == 0 ||
+            uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0)
+            return null;
+        return uri;
     }
+
+    private static string NormalizeBaseUrl(string raw) =>
+        ParseBaseUrl(raw)?.AbsoluteUri.TrimEnd('/') ??
+        throw new HostClientException("请填写有效的 TypeFlow 主机地址（如 https://ime.example.com）");
 
     private static void ApplyAuth(HttpRequestMessage req, string token)
     {
