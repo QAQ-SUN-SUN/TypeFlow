@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 @testable import TypeFlow
 
 final class OfflineTests: XCTestCase {
@@ -20,18 +21,26 @@ final class OfflineTests: XCTestCase {
     }
 
     @MainActor
-    func testOfflineFlushRetriesUntilAcknowledged() async {
+    func testOfflineFlushRetriesUntilAcknowledged() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [OfflineProtocol.self]
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
         var settings = TypeFlowConfig.default
-        settings.enableAutoLexiconSync = true
+        settings.enableLearningUpload = true
+        settings.enableAutoLexiconSync = false
+        settings.enableLocalLearning = false
         settings.hostServerURL = "https://offline.invalid"
-        let client = HostSyncClient(session: session)
-        client.enqueueLearningEvent(["type": "commit", "text": "词"])
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let storage = LearningQueueStorage(file: path, key: SymmetricKey(size: .bits256))
+        let client = HostSyncClient(session: session, config: settings, storage: storage)
+        client.recordCommit(code: "ci", text: "词", rank: 6, top1: "次", prevText: "", bundleID: "com.apple.TextEdit")
         OfflineProtocol.requests = []
-        for _ in 0..<3 { await client.flushLearningEvents(config: settings) }
+        await client.flushLearningEvents(config: settings)
+        let restored = HostSyncClient(session: session, config: settings, storage: storage)
+        for _ in 0..<2 { await restored.flushLearningEvents(config: settings) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path.path))
         XCTAssertEqual(OfflineProtocol.requests.count, 2)
         XCTAssertEqual(OfflineProtocol.requests, Array(repeating: "/v1/learning/events", count: 2))
     }
@@ -80,6 +89,7 @@ private final class OfflineProtocol: URLProtocol {
         } else {
             client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200,
                 httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(#"{"ok":true,"bundle_version":17}"#.utf8))
             client?.urlProtocolDidFinishLoading(self)
         }
     }

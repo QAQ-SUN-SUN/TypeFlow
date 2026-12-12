@@ -44,10 +44,12 @@ final class HostParityTests: XCTestCase {
         transport.protocolClasses = [FeedbackFixture.self]
         let session = URLSession(configuration: transport)
         defer { session.invalidateAndCancel() }
-        let sync = HostSyncClient(session: session)
         var config = TypeFlowConfig.default
         config.hostServerURL = "https://example.invalid"
         config.enableAutoLexiconSync = false
+        config.enableAIFeedback = true
+        let storage = LearningQueueStorage(file: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let sync = HostSyncClient(session: session, config: config, storage: storage)
         FeedbackFixture.clear()
         for (index, reverted, input) in [(0, false, "nihao"), (1, false, "nihao"), (1, true, "nihao"), (0, false, "123456")] {
             let result = LLMStreamResult(candidates: ["你好", "您好"], ttftMs: 250, totalMs: 300,

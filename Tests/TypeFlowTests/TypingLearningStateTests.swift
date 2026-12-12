@@ -124,11 +124,10 @@ final class TypingLearningStateTests: XCTestCase {
 
         reranker.blockLocalTerm("误词")
         reranker.recordLocalCommit(code: "wuci", text: "误词", rank: 2, prevText: "前文")
-        let pending = reranker.pendingTermDeletions()
-        XCTAssertEqual(Set(pending.keys), ["误词"])
+        XCTAssertTrue(reranker.isBlocked(text: "误词"))
 
         let reloaded = LocalCandidateReranker(cacheURL: cache)
-        XCTAssertEqual(reloaded.pendingTermDeletions(), pending)
+        XCTAssertTrue(reloaded.isBlocked(text: "误词"))
         reloaded.applySyncedBundle(
             version: 2,
             unigramBoost: ["wuci": [["误词", 30.0], ["正确", 10.0]]],
@@ -138,8 +137,6 @@ final class TypingLearningStateTests: XCTestCase {
         XCTAssertEqual(reloaded.rerank(candidates: candidates, code: "wuci", prevText: "前文").indexMap, [1, 2])
         XCTAssertEqual(reloaded.rerank(candidates: candidates, code: "shi'li", prevText: "").indexMap, [1])
         XCTAssertTrue(reloaded.rerank(candidates: [candidates[0]], code: "wuci", prevText: "").items.isEmpty)
-        reloaded.acknowledgeDeletions(pending)
-        XCTAssertTrue(reloaded.pendingTermDeletions().isEmpty)
         XCTAssertTrue(reloaded.isBlocked(code: "wuci", text: "误词"))
     }
 

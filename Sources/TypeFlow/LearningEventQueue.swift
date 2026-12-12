@@ -20,6 +20,12 @@ struct LearningEventQueue<Event> {
         return (events, nextID - 1)
     }
 
+    mutating func removeAll(where shouldRemove: (Event) -> Bool) {
+        let kept = snapshot().events.filter { !shouldRemove($0) }
+        acknowledge(through: nextID - 1)
+        for event in kept { append(event) }
+    }
+
     mutating func acknowledge(through id: Int) {
         let first = nextID - count
         let end = min(nextID, id + 1)

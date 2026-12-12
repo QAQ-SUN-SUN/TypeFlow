@@ -53,7 +53,11 @@ public final class TypeFlowInputController: IMKInputController {
     private var lastRimeSnapshot: RimeSnapshot = .empty
     private var abandonedPreeditCode: String = ""
     private var abandonedPreeditTime: TimeInterval = 0
-    private var pendingSelectedRank: Int = 1
+    private var learningGeneration: UUID?
+    private var pendingSelectedRank: Int?
+    private func displayedRank(_ index: Int) -> Int {
+        ShortLearning.rank(page: lastRimeSnapshot.pageNo, pageSize: lastRimeSnapshot.pageSize, displayIndex: index)
+    }
     private var numericPunctuation = NumericPunctuationState()
     private var retypeDrafts = RetypeDraftBuffer()
     private var deletingCompositionDraft: RetypeDraft?
@@ -311,6 +315,11 @@ public final class TypeFlowInputController: IMKInputController {
 
             let bundleID = client.bundleIdentifier()
 
+            if learningGeneration != config.learningGeneration {
+                resetTypingContext()
+                learningGeneration = config.learningGeneration
+            }
+
             // Track Backspace-trim right after committing a multi-char word (when not composing)
             if !wasComposingInRime && event.keyCode == 51 && flags.isEmpty {
                 let now = ProcessInfo.processInfo.systemUptime
@@ -446,7 +455,7 @@ public final class TypeFlowInputController: IMKInputController {
                     return true
                 }
                 numericPunctuation.observe(nil)
-                if isChinese {
+                if isChinese && (config.enableLocalLearning || config.enableLearningUpload) {
                     trackDraftDeletion(event, flags: flags, client: client)
                 }
                 if wasComposingInRime && currentDisplayedCandidates.contains(where: {
@@ -458,9 +467,10 @@ public final class TypeFlowInputController: IMKInputController {
                 // Capture potential retype signal on Backspace while composing
                 if wasComposingInRime && event.keyCode == 51 && flags.isEmpty {
                     let clean = activePreeditCode.replacingOccurrences(of: " ", with: "")
-                    if clean.count >= 4 && abandonedPreeditCode.isEmpty,
-                       !LocalPrivacyRedactor.shouldDropEvent(
-                           fields: [clean, activeOriginalTop1], contextHint: lastCommittedWord, bundleID: bundleID
+                    if config.enableLocalLearning || config.enableLearningUpload,
+                       clean.count >= 3 && abandonedPreeditCode.isEmpty,
+                       config.permitsLearning(
+                           [clean, activeOriginalTop1], context: lastCommittedWord, bundleID: bundleID
                        ) {
                         abandonedPreeditCode = clean
                         abandonedPreeditTime = ProcessInfo.processInfo.systemUptime
@@ -545,7 +555,7 @@ public final class TypeFlowInputController: IMKInputController {
                             Task { @MainActor in FloatingCandidatePanel.shared.hide() }
                             return true
                         }
-                        pendingSelectedRank = origIdx + 1
+                        pendingSelectedRank = displayedRank(choice)
                         let selRes = RimeEngine.shared.selectCandidate(index: origIdx, sessionID: rimeSessionID)
                         if applyRimeKeyResult(selRes, client: client) {
                             return true
@@ -557,7 +567,7 @@ public final class TypeFlowInputController: IMKInputController {
                     }
                 }
 
-                pendingSelectedRank = 1
+                pendingSelectedRank = nil
                 let result = RimeEngine.shared.processEvent(event, sessionID: rimeSessionID, unshiftSpace: shiftSpace)
                 if !result.snapshot.isComposing, let draft = deletingCompositionDraft {
                     if result.committedText == nil {
@@ -605,7 +615,7 @@ public final class TypeFlowInputController: IMKInputController {
         currentRerankedIndexMap = []
         currentDisplayedCandidates = []
         currentHighlightedDisplayIndex = 0
-        pendingSelectedRank = 1
+        pendingSelectedRank = nil
         lastRimeSnapshot = .empty
         if clearMarkedText {
             client.setMarkedText(
@@ -633,10 +643,11 @@ public final class TypeFlowInputController: IMKInputController {
         let code = activePreeditCode
         let prev = lastCommittedWord
         let top1 = activeOriginalTop1
-        let rank = candidate.id + 1
+        let rank = displayedRank(currentHighlightedDisplayIndex)
         let bundleID = client.bundleIdentifier()
-        let sensitive = LocalPrivacyRedactor.shouldDropEvent(
-            fields: [text, candidate.text, code, prev, top1], contextHint: prev, bundleID: bundleID
+        let settings = ConfigStore.shared.config
+        let sensitive = !settings.permitsLearning(
+            [text, candidate.text, code, prev, top1], context: prev, bundleID: bundleID
         )
         RimeEngine.shared.clearComposition(sessionID: rimeSessionID)
         _ = applyRimeKeyResult(RimeKeyResult(handled: true, committedText: nil, snapshot: .empty), client: client)
@@ -644,10 +655,11 @@ public final class TypeFlowInputController: IMKInputController {
         shadowBuffer = ""
         resetTypingContext()
         numericPunctuation.observe(text)
-        guard !sensitive else { return }
+        guard !sensitive, settings.enableLocalLearning || settings.enableLearningUpload else { return }
         lastCommittedWord = text
         guard !code.isEmpty else { return }
         Task { @MainActor in
+            guard settings.learningGeneration == ConfigStore.shared.config.learningGeneration else { return }
             if candidate.text.count == 1 {
                 HostSyncClient.shared.recordCommit(code: code, text: text, rank: rank, top1: top1, prevText: prev, bundleID: bundleID)
             } else {
@@ -668,9 +680,14 @@ public final class TypeFlowInputController: IMKInputController {
               !LocalPrivacyRedactor.shouldDropEvent(
                   fields: [text, code, prev], contextHint: prev, bundleID: client.bundleIdentifier()
               ) else { return }
+        let bundleID = client.bundleIdentifier()
+        let settings = ConfigStore.shared.config
         LocalCandidateReranker.shared.blockLocalTerm(text)
         refreshFilteredCandidates(client: client)
-        Task { @MainActor in await HostSyncClient.shared.syncLocalDeletion() }
+        Task { @MainActor in
+            guard settings.learningGeneration == ConfigStore.shared.config.learningGeneration else { return }
+            await HostSyncClient.shared.syncLocalDeletion(text: text, bundleID: bundleID)
+        }
     }
 
     private func refreshFilteredCandidates(client: IMKTextInput & NSObjectProtocol) {
@@ -741,7 +758,7 @@ public final class TypeFlowInputController: IMKInputController {
                 if committedDraftRemaining == 0 {
                     retypeDrafts.append(draft, at: now)
                     committedDraft = nil
-                    lastCommittedWord = committedDraftPrevText
+                    lastCommittedWord = ShortLearning.word(committed, limit: 6) ? committed : ""DraftPrevText
                 }
                 return
             }
@@ -756,9 +773,8 @@ public final class TypeFlowInputController: IMKInputController {
         text: String, code: String, client: IMKTextInput & NSObjectProtocol
     ) -> RetypeDraft? {
         guard let draft = RetypeDraft(text: text, code: code),
-              !LocalPrivacyRedactor.shouldDropEvent(
-                  fields: [draft.text, draft.code, lastCommittedWord],
-                  contextHint: lastCommittedWord, bundleID: client.bundleIdentifier()
+              ConfigStore.shared.config.permitsLearning(
+                  [draft.text, draft.code], context: lastCommittedWord, bundleID: client.bundleIdentifier()
               ) else { return nil }
         return draft
     }
@@ -776,16 +792,25 @@ public final class TypeFlowInputController: IMKInputController {
         committedDraftTime = now
         committedDraftRemaining = text.count
         let drafts = retypeDrafts.recent(at: now)
-        guard drafts.count >= 2 else { return false }
+        guard !drafts.isEmpty else { return false }
         let bundleID = client.bundleIdentifier()
+        let generation = ConfigStore.shared.config.learningGeneration
         pendingMultiRetype?.cancel()
+        // Compute before scheduling. The delayed task captures only the changed span.
+        guard let correction = drafts.reversed().compactMap({ RetypeCorrection.extract(from: $0, final: final) }).first else {
+            return true
+        }
         pendingMultiRetype = Task { @MainActor in
             do {
                 try await Task.sleep(nanoseconds: UInt64(RetypeDraftBuffer.window * 1_000_000_000))
             } catch {
                 return
             }
-            HostSyncClient.shared.recordMultiRetype(drafts: drafts, final: final, prevText: prev, bundleID: bundleID)
+            guard generation == ConfigStore.shared.config.learningGeneration else { return }
+            HostSyncClient.shared.recordRetype(abandonedCode: correction.wrong, finalCode: correction.right,
+                                              finalText: correction.text, prevText: "", bundleID: bundleID)
+            HostSyncClient.shared.recordCommit(code: correction.right, text: correction.text, rank: 1,
+                                              top1: "", prevText: "", bundleID: bundleID)
         }
         return true
     }
@@ -811,15 +836,14 @@ public final class TypeFlowInputController: IMKInputController {
             let bundleID = client.bundleIdentifier()
             let codeUsed = activePreeditCode.replacingOccurrences(of: " ", with: "")
             let top1Used = activeOriginalTop1
-            let rankUsed = pendingSelectedRank
+            let rankUsed = pendingSelectedRank ?? displayedRank(currentDisplayedCandidates.firstIndex { $0.text == committed } ?? 0)
             let prevUsed = lastCommittedWord
             let now = ProcessInfo.processInfo.systemUptime
             let abandoned = (now - abandonedPreeditTime <= 4.0) ? abandonedPreeditCode : ""
 
-            if LocalPrivacyRedactor.shouldDropEvent(
-                fields: [committed, codeUsed, prevUsed, top1Used],
-                contextHint: prevUsed,
-                bundleID: bundleID
+            let settings = ConfigStore.shared.config
+            if !(settings.enableLocalLearning || settings.enableLearningUpload) || !settings.permitsLearning(
+                [committed, codeUsed, top1Used], context: prevUsed, bundleID: bundleID
             ) {
                 lastCommittedWord = ""
                 abandonedPreeditCode = ""
@@ -830,7 +854,7 @@ public final class TypeFlowInputController: IMKInputController {
                 let multiRetype = trackDraftCommit(
                     text: committed, code: activePreeditCode, prev: prevUsed, now: now, client: client
                 )
-                lastCommittedWord = committed
+                lastCommittedWord = ShortLearning.word(committed, limit: 6) ? committed : ""
                 if committed.count >= 2 && committed.count <= 4 && !codeUsed.isEmpty {
                     recentCommitText = committed
                     recentCommitCode = codeUsed
@@ -841,6 +865,7 @@ public final class TypeFlowInputController: IMKInputController {
                     clearRecentTrimCommit()
                 }
                 Task { @MainActor in
+                    guard settings.learningGeneration == ConfigStore.shared.config.learningGeneration else { return }
                     if !multiRetype && !codeUsed.isEmpty {
                         HostSyncClient.shared.recordCommit(
                             code: codeUsed,
@@ -867,7 +892,7 @@ public final class TypeFlowInputController: IMKInputController {
             activeOriginalTop1 = ""
             currentRerankedIndexMap = []
             currentDisplayedCandidates = []
-            pendingSelectedRank = 1
+            pendingSelectedRank = nil
         }
 
         let snap = result.snapshot
@@ -881,7 +906,6 @@ public final class TypeFlowInputController: IMKInputController {
             wasComposingInRime = true
             let displayPreedit = snap.preedit.isEmpty ? snap.commitTextPreview : snap.preedit
             activePreeditCode = snap.preedit
-            activeOriginalTop1 = snap.candidates.first?.text ?? ""
             lastRimeSnapshot = snap
 
             let reranked = LocalCandidateReranker.shared.rerank(
@@ -896,6 +920,7 @@ public final class TypeFlowInputController: IMKInputController {
                 currentDisplayedCandidates.insert(RimeCandidateItem(id: -1, text: value, comment: ""), at: 0)
                 currentRerankedIndexMap.insert(-1, at: 0)
             }
+            if snap.pageNo == 0 { activeOriginalTop1 = currentDisplayedCandidates.first?.text ?? "" }
             if preeditOrPageChanged || currentHighlightedDisplayIndex >= currentDisplayedCandidates.count {
                 currentHighlightedDisplayIndex = 0
             }
@@ -970,7 +995,9 @@ public final class TypeFlowInputController: IMKInputController {
         let delCount = recentCommitDeletedChars
         let prev = recentCommitPrevText
         lastCommittedWord = keptText
+        let generation = ConfigStore.shared.config.learningGeneration
         Task { @MainActor in
+            guard generation == ConfigStore.shared.config.learningGeneration else { return }
             HostSyncClient.shared.recordTrimCommit(
                 originalCode: origCode,
                 originalText: origText,
@@ -1007,7 +1034,7 @@ public final class TypeFlowInputController: IMKInputController {
                     hud.hide()
                     return
                 }
-                self.pendingSelectedRank = origIdx + 1
+                self.pendingSelectedRank = self.displayedRank(displayIdx)
                 let selRes = RimeEngine.shared.selectCandidate(index: origIdx, sessionID: self.rimeSessionID)
                 _ = self.applyRimeKeyResult(selRes, client: client)
             }
