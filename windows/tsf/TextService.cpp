@@ -833,7 +833,9 @@ int TextService::LocalKeyCode(WPARAM vk, LPARAM flags) const {
         chars, 4, 4, GetKeyboardLayout(0)) != 1) return 0;
     int ch = chars[0];
     if (ch < 32 || ch > 126) return 0;
-    if (!composition && (ch == ' ' || (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z'))) return 0;
+    // Shift+letter can start a mixed-case composition. Keep Caps Lock passthrough.
+    if (!composition && (ch == ' ' || (ch >= '0' && ch <= '9') ||
+        (ch >= 'A' && ch <= 'Z' && !(state[VK_SHIFT] & 0x80)))) return 0;
     return ch;
 }
 

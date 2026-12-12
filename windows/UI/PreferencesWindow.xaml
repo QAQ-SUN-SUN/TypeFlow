@@ -1,7 +1,7 @@
 <Window x:Class="TypeFlow.UI.PreferencesWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="TypeFlow 偏好设置与测试台" Width="960" Height="730" MinWidth="660" MinHeight="460"
+        Title="TypeFlow" Icon="/Assets/TypeFlow.ico" Width="960" Height="730" MinWidth="660" MinHeight="460"
         WindowStartupLocation="CenterScreen" Background="#F8F9FD" Foreground="#20233D"
         FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="13" UseLayoutRounding="True"
         TextOptions.TextFormattingMode="Display">

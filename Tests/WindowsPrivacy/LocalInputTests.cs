@@ -85,6 +85,8 @@ internal static class LocalInputTests
                 var data = Directory.CreateDirectory(Path.Combine(path, "data")).FullName;
                 File.WriteAllText(Path.Combine(data, "default.yaml"), "config_version: '1'\nkey_binder: {bindings: []}\npunctuator: {half_shape: {}}\nrecognizer: {patterns: {}}\nschema_list:\n  - schema: typeflow_pinyin\n");
                 File.WriteAllText(Path.Combine(data, "rime_ice.dict.yaml"), "---\nname: rime_ice\nversion: '1'\nsort: by_weight\n...\n你好\tni hao\t100\n你\tni\t99\n好\thao\t99\n");
+                File.AppendAllLines(Path.Combine(data, "rime_ice.dict.yaml"),
+                    "是时事实十师诗试石市式史世使识士视室".Select((word, i) => $"{word}\tshi\t{100 - i}"));
                 File.WriteAllText(Path.Combine(data, "melt_eng.dict.yaml"), "---\nname: melt_eng\nversion: '1'\nsort: by_weight\n...\nhello\thello\t1\n");
                 File.Copy(Path.Combine(templates, "typeflow_shortcodes.schema.yaml"), Path.Combine(data, "melt_eng.schema.yaml"));
                 File.WriteAllText(Path.Combine(data, "melt_eng.schema.yaml"), File.ReadAllText(Path.Combine(data, "melt_eng.schema.yaml")).Replace("typeflow_shortcodes", "melt_eng"));
@@ -99,6 +101,26 @@ internal static class LocalInputTests
                 Check(engine.Key(0xff0d)?.Commit == "nihao", "Return respects backspace");
                 foreach (char key in "localhost") engine.Key(key);
                 Check(engine.Key(0xff0d)?.Commit == "localhost", "Return preserves English words");
+                foreach (char key in "TypeFlow") result = engine.Key(key);
+                Check(result?.Preedit == "TypeFlow" && engine.Key(0xff0d)?.Commit == "TypeFlow",
+                    "Mixed-case composition and raw commit");
+                foreach (char key in "shi") engine.Key(key);
+                var second = engine.Key('+');
+                Check(second is { Page: 1, Commit: "", Items.Length: >= 2 }, "Plus pages without committing");
+                Check(engine.Key('2', asciiPunct: true)?.Commit == second!.Items[1],
+                    "Number selects from visible page even when punctuation preference changes");
+                foreach (char key in "shi") engine.Key(key);
+                Check(engine.Key('=')?.Page == 1 && engine.Key(0xff56)?.Page == 2, "Page twice");
+                var back = engine.Key('-');
+                Check(back is { Page: 1, Commit: "" } && engine.Key('1')?.Commit == back.Items[0],
+                    "Minus returns to the previous page");
+                foreach (char key in "shinihao") engine.Key(key);
+                var prefix = engine.Key('+');
+                Check(prefix is { Page: 1, Commit: "", Items.Length: > 0 }, "Page through a longer phrase");
+                var partial = engine.Key('1');
+                Check(partial is { Commit: "" } && partial.Preedit.StartsWith(prefix!.Items[0]) &&
+                      partial.Preedit.Replace(" ", "").EndsWith("nihao"), "Select a prefix without committing the suffix");
+                engine.SetComposing(false);
                 foreach (char key in "nihao") engine.Key(key);
                 Check(engine.Key(' ')?.Commit == "你好", "Space still selects Chinese");
                 foreach (char key in "nihao") engine.Key(key);

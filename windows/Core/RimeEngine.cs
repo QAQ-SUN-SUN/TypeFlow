@@ -23,6 +23,7 @@ internal sealed class RimeEngine : IDisposable
     }
     private nint library, api;
     private nuint session;
+    private bool? asciiPunctuation;
     private bool initialized, pending, busy, disposed;
     internal volatile bool Ready;
     internal volatile string Status = "尚未启用";
@@ -147,6 +148,7 @@ internal sealed class RimeEngine : IDisposable
                 throw new InvalidDataException($"无法部署 {name}");
         }
         session = Fn<Create>(13)();
+        asciiPunctuation = null;
         if (session == 0 || !File.Exists(Path.Combine(user, "build", "typeflow_pinyin.prism.bin")))
             throw new InvalidDataException("TypeFlow 词库部署失败");
         // select_schema follows get_schema_list, free_schema_list and get_current_schema.
@@ -221,7 +223,23 @@ internal sealed class RimeEngine : IDisposable
         {
             if (!Ready || busy || session == 0) return null;
 
-            Fn<SetOption>(27)(session, "ascii_punct", asciiPunct ? 1 : 0);
+            // Setting an option recomputes Rime's menu and moves it back to the first page.
+            if (!composing && asciiPunctuation != asciiPunct)
+            {
+                Fn<SetOption>(27)(session, "ascii_punct", asciiPunct ? 1 : 0);
+                asciiPunctuation = asciiPunct;
+            }
+            // Calculator input is handled separately by the TSF server. During
+            // composition these keys must never reach the punctuation processor.
+            if (composing)
+            {
+                key = key switch
+                {
+                    '+' or '=' => 0xff56, // Page Down
+                    '-' => 0xff55,        // Page Up
+                    _ => key
+                };
+            }
             if (Fn<Process>(18)(session, key, 0) == 0) return null;
 
             var commit = new Commit { size = Marshal.SizeOf<Commit>() - 4 };
@@ -240,6 +258,9 @@ internal sealed class RimeEngine : IDisposable
                 for (int i = 0; i < items.Length; i++)
                     items[i] = Marshal.PtrToStringUTF8(Marshal.ReadIntPtr(ctx.menu.items, i * 3 * IntPtr.Size)) ?? "";
                 var preedit = Marshal.PtrToStringUTF8(ctx.comp.preedit) ?? "";
+                // Keep mixed-case words together despite automatic syllable spacing.
+                if (preedit.Any(char.IsAsciiLetterUpper) && preedit.All(c => char.IsAsciiLetter(c) || c == ' '))
+                    preedit = preedit.Replace(" ", "");
                 composing = preedit.Length > 0;
                 return new(preedit, text, items, ctx.menu.page, ctx.menu.highlight);
             }
