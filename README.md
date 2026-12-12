@@ -83,6 +83,7 @@ python3 -m unittest discover -s server -p "test_*.py" -v
 ## 第三步：iOS 端自签与使用 (`ios/`)
 
 ### 获取未签名 IPA
+- 需要从源码构建时，见 [iOS 构建流程](docs/ios-build.md)，包含 Mac 本地打包、GitHub Actions 单端构建和键盘扩展验收。
 - 从 [GitHub Releases](https://github.com/QAQ-SUN-SUN/TypeFlow/releases) 选择提供 `TypeFlow-iOS-unsigned.ipa` 的版本，下载后自行签名侧载。
 - **macOS 本地打包**：
   ```bash
