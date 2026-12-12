@@ -128,8 +128,13 @@ private:
     Microsoft::WRL::ComPtr<ITfContext> localContext;
     Microsoft::WRL::ComPtr<ITfComposition> composition;
     int LocalKeyCode(WPARAM vk, LPARAM flags);
+    bool localBusy = false, deferredAction = false;
+    bool HasLocalFocus(ITfContext* context) const;
     bool HandleLocalKey(ITfContext* context, int key);
-    bool WriteLocal(ITfContext* context, const std::wstring& text, bool finish, bool watchTail = false);
+    bool ProcessLocalKey(ITfContext* context, int key);
+    enum class LocalWrite { Rejected, Uncertain, Applied };
+    LocalWrite WriteLocal(ITfContext* context, const std::wstring& commit,
+                          const std::wstring& preedit, bool watchTail = false);
     void ReleaseLocal();
     bool AllowsLocalInput(ITfContext* context);
     void CheckTail();
