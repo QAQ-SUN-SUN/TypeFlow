@@ -101,7 +101,8 @@ def _asset_info(asset: Optional[Dict[str, Any]], manifest_entry: Optional[Dict[s
         if asset.get("size") is not None:
             out["size"] = int(asset["size"])
     if isinstance(manifest_entry, dict):
-        for k in ("name", "url", "sha256", "size", "tsf_dll_sha256", "arch", "bundle_id", "min_os", "asset_id"):
+        for k in ("name", "url", "sha256", "size", "tsf_dll_sha256", "tsf_x86_dll_sha256",
+                  "arch", "bundle_id", "min_os", "asset_id"):
             if manifest_entry.get(k) not in (None, ""):
                 out[k] = manifest_entry[k]
     return out or None
