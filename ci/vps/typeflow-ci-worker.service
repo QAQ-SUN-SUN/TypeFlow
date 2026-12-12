@@ -1,0 +1,48 @@
+[Unit]
+Description=TypeFlow isolated main tests
+PartOf=typeflow-ci.service
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+RootDirectory=/opt/typeflow-ci/rootfs
+MountAPIVFS=yes
+BindReadOnlyPaths=/var/lib/typeflow-ci/source:/src
+BindReadOnlyPaths=/opt/typeflow-ci/worker.py:/worker.py
+WorkingDirectory=/src
+TemporaryFileSystem=/tmp:size=96M,mode=1777
+Environment=HOME=/tmp LANG=C.UTF-8 PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -I -B -u /worker.py
+StandardOutput=truncate:/var/lib/typeflow-ci/worker.log
+StandardError=inherit
+PrivateNetwork=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+LockPersonality=yes
+UMask=0077
+CPUQuota=50%
+CPUWeight=10
+Nice=15
+IOWeight=10
+MemoryHigh=160M
+MemoryMax=224M
+MemorySwapMax=0
+TasksMax=48
+LimitFSIZE=8M
+LimitCORE=0
+TimeoutStartSec=5min
+TimeoutStopSec=10s
+OOMPolicy=kill

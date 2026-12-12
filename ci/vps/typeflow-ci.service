@@ -1,0 +1,30 @@
+[Unit]
+Description=Check TypeFlow main and report isolated Linux tests
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+StateDirectory=typeflow-ci
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/typeflow-ci
+Environment=HOME=/root GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
+ExecStart=/usr/bin/python3 -I -B -u /opt/typeflow-ci/check.py
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+InaccessiblePaths=-/opt/typeflow-host
+NoNewPrivileges=yes
+UMask=0077
+Nice=15
+CPUQuota=30%
+CPUWeight=10
+IOWeight=10
+MemoryMax=160M
+MemorySwapMax=0
+TasksMax=32
+LimitCORE=0
+LimitFSIZE=32M
+TimeoutStartSec=9min
+TimeoutStopSec=15s
