@@ -1,4 +1,6 @@
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using TypeFlow.Native;
 
@@ -15,6 +17,9 @@ internal sealed class LocalSessionClock
     internal LocalTarget Target { get; private set; }
     internal long Revision { get; private set; }
     private long endedEpoch;
+
+    internal bool CanStart(long epoch, long seq) =>
+        epoch > endedEpoch && epoch > Target.Epoch && seq > Revision;
 
     internal bool Advance(LocalTarget next, nint focused, nint activeService, long seq, out bool changed)
     {
@@ -39,6 +44,9 @@ internal sealed record ComposingView(string Preedit, string[] Items, int Highlig
 
 public sealed partial class TsfIpcServer
 {
+    private readonly Func<nint> _focusedWindow;
+    private readonly Func<nint, nint, uint, bool> _ownsFocusedWindow;
+    private readonly RimeEngine _rime;
     internal event Action<ComposingView>? ShowComposing;
     private readonly LocalSessionClock clock = new();
     private string preedit = "", previous = "", calculator = "";
@@ -57,6 +65,15 @@ public sealed partial class TsfIpcServer
         return thread != 0 && Win32Api.GetGUIThreadInfo(thread, ref info) ? info.hwndFocus : 0;
     }
 
+    private static bool OwnsFocusedWindow(nint hwnd, nint service, uint clientPid)
+    {
+        uint thread = Win32Api.GetWindowThreadProcessId(hwnd, out var pid);
+        if (thread == 0 || pid != clientPid ||
+            Win32Api.GetWindowThreadProcessId(service, out var owner) != thread || owner != pid) return false;
+        var name = new StringBuilder(64);
+        return Win32Api.GetClassName(service, name, name.Capacity) > 0 && name.ToString() == "TypeFlowTsfMsgWnd";
+    }
+
     internal void ConfigureLocal()
     {
         var c = ConfigStore.Shared.Config;
@@ -64,7 +81,7 @@ public sealed partial class TsfIpcServer
         if (settings != deploymentSettings)
         {
             deploymentSettings = settings;
-            if (settings.EnableLocalRime) RimeEngine.Shared.Redeploy();
+            if (settings.EnableLocalRime) _rime.Redeploy();
         }
         UpdateLocalMode();
     }
@@ -76,7 +93,7 @@ public sealed partial class TsfIpcServer
             var c = ConfigStore.Shared.Config;
             var process = WindowsAppCategory.ProcessName(_activeFocusHwnd) ?? "";
             var dev = WindowsAppCategory.IsDevelopmentApp(process, c.DevProcesses);
-            localMode = c.IsEnabled && c.EnableLocalRime && RimeEngine.Shared.Ready &&
+            localMode = c.IsEnabled && c.EnableLocalRime && _rime.Ready &&
                 !c.AppAsciiModes.GetValueOrDefault(process, dev && c.EnableAutoAsciiForDevApps);
             if (!localMode) ResetLocal();
             Win32Api.PostMessage(_activeTsfMsgHwnd, Win32Api.WM_APP + 0x105, localMode ? 1 : 0, _activeFocusHwnd);
@@ -87,7 +104,7 @@ public sealed partial class TsfIpcServer
         bool visible = preedit.Length > 0;
         calculator = preedit = "";
         choices = []; indices = []; highlight = page = 0;
-        RimeEngine.Shared.SetComposing(false);
+        _rime.SetComposing(false);
         if (visible) HideHud?.Invoke();
     }
     private void ResetLocal()
@@ -106,7 +123,7 @@ public sealed partial class TsfIpcServer
         _ => -1
     };
 
-    private string HandleLocal(JsonElement root)
+    private string HandleLocal(JsonElement root, NamedPipeServerStream pipe)
     {
         lock (_stateLock)
         {
@@ -115,9 +132,18 @@ public sealed partial class TsfIpcServer
             var epoch = GetTimestampProperty(root, "epoch");
             var seq = GetTimestampProperty(root, "seq");
             var target = new LocalTarget(hwnd, service, epoch);
-            if (!localMode || !_isTsfActive || hwnd != _activeFocusHwnd ||
-                !target.Matches(FocusedWindow(), _activeTsfMsgHwnd, epoch)) return "{}";
             var key = GetInt32Property(root, "key", 0);
+            if (hwnd == 0 || service == 0 || hwnd != _focusedWindow()) return "{}";
+            if (!_isTsfActive || hwnd != _activeFocusHwnd || service != _activeTsfMsgHwnd)
+            {
+                // A focus notification can be lost during daemon restart or a focus race.
+                // Only a new physical key from the foreground TSF thread may rebind.
+                if (key < 32 || key > 126 || epoch <= _focusSequence || !clock.CanStart(epoch, seq) ||
+                    !Win32Api.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var clientPid) ||
+                    !_ownsFocusedWindow(hwnd, service, clientPid)) return "{}";
+                ActivateFocus(hwnd, service, clientPid, seq);
+            }
+            if (!localMode) return "{}";
             if (key == -2)
             {
                 if (clock.Target == target && learning is { } ev && ev.Seq == seq)
@@ -154,11 +180,11 @@ public sealed partial class TsfIpcServer
             }
             string Show(string committed = "")
             {
-                RimeEngine.Shared.SetComposing(true);
+                _rime.SetComposing(true);
                 ShowComposing?.Invoke(new(preedit, choices, highlight, page, caret, index =>
                 {
                     lock (_stateLock)
-                        if (clock.Revision == seq && clock.Target == target && FocusedWindow() == hwnd)
+                        if (clock.Revision == seq && clock.Target == target && _focusedWindow() == hwnd)
                             Win32Api.PostMessage(service, Win32Api.WM_APP + 0x106, index, (nint)seq);
                 }));
                 return JsonSerializer.Serialize(new { ok = true, text = preedit, commit = committed }, ResponseJsonOptions);
@@ -203,7 +229,7 @@ public sealed partial class TsfIpcServer
             if (preedit.Length == 0 && key < 128 && char.IsPunctuation((char)key) &&
                 OfflineTools.UseAscii((char)key, ConfigStore.Shared.Config.ProgrammerPunctuation, GetBoolProperty(root, "afterDigit", false)))
                 return Finish(((char)key).ToString());
-            var state = RimeEngine.Shared.Key(key, ConfigStore.Shared.Config.ProgrammerPunctuation);
+            var state = _rime.Key(key, ConfigStore.Shared.Config.ProgrammerPunctuation);
             if (state == null) { if (preedit.Length != 0) return Show(); return "{}"; }
             if (state.Preedit.Length == 0) return Finish(state.Commit, key != 0xff0d && choices.Length > 0, code: preedit, rank: highlight + 1);
             preedit = state.Preedit;
