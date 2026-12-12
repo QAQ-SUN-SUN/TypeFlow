@@ -22,6 +22,8 @@ description: 处理 TypeFlow 的 GCP Cloud Build Linux 测试、Windows 标签�
 
 ## 先确认现场
 
+桌面开发版本以 `Resources/Info.plist` 和 `windows/TypeFlow.csproj` 为准，修改时同步两端更新客户端的备用版本号。运行 `ci/test_offline_build.py` 中的版本一致性测试。手动调用 `scripts/package_macos.sh` 省略参数时读取 Mac 工程版本，正式任务仍明确传入已核对的标签。此默认值调整不涉及后台任务副本。
+
 1. 核对 `git remote get-url origin` 指向 [QAQ-SUN-SUN/TypeFlow](https://github.com/QAQ-SUN-SUN/TypeFlow)，避免在分叉仓库误操作。检查本地标签与工作区。用有草稿读取权限的 GitHub 账号执行下列命令。没有指定版本时先用 `gh release list --repo QAQ-SUN-SUN/TypeFlow` 和 `git ls-remote --tags origin` 确定范围。
 
    ```sh
@@ -44,6 +46,8 @@ description: 处理 TypeFlow 的 GCP Cloud Build Linux 测试、Windows 标签�
 - **Mac** 用 `launchctl print "gui/$(id -u)/local.typeflow.build"` 检查用户任务，查看 `~/Library/Application Support/TypeFlowBuild/worker.log`。登录或唤醒后可补处理，失败约一小时后重试。开发包 `dev-<SHA>` 仅在本机。安装或更新两端后台任务会改变机器配置，按维护者说明和已获授权执行，仓库更新不会自动替换已安装副本。
 
 ## 验收并汇报
+
+Mac 包签名前须包含 `Info.plist` 声明的常规图标 `TypeFlowInputTemplate.tiff`、选中图标 `TypeFlowSelected.tiff`、应用图标 `TypeFlow.icns` 和兼容旧路径的 `TypeFlowTemplate.pdf`。核对 `TISIconIsTemplate` 已启用。安装后按使用说明运行 `build/SettingsInput --icons-only`，再目视检查菜单栏和光标旁 Fn 列表的未选中、蓝底选中两种状态。旧版应用需替换，Mac 构建任务从提交读取打包脚本，无需更新已安装的后台任务。
 
 用发布前记录的 SHA 执行 `python .agents/skills/typeflow-gcp-release/scripts/check_release.py vX.Y.Z --verify-sha <SHA>`。仅 `verified` 表示正式版、远端提交、八个附件和两份元数据相互一致。脚本使用 GitHub 提供的文件摘要，只下载更新清单和校验文件。若要求验证二进制内容，另行下载附件计算 SHA-256，核对 TSF 包内两种架构与更新清单，按目标平台测试安装或升级。
 

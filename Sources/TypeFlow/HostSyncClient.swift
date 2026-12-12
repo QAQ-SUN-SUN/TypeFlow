@@ -62,9 +62,9 @@ public final class HostSyncClient: ObservableObject {
     // Avoid publishing the computer name or linking installations across hosts.
     private var deviceID: String {
         let key = "com.local.inputmethod.TypeFlow.learningDevice.\(scope)"
-        if let id = UserDefaults.standard.string(forKey: key) { return id }
+        if let id = AppEnvironment.defaults.string(forKey: key) { return id }
         let id = "macos-" + UUID().uuidString.lowercased()
-        UserDefaults.standard.set(id, forKey: key)
+        AppEnvironment.defaults.set(id, forKey: key)
         return id
     }
 
@@ -73,7 +73,7 @@ public final class HostSyncClient: ObservableObject {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 20
-        self.session = session ?? URLSession(configuration: cfg)
+        self.session = session ?? URLSession(configuration: cfg, delegate: HostRedirectPolicy(), delegateQueue: nil)
         self.config = config
         self.scope = config.learningScope
         self.storage = storage
@@ -93,8 +93,8 @@ public final class HostSyncClient: ObservableObject {
     }
 
     private func loadVersions() {
-        lexiconVersion = UserDefaults.standard.integer(forKey: versionDefaultsKey)
-        learningVersion = min(reranker.currentVersion, UserDefaults.standard.integer(forKey: learningVersionKey))
+        lexiconVersion = AppEnvironment.defaults.integer(forKey: versionDefaultsKey)
+        learningVersion = min(reranker.currentVersion, AppEnvironment.defaults.integer(forKey: learningVersionKey))
     }
 
     private func isCurrent(_ snapshot: TypeFlowConfig) -> Bool {
@@ -104,8 +104,9 @@ public final class HostSyncClient: ObservableObject {
 
     func configure(_ next: TypeFlowConfig) {
         let hostChanged = scope != next.learningScope
-        if hostChanged || !next.enableLearningUpload || next.learningQueueID != config.learningQueueID
-            || next.excludedLearningApps != config.excludedLearningApps || next.excludedLearningTerms != config.excludedLearningTerms {
+        let discardPrevious = hostChanged || !next.enableLearningUpload || next.learningQueueID != config.learningQueueID
+            || next.excludedLearningApps != config.excludedLearningApps || next.excludedLearningTerms != config.excludedLearningTerms
+        if discardPrevious {
             pendingEvents = LearningEventQueue(capacity: 200)
         } else if !next.enableAIFeedback {
             pendingEvents.removeAll { $0["type"] as? String == "ai_fix" }
@@ -123,12 +124,12 @@ public final class HostSyncClient: ObservableObject {
             loadVersions()
             lastSyncStatus = "尚未同步"
         }
-        persistQueue()
+        persistQueue(discardPrevious: discardPrevious)
     }
 
-    private func persistQueue() {
+    private func persistQueue(discardPrevious: Bool = false) {
         do {
-            try storage.save(pendingEvents.snapshot().events, scope: queueScope)
+            try storage.save(pendingEvents.snapshot().events, scope: queueScope, discardPrevious: discardPrevious)
         } catch {
             lastSyncStatus = "无法安全保存待发队列，仅保留在内存"
         }
@@ -248,7 +249,7 @@ public final class HostSyncClient: ObservableObject {
     }
 
     private func enqueue(_ fields: [String: Any], bundleID: String?) {
-        guard config.enableLearningUpload, normalizedBaseURL(from: config.hostServerURL) != nil else { return }
+        guard config.enableLearningUpload, HostEndpoint.base(config.hostServerURL) != nil else { return }
         var event = fields
         event["event_id"] = UUID().uuidString.lowercased()
         event["ts"] = Int(Date().timeIntervalSince1970)
@@ -268,7 +269,7 @@ public final class HostSyncClient: ObservableObject {
 
     public func flushLearningEvents(config: TypeFlowConfig) async {
         guard !flushInFlight, pendingEvents.count > 0, config.enableLearningUpload, isCurrent(config),
-              let base = normalizedBaseURL(from: config.hostServerURL) else { return }
+              let base = HostEndpoint.base(config.hostServerURL) else { return }
         nextAutomaticFlush = ProcessInfo.processInfo.systemUptime + 5
         flushInFlight = true
         defer { flushInFlight = false }
@@ -353,7 +354,7 @@ public final class HostSyncClient: ObservableObject {
 
     public func syncNow(config: TypeFlowConfig, silent: Bool = false) async {
         guard isCurrent(config), !isSyncing else { return }
-        guard let base = normalizedBaseURL(from: config.hostServerURL) else {
+        guard let base = HostEndpoint.base(config.hostServerURL) else {
             if !silent { lastSyncStatus = HostSyncError.invalidHostURL.localizedDescription }
             return
         }
@@ -395,7 +396,7 @@ public final class HostSyncClient: ObservableObject {
                     guard isCurrent(config) else { return }
                     scheduleIdleRedeploy()
                     lexiconVersion = remoteVer
-                    UserDefaults.standard.set(remoteVer, forKey: versionDefaultsKey)
+                    AppEnvironment.defaults.set(remoteVer, forKey: versionDefaultsKey)
                 }
             }
 
@@ -463,12 +464,12 @@ public final class HostSyncClient: ObservableObject {
 
         guard isCurrent(config) else { return false }
         learningVersion = remoteVer
-        UserDefaults.standard.set(remoteVer, forKey: learningVersionKey)
+        AppEnvironment.defaults.set(remoteVer, forKey: learningVersionKey)
         return true
     }
 
     public func fetchHostProfiles(config: TypeFlowConfig) async throws {
-        guard let base = normalizedBaseURL(from: config.hostServerURL) else { throw HostSyncError.invalidHostURL }
+        guard let base = HostEndpoint.base(config.hostServerURL) else { throw HostSyncError.invalidHostURL }
         let request = authorizedRequest(url: base.appendingPathComponent("v1/profiles"), method: "GET", token: config.hostAccessToken)
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
@@ -489,7 +490,7 @@ public final class HostSyncClient: ObservableObject {
               (ShortLearning.code(original) != nil || ShortLearning.word(original)),
               ShortLearning.word(first), ShortLearning.word(candidates[index]),
               config.permitsLearning([original] + candidates, context: original, bundleID: bundleID),
-              let base = normalizedBaseURL(from: config.hostServerURL) else { return }
+              let base = HostEndpoint.base(config.hostServerURL) else { return }
         let accepted = reverted ? original : candidates[index]
         if !reverted, index > 0, first != accepted, let code = ShortLearning.code(original),
            accepted.count >= 2,
@@ -509,7 +510,7 @@ public final class HostSyncClient: ObservableObject {
     }
 
     public func fetchEntries(config: TypeFlowConfig) async throws {
-        guard let base = normalizedBaseURL(from: config.hostServerURL) else {
+        guard let base = HostEndpoint.base(config.hostServerURL) else {
             throw HostSyncError.invalidHostURL
         }
         let url = base.appendingPathComponent("v1/lexicon/entries")
@@ -538,7 +539,7 @@ public final class HostSyncClient: ObservableObject {
         note: String = "",
         config: TypeFlowConfig
     ) async throws {
-        guard let base = normalizedBaseURL(from: config.hostServerURL) else {
+        guard let base = HostEndpoint.base(config.hostServerURL) else {
             throw HostSyncError.invalidHostURL
         }
         guard !LocalPrivacyRedactor.shouldDropEvent(fields: [term, pinyin, note]) else { throw LLMError.sensitiveInput }
@@ -565,33 +566,6 @@ public final class HostSyncClient: ObservableObject {
             throw HostSyncError.httpError(code, body)
         }
         await syncNow(config: config)
-    }
-
-    public func deleteEntry(id: String, config: TypeFlowConfig) async throws {
-        guard let base = normalizedBaseURL(from: config.hostServerURL) else {
-            throw HostSyncError.invalidHostURL
-        }
-        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-        let url = base.appendingPathComponent("v1/lexicon/entries/\(encoded)")
-        let req = authorizedRequest(url: url, method: "DELETE", token: config.hostAccessToken)
-        let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let body = String(data: data, encoding: .utf8) ?? ""
-            throw HostSyncError.httpError(code, body)
-        }
-        guard isCurrent(config) else { return }
-        entries.removeAll(where: { $0.id == id })
-        await syncNow(config: config)
-    }
-
-    private func normalizedBaseURL(from raw: String) -> URL? {
-        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/ \t\r\n"))
-        guard !trimmed.isEmpty, let url = URL(string: trimmed), let scheme = url.scheme,
-              scheme == "http" || scheme == "https" else {
-            return nil
-        }
-        return url
     }
 
     private func authorizedRequest(url: URL, method: String, token: String) -> URLRequest {

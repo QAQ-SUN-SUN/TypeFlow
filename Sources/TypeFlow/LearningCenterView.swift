@@ -11,7 +11,7 @@ struct LearningCenterView: View {
     @State private var loading = false
     @State private var confirming = false
     @State private var pin = false
-    @State private var session = URLSession(configuration: .ephemeral)
+    @State private var session = URLSession(configuration: .ephemeral, delegate: HostRedirectPolicy(), delegateQueue: nil)
 
     private var matches: [LearningCenterRow] {
         let term = query.trimmingCharacters(in: .whitespaces)
@@ -28,12 +28,12 @@ struct LearningCenterView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading) {
-                    Text("个人学习中心").font(.title2.bold())
+                    Text("个人学习中心").font(.system(size: 22, weight: .semibold))
                     Text("仅显示主机已收到的记录").foregroundStyle(.secondary)
                 }
                 Spacer()
                 if loading { ProgressView().controlSize(.small) }
-                Button("刷新记录") { Task { await load() } }.disabled(loading)
+                Button("刷新记录") { Task { await load() } }.buttonStyle(DesktopButton(primary: true)).disabled(loading)
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             HStack {
@@ -45,9 +45,18 @@ struct LearningCenterView: View {
                 TextField("搜索词语、拼音、上文或来源", text: $query)
                 Text("\(matches.count) / \(rows.count) 条").foregroundStyle(.secondary)
             }
-            List(matches, selection: $selected) { row in
-                rowView(row).tag(row.id)
+            Table(matches, selection: $selected) {
+                TableColumn("内容", value: \.text).width(min: 90)
+                TableColumn("拼音 / 搭配", value: \.detail).width(min: 100)
+                TableColumn("次数") { row in Text(row.count.map(String.init) ?? "–") }.width(52)
+                TableColumn("权重") { row in Text(row.score.map { String(format: "%.2f", $0) } ?? "–") }.width(60)
+                TableColumn("来源", value: \.source).width(80)
+                TableColumn(section == .blocked ? "到期时间" : "最近记录") { row in
+                    Text(row.time?.formatted(date: .numeric, time: .shortened) ?? "–")
+                }.width(145)
             }
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DesktopStyle.line))
             .overlay {
                 if !loading && matches.isEmpty {
                     Text(query.isEmpty ? "暂无记录" : "没有匹配的记录").foregroundStyle(.secondary)
@@ -66,8 +75,8 @@ struct LearningCenterView: View {
                 }
             }.disabled(loading)
         }
-        .padding(20)
-        .frame(minWidth: 630, idealWidth: 740, minHeight: 420, idealHeight: 490)
+        .padding(20).background(DesktopStyle.background).tint(DesktopStyle.accent)
+        .frame(minWidth: 630, idealWidth: 880, minHeight: 420, idealHeight: 600)
         .task(id: section) { query = ""; await load() }
         .onDisappear { session.invalidateAndCancel() }
         .alert("修改主机学习记录", isPresented: $confirming, presenting: current) { row in
@@ -76,25 +85,6 @@ struct LearningCenterView: View {
         } message: { row in
             Text(warning(row))
         }
-    }
-
-    private func rowView(_ row: LearningCenterRow) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(row.text).font(.headline).lineLimit(1)
-                if !row.detail.isEmpty { Text(row.detail).foregroundStyle(.secondary).lineLimit(1) }
-            }
-            Spacer()
-            if let count = row.count { Text("\(count) 次").monospacedDigit() }
-            if let score = row.score { Text(String(format: "权重 %.2f", score)).monospacedDigit() }
-            VStack(alignment: .trailing, spacing: 3) {
-                Text(row.source)
-                if let time = row.time {
-                    Text((row.section == .blocked ? "到期 " : "") + time.formatted(date: .numeric, time: .shortened))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        }.padding(.vertical, 4)
     }
 
     private func warning(_ row: LearningCenterRow) -> String {
@@ -117,7 +107,7 @@ struct LearningCenterView: View {
             try Task.checkCancellation()
             rows = try LearningCenterRow.decode(data, section: section)
             status = notice + (section == .device ? "显示最后上报时间，不能据此判断是否在线。" :
-                "可返回「本地引擎与同步」立即同步词库。")
+                "可返回「词库与学习」立即同步词库。")
         } catch { status = notice + error.localizedDescription }
     }
 

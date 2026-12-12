@@ -14,12 +14,14 @@
     <string>TypeFlow</string>
     <key>CFBundleDisplayName</key>
     <string>TypeFlow</string>
+    <key>CFBundleIconFile</key>
+    <string>TypeFlow.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.7.0</string>
+    <string>0.8.1</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>3</string>
     <key>LSBackgroundOnly</key>
     <true/>
     <key>LSMinimumSystemVersion</key>
@@ -33,8 +35,17 @@
         <string>Latn</string>
         <string>Hans</string>
     </array>
+    <key>TISIconIsTemplate</key>
+    <true/>
     <key>tsInputMethodIconFileKey</key>
-    <string>TypeFlowTemplate.pdf</string>
+    <string>TypeFlowInputTemplate.tiff</string>
+    <key>tsInputMethodAlternateIconFileKey</key>
+    <string>TypeFlowSelected.tiff</string>
+    <key>TISIconLabels</key>
+    <dict>
+        <key>Primary</key>
+        <string>TF</string>
+    </dict>
     <key>TISInputSourceID</key>
     <string>com.local.inputmethod.TypeFlow</string>
     <key>TISIntendedLanguage</key>

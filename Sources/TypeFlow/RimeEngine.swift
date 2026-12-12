@@ -1,5 +1,6 @@
 import AppKit
 import CRimeShim
+import Combine
 import Foundation
 
 public struct RimeCandidateItem: Equatable, Identifiable {
@@ -65,7 +66,7 @@ public final class RimeEngine {
     private var initialized = false
     private(set) public var isAvailable = false
     private(set) public var loadedLibraryPath: String?
-    private(set) public var statusMessage: String = "尚未初始化"
+    @Published private(set) public var statusMessage: String = "尚未初始化"
 
     public private(set) var userDataDir: URL
     private let baseRimeDir: URL
@@ -75,15 +76,13 @@ public final class RimeEngine {
 
     private init() {
         let fm = FileManager.default
-        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
-        let baseRimeDir = appSupport.appendingPathComponent("TypeFlow/rime", isDirectory: true)
+        let baseRimeDir = AppEnvironment.dataDirectory.appendingPathComponent("rime", isDirectory: true)
         self.baseRimeDir = baseRimeDir
         let scope = ConfigStore.shared.config.learningScope
         let key = "typeflow.rime.originalScope"
-        let first = UserDefaults.standard.string(forKey: key) ?? scope
+        let first = AppEnvironment.defaults.string(forKey: key) ?? scope
         self.originalScope = first
-        UserDefaults.standard.set(first, forKey: key)
+        AppEnvironment.defaults.set(first, forKey: key)
         self.userDataDir = baseRimeDir.appendingPathComponent(first == scope ? "user" : "hosts/\(scope)/user", isDirectory: true)
 
         if let resPath = Bundle.main.resourcePath {
@@ -115,7 +114,8 @@ public final class RimeEngine {
             return
         }
         initialized = true
-        prepareDirectoriesAndConfigs()
+        statusMessage = "正在初始化本地词库…"
+        let usePersonal = prepareDirectoriesAndConfigs()
 
         guard let dylibPath = locateLibrime() else {
             isAvailable = false
@@ -134,12 +134,12 @@ public final class RimeEngine {
             return
         }
 
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.0"
+        let version = UpdateClient.currentAppVersion
         let ok = sharedDataDir.path.withCString { sharedC in
             userDataDir.path.withCString { userC in
                 logDir.path.withCString { logC in
                     version.withCString { verC in
-                        tf_rime_initialize(sharedC, userC, logC, verC)
+                        tf_rime_initialize(sharedC, userC, logC, verC, usePersonal)
                     }
                 }
             }
@@ -159,21 +159,23 @@ public final class RimeEngine {
         ensureStarted()
         lock.lock()
         defer { lock.unlock() }
-        guard isAvailable else { return false }
+        guard tf_rime_is_loaded() else { return false }
 
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.0"
+        let version = UpdateClient.currentAppVersion
         if whenIdle && !composingSessions.isEmpty { return false }
         composingSessions.removeAll()
-        prepareDirectoriesAndConfigs()
+        statusMessage = "正在重新部署词库…"
+        let usePersonal = prepareDirectoriesAndConfigs()
         let ok = sharedDataDir.path.withCString { sharedC in
             userDataDir.path.withCString { userC in
                 logDir.path.withCString { logC in
                     version.withCString { verC in
-                        tf_rime_redeploy(sharedC, userC, logC, verC)
+                        tf_rime_redeploy(sharedC, userC, logC, verC, usePersonal)
                     }
                 }
             }
         }
+        isAvailable = ok
         statusMessage = ok ? "词库与方案已重新部署" : "重新部署失败"
         return ok
     }
@@ -441,31 +443,51 @@ public final class RimeEngine {
         return candidates.first(where: { fm.fileExists(atPath: $0) })
     }
 
-    private func prepareDirectoriesAndConfigs() {
+    static func hasUserEntries(_ dictionary: String) -> Bool {
+        var body = false
+        for raw in dictionary.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            if body || line.hasPrefix("import_tables:") { return true }
+            if line == "..." { body = true }
+        }
+        return false
+    }
+
+    static func preparePersonalSchema(_ schema: String, usePersonal: Bool) -> String {
+        guard !usePersonal else { return schema }
+        return schema.components(separatedBy: "\n").filter {
+            !["- typeflow_user", "- table_translator@typeflow_user", "- script_translator@typeflow_user"]
+                .contains($0.trimmingCharacters(in: .whitespacesAndNewlines))
+        }.joined(separator: "\n")
+    }
+
+    private func prepareDirectoriesAndConfigs() -> Bool {
         let fm = FileManager.default
         try? fm.createDirectory(at: userDataDir, withIntermediateDirectories: true)
         try? fm.createDirectory(at: sharedDataDir, withIntermediateDirectories: true)
         try? fm.createDirectory(at: logDir, withIntermediateDirectories: true)
 
         // Seed bundled Stage 1 Rime configs into userDataDir without overwriting user customizations
-        guard let resPath = Bundle.main.resourcePath else { return }
+        guard let resPath = Bundle.main.resourcePath else { return false }
         let bundledRime = URL(fileURLWithPath: resPath).appendingPathComponent("rime", isDirectory: true)
         let seedFiles = [
             ("default.custom.yaml", false),
             ("typeflow_user.schema.yaml", true),
             ("typeflow_shortcodes.schema.yaml", true),
-            ("typeflow_pinyin.schema.yaml", true),
             ("typeflow_pinyin.custom.yaml", false),
             ("typeflow_shortcodes.dict.yaml", false),
-            ("typeflow_user.dict.yaml", false)
+            ("typeflow_user.dict.yaml", false),
+            ("typeflow_pinyin.schema.yaml", true)
         ]
+        var usePersonal = false
         for (name, overwrite) in seedFiles {
             let src = bundledRime.appendingPathComponent(name)
             let dst = userDataDir.appendingPathComponent(name)
             guard fm.fileExists(atPath: src.path) else { continue }
             if name == "typeflow_pinyin.schema.yaml", var schema = try? String(contentsOf: src, encoding: .utf8),
                let start = schema.range(of: "    # 常见盲打"), let end = schema.range(of: "# 主翻译器") {
-                if UserDefaults.standard.bool(forKey: "typeflow.strictPinyin") {
+                if AppEnvironment.defaults.bool(forKey: "typeflow.strictPinyin") {
                     schema.removeSubrange(start.lowerBound..<end.lowerBound)
                 } else if let patch = try? String(contentsOf: userDataDir.appendingPathComponent("typeflow_typo.custom.yaml"), encoding: .utf8) {
                     let rules = patch.components(separatedBy: .newlines).filter {
@@ -473,7 +495,14 @@ public final class RimeEngine {
                     }
                     schema.insert(contentsOf: rules.joined(separator: "\n") + "\n", at: end.lowerBound)
                 }
-                try? schema.write(to: dst, atomically: true, encoding: .utf8)
+                let dictionary = userDataDir.appendingPathComponent("typeflow_user.dict.yaml")
+                usePersonal = (try? String(contentsOf: dictionary, encoding: .utf8)).map(Self.hasUserEntries) ?? false
+                schema = Self.preparePersonalSchema(schema, usePersonal: usePersonal)
+                if (try? String(contentsOf: dst, encoding: .utf8)) != schema {
+                    // Rime compares seconds. A rapid delete and re-add must invalidate the last generated schema.
+                    try? fm.removeItem(at: userDataDir.appendingPathComponent("build/" + name))
+                    try? schema.write(to: dst, atomically: true, encoding: .utf8)
+                }
                 continue
             }
             if overwrite && fm.fileExists(atPath: dst.path) {
@@ -483,6 +512,7 @@ public final class RimeEngine {
                 try? fm.copyItem(at: src, to: dst)
             }
         }
+        return usePersonal
     }
 
     private func mapNSEventToRimeKey(_ event: NSEvent) -> (keycode: Int32, mask: Int32)? {

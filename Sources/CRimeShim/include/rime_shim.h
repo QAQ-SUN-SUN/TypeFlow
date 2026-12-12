@@ -44,12 +44,13 @@ bool tf_rime_load(const char* dylib_path, char* err_buf, size_t err_buf_len);
 bool tf_rime_is_loaded(void);
 
 /// Initializes librime with shared_data_dir, user_data_dir, and log_dir.
-/// Runs initial maintenance/deploy and waits for completion.
+/// On macOS use_personal must match the prepared schema dependencies.
 bool tf_rime_initialize(
     const char* shared_data_dir,
     const char* user_data_dir,
     const char* log_dir,
-    const char* app_version
+    const char* app_version,
+    bool use_personal
 );
 
 /// Triggers full redeploy (e.g. after updating typeflow_user.dict.yaml).
@@ -57,7 +58,8 @@ bool tf_rime_redeploy(
     const char* shared_data_dir,
     const char* user_data_dir,
     const char* log_dir,
-    const char* app_version
+    const char* app_version,
+    bool use_personal
 );
 
 /// Finalizes librime cleanly.

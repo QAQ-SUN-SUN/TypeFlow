@@ -7,13 +7,18 @@ import Foundation
 final class DesktopUpdater: ObservableObject {
     static let shared = DesktopUpdater()
     nonisolated static let preference = "TypeFlowBackgroundUpdates"
+    nonisolated static let automaticPreference = "TypeFlowAutomaticChecks"
     @Published private(set) var status = "就绪"
     @Published private(set) var checking = false
     private var loop: Task<Void, Never>?
 
     func configure() {
         loop?.cancel()
-        guard UserDefaults.standard.bool(forKey: Self.preference) else {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: Self.automaticPreference) == nil {
+            defaults.set(defaults.bool(forKey: Self.preference), forKey: Self.automaticPreference)
+        }
+        guard defaults.bool(forKey: Self.automaticPreference) else {
             loop = nil
             return
         }
@@ -33,12 +38,16 @@ final class DesktopUpdater: ObservableObject {
         do {
             guard MacUpdateFiles.isInstalled else { throw UpdateFailure("请先将 TypeFlow.app 安装到当前用户的「资源库/Input Methods」目录。") }
             let config = ConfigStore.shared.config
-            let host = URL(string: config.hostServerURL)
+            let host = HostEndpoint.base(config.hostServerURL)
             status = "正在检查版本…"
             let asset = try await MacRelease.latest(host: host, token: config.hostAccessToken)
             try Task.checkCancellation()
             guard MacUpdateFiles.newer(asset.version, than: UpdateClient.currentAppVersion) else {
                 status = "当前已是最新版本"
+                return
+            }
+            guard UserDefaults.standard.bool(forKey: Self.preference) else {
+                status = "发现 v\(asset.version)，开启后台下载更新后可准备安装"
                 return
             }
             if MacUpdateFiles.version(MacUpdateFiles.ready) == asset.version {
@@ -49,6 +58,7 @@ final class DesktopUpdater: ObservableObject {
             let staged = try await MacUpdateFiles.download(asset, host: host, token: config.hostAccessToken)
             defer { try? FileManager.default.removeItem(at: staged.deletingLastPathComponent()) }
             try Task.checkCancellation()
+            guard UserDefaults.standard.bool(forKey: Self.preference) else { return }
             try MacUpdateFiles.publish(staged)
             status = "v\(asset.version) 已就绪，下次启动输入法时生效"
         } catch {

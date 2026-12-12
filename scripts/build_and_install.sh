@@ -50,11 +50,9 @@ rm -rf "$BUILD_APP"
 mkdir -p "$BUILD_APP/Contents/MacOS" "$BUILD_APP/Contents/Resources/rime" "$BUILD_APP/Contents/Frameworks"
 mv "$BIN_PATH" "$BUILD_APP/Contents/MacOS/${APP_NAME}"
 cp "$ROOT_DIR/Resources/Info.plist" "$BUILD_APP/Contents/Info.plist"
-if [[ -f "$ROOT_DIR/Resources/TypeFlowTemplate.pdf" ]]; then
-  cp "$ROOT_DIR/Resources/TypeFlowTemplate.pdf" "$BUILD_APP/Contents/Resources/TypeFlowTemplate.pdf"
-elif [[ -f "$ROOT_DIR/Resources/icon.png" ]]; then
-  cp "$ROOT_DIR/Resources/icon.png" "$BUILD_APP/Contents/Resources/icon.png"
-fi
+# Keep the legacy PDF URL working alongside the normal and selected artwork.
+cp "$ROOT_DIR/Resources/TypeFlowInputTemplate.tiff" "$ROOT_DIR/Resources/TypeFlowSelected.tiff" \
+  "$ROOT_DIR/Resources/TypeFlowTemplate.pdf" "$ROOT_DIR/Resources/TypeFlow.icns" "$BUILD_APP/Contents/Resources/"
 
 # Bundle Stage 1 unified Rime schema & config pack
 if [[ -d "$ROOT_DIR/rime" ]]; then
@@ -91,6 +89,14 @@ mkdir -p "$INSTALL_DIR"
 rm -rf "$INSTALL_APP"
 cp -R "$BUILD_APP" "$INSTALL_APP"
 pkill -x "$APP_NAME" 2>/dev/null || true
+# Refresh cached input-source metadata, including the icon URL used by Fn.
+swift -module-cache-path "$CACHE_DIR" -e '
+import Carbon
+import Foundation
+let app = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+let result = TISRegisterInputSource(app as CFURL)
+if result != noErr { print("TypeFlow 输入源刷新失败（\(result)），请注销并重新登录。") }
+' "$INSTALL_APP"
 
 echo ""
 echo "✅ ${APP_NAME} 已安装到: ${INSTALL_APP}"

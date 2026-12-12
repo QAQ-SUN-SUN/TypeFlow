@@ -4,13 +4,14 @@
 
 // Exercise the production shim without a TypeFlow host or a network client.
 int main(int argc, char **argv) {
-    if (argc != 4) return 2;
+    bool redeploy = argc == 5 && strcmp(argv[4], "--redeploy") == 0;
+    if (argc != 4 && !redeploy) return 2;
     char error[256] = {0};
     if (!tf_rime_load(argv[1], error, sizeof(error))) {
         fprintf(stderr, "%s\n", error);
         return 1;
     }
-    if (!tf_rime_initialize(argv[2], argv[3], argv[3], "test")) return 1;
+    if (!tf_rime_initialize(argv[2], argv[3], argv[3], "test", true)) return 1;
     TFRimeSessionId session = tf_rime_create_session();
     if (!session) return 1;
     char code[16], expected[32];
@@ -31,6 +32,12 @@ int main(int argc, char **argv) {
         }
         tf_rime_free_string(actual);
         ++count;
+        if (redeploy && count == 3) {
+            tf_rime_destroy_session(session);
+            if (!tf_rime_redeploy(argv[2], argv[3], argv[3], "test", true)) return 1;
+            session = tf_rime_create_session();
+            if (!session) return 1;
+        }
     }
     tf_rime_destroy_session(session);
     tf_rime_finalize();

@@ -5,6 +5,7 @@ import plistlib
 import tarfile
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
 import cloud_check
@@ -26,6 +27,35 @@ def request(publish=False):
 
 
 class OfflineTest(unittest.TestCase):
+    def test_mac_input_switcher_icons(self):
+        root = Path(__file__).resolve().parents[1]
+        resources = root / "Resources"
+        info = plistlib.loads((resources / "Info.plist").read_bytes())
+        build = (root / "scripts/build_and_install.sh").read_text()
+        self.assertIs(info["TISIconIsTemplate"], True)
+        template = info["tsInputMethodIconFileKey"]
+        self.assertTrue(template.endswith("Template.tiff"))
+        tiff = (resources / template).read_bytes()
+        self.assertIn(tiff[:4], (b"II*\0", b"MM\0*"))
+        app_icon = info["CFBundleIconFile"]
+        self.assertEqual((resources / app_icon).read_bytes()[:4], b"icns")
+        selected = info["tsInputMethodAlternateIconFileKey"]
+        self.assertNotEqual(selected, template)
+        self.assertEqual((resources / selected).read_bytes()[:4], tiff[:4])
+        self.assertEqual(info["TISIconLabels"]["Primary"], "TF")
+        for name in (template, selected, "TypeFlowTemplate.pdf", app_icon):
+            self.assertIn("Resources/" + name, build)
+
+    def test_desktop_development_versions_match(self):
+        root = Path(__file__).resolve().parents[1]
+        mac = plistlib.loads((root / "Resources/Info.plist").read_bytes())["CFBundleShortVersionString"]
+        windows = ET.parse(root / "windows/TypeFlow.csproj").findtext("./PropertyGroup/Version")
+        self.assertEqual(mac, windows)
+        self.assertRegex(mac, r"^\d+\.\d+\.\d+$")
+        self.assertIn('?? "' + mac + '"', (root / "Sources/TypeFlow/UpdateClient.swift").read_text())
+        self.assertIn(': "' + windows + '"', (root / "windows/Core/UpdateManager.cs").read_text())
+        self.assertIn("Print :CFBundleShortVersionString", (root / "scripts/package_macos.sh").read_text())
+
     def test_source_archive(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "src.tar.gz"
