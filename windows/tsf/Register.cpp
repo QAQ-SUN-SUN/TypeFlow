@@ -14,6 +14,7 @@
 namespace typeflow::tsf {
 namespace {
 
+#ifdef _WIN64
 const std::array<GUID, 5>& GetSupportCategories() noexcept {
     static const std::array<GUID, 5> kSupportCategories = {
         GUID_TFCAT_TIP_KEYBOARD,
@@ -45,6 +46,8 @@ struct ComScope final {
         }
     }
 };
+
+#endif
 
 std::wstring GuidToString(REFGUID guid) {
     wchar_t buf[64] = {};
@@ -78,10 +81,10 @@ std::wstring GetDllPath() {
 }
 
 HRESULT RegisterComClsid(const std::wstring& clsidStr, const std::wstring& dllPath) {
-    const std::wstring clsidKeyPath = L"CLSID\\" + clsidStr;
+    const std::wstring clsidKeyPath = L"Software\\Classes\\CLSID\\" + clsidStr;
     HKEY hClsidKey = nullptr;
     LONG status = RegCreateKeyExW(
-        HKEY_CLASSES_ROOT,
+        HKEY_LOCAL_MACHINE,
         clsidKeyPath.c_str(),
         0,
         nullptr,
@@ -151,6 +154,7 @@ HRESULT RegisterComClsid(const std::wstring& clsidStr, const std::wstring& dllPa
     return status == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(status);
 }
 
+#ifdef _WIN64
 HRESULT RegisterProfiles(const std::wstring& dllPath) noexcept {
     ITfInputProcessorProfileMgr* pProfileMgr = nullptr;
     HRESULT hr = CoCreateInstance(
@@ -272,9 +276,11 @@ void UnregisterCategories() noexcept {
     }
 }
 
+#endif
+
 HRESULT UnregisterComClsid(const std::wstring& clsidStr) {
-    const std::wstring clsidKeyPath = L"CLSID\\" + clsidStr;
-    const LONG status = RegDeleteTreeW(HKEY_CLASSES_ROOT, clsidKeyPath.c_str());
+    const std::wstring clsidKeyPath = L"Software\\Classes\\CLSID\\" + clsidStr;
+    const LONG status = RegDeleteTreeW(HKEY_LOCAL_MACHINE, clsidKeyPath.c_str());
     if (status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND) {
         return S_OK;
     }
@@ -292,6 +298,11 @@ HRESULT RegisterServer() noexcept {
         }
 
         HRESULT hr = RegisterComClsid(clsidStr, dllPath);
+#ifndef _WIN64
+        // WOW64 redirects CLSID. Only the native DLL owns the shared TIP,
+        // category list and user keyboard selection, including during rollback.
+        return hr;
+#else
         if (FAILED(hr)) {
             return hr;
         }
@@ -301,9 +312,10 @@ HRESULT RegisterServer() noexcept {
             return com.hr;
         }
 
+        // The installer owns rollback. A failed repair must never uninstall
+        // the pre-existing profile or remove it from the user's list.
         hr = RegisterProfiles(dllPath);
         if (FAILED(hr)) {
-            UnregisterServer();
             return hr;
         }
 
@@ -311,10 +323,8 @@ HRESULT RegisterServer() noexcept {
         if (SUCCEEDED(hr)) {
             hr = SetUserProfileEnabled(true);
         }
-        if (FAILED(hr)) {
-            UnregisterServer();
-        }
         return hr;
+#endif
     } catch (...) {
         return E_OUTOFMEMORY;
     }
@@ -322,12 +332,13 @@ HRESULT RegisterServer() noexcept {
 
 HRESULT UnregisterServer() noexcept {
     try {
+#ifdef _WIN64
         ComScope com;
-        if (SUCCEEDED(com.hr)) {
-            SetUserProfileEnabled(false);
-            UnregisterCategories();
-            UnregisterProfiles();
-        }
+        if (FAILED(com.hr)) return com.hr;
+        SetUserProfileEnabled(false);
+        UnregisterCategories();
+        UnregisterProfiles();
+#endif
 
         const std::wstring clsidStr = GuidToString(CLSID_TypeFlowTextService);
         if (clsidStr.empty()) {

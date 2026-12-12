@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using TypeFlow.Core;
 using TypeFlow.Native;
 
+TsfPackageTests.Run();
 var updateHost = QuietAppUpdate.UpdateHost("test.invalid:8788");
 var localAsset = new Uri("http://test.invalid:8788/v1/updates/download/1");
 if (QuietAppUpdate.AllowedDownload(localAsset, updateHost, false) ||

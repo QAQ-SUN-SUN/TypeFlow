@@ -24,6 +24,9 @@ public sealed class UpdateAssetInfo
     [JsonPropertyName("tsf_dll_sha256")]
     public string TsfDllSha256 { get; set; } = "";
 
+    [JsonPropertyName("tsf_x86_dll_sha256")]
+    public string TsfX86DllSha256 { get; set; } = "";
+
     [JsonPropertyName("size")]
     public long Size { get; set; }
 }
@@ -264,14 +267,53 @@ public sealed class UpdateManager
         }
     }
 
+    private const string TsfDll = "TypeFlowTSF.dll";
+
+    private static bool MatchesDll(string path, string hash) =>
+        File.Exists(path) && string.Equals(ComputeSha256(path), hash, StringComparison.OrdinalIgnoreCase);
+
+    // An older host may strip the WOW64 hash even from a new package.
+    // Only the verified ZIP can tell us that a release really is x64-only.
+    internal static bool TsfIsCurrent(string root, UpdateAssetInfo asset) =>
+        !string.IsNullOrEmpty(asset.TsfDllSha256) && !string.IsNullOrEmpty(asset.TsfX86DllSha256) &&
+        MatchesDll(Path.Combine(root, TsfDll), asset.TsfDllSha256) &&
+        MatchesDll(Path.Combine(root, "x86", TsfDll), asset.TsfX86DllSha256);
+
+    internal static bool TsfNeedsInstall(string root, string folder, UpdateAssetInfo asset)
+    {
+        var dll = Path.Combine(folder, TsfDll);
+        var wow = Path.Combine(folder, "x86", TsfDll);
+        var manifest = Path.Combine(folder, "tsf-hashes.json");
+        var common = Path.Combine(folder, "tsf_common.ps1");
+        var dual = File.Exists(wow) || File.Exists(manifest) || File.Exists(common) || !string.IsNullOrEmpty(asset.TsfX86DllSha256);
+        if (!File.Exists(Path.Combine(folder, "install_tsf.ps1")) || !File.Exists(dll) ||
+            (dual && (!File.Exists(wow) || !File.Exists(common) || !File.Exists(manifest))))
+            throw new InvalidDataException("TSF 更新包缺少组件。");
+
+        var nativeHash = ComputeSha256(dll);
+        var wowHash = dual ? ComputeSha256(wow) : "";
+        static bool Same(string actual, string? expected) => actual.Equals(expected, StringComparison.OrdinalIgnoreCase);
+        if ((!string.IsNullOrEmpty(asset.TsfDllSha256) && !Same(nativeHash, asset.TsfDllSha256)) ||
+            (!string.IsNullOrEmpty(asset.TsfX86DllSha256) && !Same(wowHash, asset.TsfX86DllSha256)))
+            throw new InvalidDataException("TSF 更新包不完整或组件校验失败。");
+        if (dual)
+        {
+            var hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllBytes(manifest));
+            if (hashes == null || !Same(nativeHash, hashes.GetValueOrDefault("x64")) ||
+                !Same(wowHash, hashes.GetValueOrDefault("x86")))
+                throw new InvalidDataException("TSF 组件与包内校验清单不一致。");
+        }
+        return !MatchesDll(Path.Combine(root, TsfDll), nativeHash) ||
+            (dual && !MatchesDll(Path.Combine(root, "x86", TsfDll), wowHash));
+    }
+
     private async Task UpdateInstalledTsfAsync(TypeFlowConfig config, UpdateAssetInfo? asset,
         bool confirmedHttp, Action<string>? onProgress, CancellationToken ct)
     {
-        var installed = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            "TypeFlow", "TypeFlowTSF.dll");
-        if (asset == null || !File.Exists(installed) || string.IsNullOrWhiteSpace(asset.Url)) return;
-        if (!string.IsNullOrEmpty(asset.TsfDllSha256) &&
-            string.Equals(ComputeSha256(installed), asset.TsfDllSha256, StringComparison.OrdinalIgnoreCase)) return;
+        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "TypeFlow");
+        if (asset == null || string.IsNullOrWhiteSpace(asset.Url) ||
+            (!File.Exists(Path.Combine(root, TsfDll)) && !File.Exists(Path.Combine(root, "x86", TsfDll))) ||
+            TsfIsCurrent(root, asset)) return;
 
         var host = QuietAppUpdate.UpdateHost(config.HostUrl);
         if (!Uri.TryCreate(asset.Url, UriKind.Absolute, out var download) || !QuietAppUpdate.AllowedDownload(download, host, confirmedHttp) ||
@@ -288,10 +330,8 @@ public sealed class UpdateManager
             var folder = Path.Combine(workDir.FullName, "tsf");
             ZipFile.ExtractToDirectory(zip, folder);
             var script = Path.Combine(folder, "install_tsf.ps1");
-            var dll = Path.Combine(folder, "TypeFlowTSF.dll");
-            if (!File.Exists(script) || !File.Exists(dll) || (!string.IsNullOrEmpty(asset.TsfDllSha256) &&
-                !string.Equals(ComputeSha256(dll), asset.TsfDllSha256, StringComparison.OrdinalIgnoreCase)))
-                throw new InvalidDataException("TSF 更新包不完整或组件校验失败。");
+            var dll = Path.Combine(folder, TsfDll);
+            if (!TsfNeedsInstall(root, folder, asset)) return;
             onProgress?.Invoke("请确认管理员授权以更新 TSF 组件…");
             var start = new ProcessStartInfo(QuietAppUpdate.PowerShell)
             {
@@ -299,8 +339,11 @@ public sealed class UpdateManager
             };
             foreach (var arg in new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-DllPath", dll })
                 start.ArgumentList.Add(arg);
+            ct.ThrowIfCancellationRequested();
             using var proc = Process.Start(start) ?? throw new InvalidOperationException("无法启动 TSF 安装程序。");
-            await proc.WaitForExitAsync(ct);
+            // After UAC approval the elevated transaction owns the extracted
+            // files until it commits or rolls back, even if the caller cancels.
+            await proc.WaitForExitAsync();
             if (proc.ExitCode != 0) throw new InvalidOperationException("TSF 组件安装失败，已取消重启。");
         }
         finally
