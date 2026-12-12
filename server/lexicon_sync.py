@@ -115,6 +115,10 @@ class LexiconSyncStore:
     def lexicon_path(self) -> Path:
         return self._data_dir / "lexicon_sync.json"
 
+    def revision(self) -> int:
+        with self._lock:
+            return self._version
+
     def update_data_dir(self, data_dir: Path) -> None:
         with self._lock:
             new_dir = Path(data_dir)
@@ -193,13 +197,20 @@ class LexiconSyncStore:
         if existing is not None:
             existing_ts = int(existing.get("updated_at", 0))
             if int(existing.get("learning_blocked_until", 0)) > time.time():
+                # A local pin or asynchronous pinyin completion may arrive while
+                # hidden. Retain it without publishing a live sync entry.
+                if source_clean == "pinned" and dev_clean == "host-memory":
+                    existing.update(source="pinned", note=note_clean, learning_restore_pin=True,
+                                    pinyin=rime_py, compact_pinyin=comp_py, weight=weight_val)
+                    self._save_locked()
                 return None
             # Tombstone guard: ignore stale offline upsert older than a recorded delete
             if existing.get("deleted") and updated_at is not None and now_ts < existing_ts:
                 return None
 
             self._version += 1
-            if existing.pop("learning_blocked_until", None) is not None:
+            if (existing.pop("learning_blocked_until", None) is not None
+                    and not existing.pop("learning_restore_pin", False)):
                 existing["weight"] = 0
                 existing["source"] = source_clean
                 existing["note"] = ""
@@ -280,7 +291,9 @@ class LexiconSyncStore:
         if entry is None:
             return None
         if entry.get("deleted"):
-            return dict(entry)
+            if not entry.get("learning_blocked_until") or entry.get("source") != "pinned":
+                return dict(entry)
+            entry["learning_restore_pin"] = False
 
         now_ts = int(updated_at) if updated_at is not None else int(time.time())
         self._version += 1
@@ -315,12 +328,37 @@ class LexiconSyncStore:
             expires = deleted_at + LEARNING_TOMBSTONE_TTL
             if int(entry.get("learning_blocked_until", 0)) >= expires:
                 return
+            if entry.get("source") == "pinned" and not entry.get("learning_blocked_until"):
+                entry["learning_restore_pin"] = not entry.get("deleted")
             self._version += 1
             entry.update(
                 deleted=True, device_id=device_id, version=self._version,
                 updated_at=max(deleted_at, int(entry.get("updated_at", 0))),
                 learning_blocked_until=expires,
             )
+            self._save_locked()
+
+    def reconcile_learning_block(self, term: str, remaining: Dict[str, int]) -> None:
+        """Keep any overlapping whole-term or code block, otherwise release the sync guard."""
+        with self._lock:
+            entry = self._find_by_term_locked(term)
+            if not entry or "learning_blocked_until" not in entry:
+                return
+            expires = max(remaining.get("", 0), remaining.get(entry["compact_pinyin"], 0))
+            if expires:
+                entry["learning_blocked_until"] = expires
+            else:
+                entry.pop("learning_blocked_until")
+                # Older snapshots predate learning_restore_pin.
+                if entry.pop("learning_restore_pin", entry.get("source") == "pinned"):
+                    entry["deleted"] = False
+                else:
+                    # Keep the sync deletion, but let a fresh upsert start at its own weight.
+                    entry["weight"] = 0
+                    entry["note"] = ""
+                    entry["source"] = "client_sync"
+            self._version += 1
+            entry.update(version=self._version, updated_at=int(time.time()))
             self._save_locked()
 
     def list_entries(self, include_deleted: bool = False) -> Dict[str, Any]:
