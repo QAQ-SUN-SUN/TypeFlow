@@ -39,7 +39,11 @@ class OfflineTest(unittest.TestCase):
         self.assertIn(tiff[:4], (b"II*\0", b"MM\0*"))
         app_icon = info["CFBundleIconFile"]
         self.assertEqual((resources / app_icon).read_bytes()[:4], b"icns")
-        for name in (template, app_icon):
+        selected = info["tsInputMethodAlternateIconFileKey"]
+        self.assertNotEqual(selected, template)
+        self.assertEqual((resources / selected).read_bytes()[:4], tiff[:4])
+        self.assertEqual(info["TISIconLabels"]["Primary"], "TF")
+        for name in (template, selected, "TypeFlowTemplate.pdf", app_icon):
             self.assertIn("Resources/" + name, build)
 
     def test_desktop_development_versions_match(self):

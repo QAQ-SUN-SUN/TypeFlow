@@ -5,6 +5,11 @@ import Carbon
 let identifier = "com.local.inputmethod.TypeFlow"
 let launcher = URL(fileURLWithPath: "build/TypeFlow.app", isDirectory: true)
 let installed = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Input Methods/TypeFlow.app")
+if CommandLine.arguments.contains("--icons-only") {
+    verifySwitcherIcon()
+    print("通过：TypeFlow 的输入源已注册，常规、白色选中和兼容图标均使用声波图案")
+    exit(0)
+}
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 150),
@@ -29,6 +34,28 @@ func inputSource() -> NSRunningApplication? {
     return processes.first
 }
 
+// Older menu processes can keep the former PDF URL across an app upgrade.
+// Compare the actual silhouettes, not just the bundle's registered filename.
+func iconMask(_ url: URL, pixels: Int, highlighted: Bool = false) -> [Bool] {
+    guard let image = NSImage(contentsOf: url), image.size == NSSize(width: 16, height: 16),
+          let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
+                                       bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                       colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+          let context = NSGraphicsContext(bitmapImageRep: bitmap) else { fail("无法读取图标 " + url.lastPathComponent) }
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    NSGraphicsContext.current = context
+    image.draw(in: NSRect(x: 0, y: 0, width: pixels, height: pixels))
+    return (0..<(pixels * pixels)).map {
+        guard let color = bitmap.colorAt(x: $0 % pixels, y: $0 / pixels),
+              color.alphaComponent > 0.5 else { return false }
+        if highlighted && min(color.redComponent, color.greenComponent, color.blueComponent) < 0.95 {
+            fail("选中图标缺少白色前景")
+        }
+        return true
+    }
+}
+
 func verifySwitcherIcon() {
     let filter = [kTISPropertyInputSourceID as String: identifier] as CFDictionary
     let sources = TISCreateInputSourceList(filter, false).takeRetainedValue() as! [TISInputSource]
@@ -43,6 +70,18 @@ func verifySwitcherIcon() {
           image.size == NSSize(width: 16, height: 16),
           Set(image.representations.map(\.pixelsWide)).isSuperset(of: [16, 32])
     else { fail("系统输入源图标路径、模板标记或分辨率异常") }
+    let legacy = expected.deletingLastPathComponent().appendingPathComponent("TypeFlowTemplate.pdf")
+    guard let alternate = bundle.object(forInfoDictionaryKey: "tsInputMethodAlternateIconFileKey") as? String,
+          let selected = bundle.resourceURL?.appendingPathComponent(alternate) else { fail("未声明选中图标") }
+    for pixels in [16, 32] {
+        let mask = iconMask(expected, pixels: pixels)
+        let middle = mask[(pixels * pixels / 2)..<(pixels * pixels / 2 + pixels)]
+        let bars = zip(middle, middle.dropFirst()).filter { !$0 && $1 }.count
+        guard bars == 5, mask == iconMask(legacy, pixels: pixels),
+              mask == iconMask(selected, pixels: pixels, highlighted: true) else {
+            fail("常规、选中和兼容图标在 \(pixels) 像素下未同时显示五条声波")
+        }
+    }
 }
 
 func verifySettings(owner: pid_t, deadline: TimeInterval) {

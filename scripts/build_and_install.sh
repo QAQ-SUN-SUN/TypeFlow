@@ -50,10 +50,9 @@ rm -rf "$BUILD_APP"
 mkdir -p "$BUILD_APP/Contents/MacOS" "$BUILD_APP/Contents/Resources/rime" "$BUILD_APP/Contents/Frameworks"
 mv "$BIN_PATH" "$BUILD_APP/Contents/MacOS/${APP_NAME}"
 cp "$ROOT_DIR/Resources/Info.plist" "$BUILD_APP/Contents/Info.plist"
-# Include both system input-switcher and app icons before signing.
-cp "$ROOT_DIR/Resources/TypeFlowInputTemplate.tiff" "$ROOT_DIR/Resources/TypeFlow.icns" "$BUILD_APP/Contents/Resources/"
-# macOS can retain the previous input-source URL until it refreshes its registry.
-cp "$ROOT_DIR/Resources/TypeFlowTemplate.pdf" "$BUILD_APP/Contents/Resources/"
+# Keep the legacy PDF URL working alongside the normal and selected artwork.
+cp "$ROOT_DIR/Resources/TypeFlowInputTemplate.tiff" "$ROOT_DIR/Resources/TypeFlowSelected.tiff" \
+  "$ROOT_DIR/Resources/TypeFlowTemplate.pdf" "$ROOT_DIR/Resources/TypeFlow.icns" "$BUILD_APP/Contents/Resources/"
 
 # Bundle Stage 1 unified Rime schema & config pack
 if [[ -d "$ROOT_DIR/rime" ]]; then

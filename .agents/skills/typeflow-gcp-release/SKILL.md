@@ -47,7 +47,7 @@ description: 处理 TypeFlow 的 GCP Cloud Build Linux 测试、Windows 标签�
 
 ## 验收并汇报
 
-Mac 包签名前须包含 `Info.plist` 声明的 `TypeFlowInputTemplate.tiff` 和 `TypeFlow.icns`。核对 `TISIconIsTemplate` 已启用，安装后在 Fn 输入源列表检查声波图标。旧版应用需替换，Mac 构建任务从提交读取打包脚本，无需更新已安装的后台任务。
+Mac 包签名前须包含 `Info.plist` 声明的常规图标 `TypeFlowInputTemplate.tiff`、选中图标 `TypeFlowSelected.tiff`、应用图标 `TypeFlow.icns` 和兼容旧路径的 `TypeFlowTemplate.pdf`。核对 `TISIconIsTemplate` 已启用。安装后按使用说明运行 `build/SettingsInput --icons-only`，再目视检查菜单栏和光标旁 Fn 列表的未选中、蓝底选中两种状态。旧版应用需替换，Mac 构建任务从提交读取打包脚本，无需更新已安装的后台任务。
 
 用发布前记录的 SHA 执行 `python .agents/skills/typeflow-gcp-release/scripts/check_release.py vX.Y.Z --verify-sha <SHA>`。仅 `verified` 表示正式版、远端提交、八个附件和两份元数据相互一致。脚本使用 GitHub 提供的文件摘要，只下载更新清单和校验文件。若要求验证二进制内容，另行下载附件计算 SHA-256，核对 TSF 包内两种架构与更新清单，按目标平台测试安装或升级。
 

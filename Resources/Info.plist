@@ -21,7 +21,7 @@
     <key>CFBundleShortVersionString</key>
     <string>0.8.1</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>3</string>
     <key>LSBackgroundOnly</key>
     <true/>
     <key>LSMinimumSystemVersion</key>
@@ -39,6 +39,13 @@
     <true/>
     <key>tsInputMethodIconFileKey</key>
     <string>TypeFlowInputTemplate.tiff</string>
+    <key>tsInputMethodAlternateIconFileKey</key>
+    <string>TypeFlowSelected.tiff</string>
+    <key>TISIconLabels</key>
+    <dict>
+        <key>Primary</key>
+        <string>TF</string>
+    </dict>
     <key>TISInputSourceID</key>
     <string>com.local.inputmethod.TypeFlow</string>
     <key>TISIntendedLanguage</key>
