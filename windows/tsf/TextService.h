@@ -123,8 +123,16 @@ private:
     Microsoft::WRL::ComPtr<ITfComposition> composition;
     int LocalKeyCode(WPARAM vk, LPARAM flags) const;
     bool HandleLocalKey(ITfContext* context, int key);
-    bool WriteLocal(ITfContext* context, const std::wstring& text, bool finish);
+    bool WriteLocal(ITfContext* context, const std::wstring& text, bool finish, bool watchTail = false);
     void ReleaseLocal();
+    bool AllowsLocalInput(ITfContext* context);
+    void CheckTail();
+    void ClearTail();
+    Microsoft::WRL::ComPtr<ITfRange> tailRange;
+    Microsoft::WRL::ComPtr<ITfContext> tailContext;
+    std::wstring tailWord;
+    ULONGLONG tailDeadline = 0;
+    int backspaces = 0;
     LONG m_cRef;
     ITfThreadMgr* m_pThreadMgr;
     TfClientId m_tfClientId;

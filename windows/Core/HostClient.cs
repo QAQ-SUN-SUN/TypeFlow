@@ -5,6 +5,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using TypeFlow.Native;
 
 namespace TypeFlow.Core;
 
@@ -278,14 +279,20 @@ public sealed partial class HostClient
         string original,
         string rejected,
         string accepted,
-        CancellationToken ct = default, ClientLatencySample? timing = null)
+        CancellationToken ct = default, ClientLatencySample? timing = null, nint sourceWindow = default)
     {
-        if (!config.EnableLearning || !ConfigStore.Shared.Config.EnableLearning) return;
-        if (new[] { original, rejected, accepted }.Any(value => LocalPrivacyGate.IsSensitive(value ?? "")) || string.IsNullOrWhiteSpace(outcome)) return;
-        if (await Task.Run(() => LocalPrivacyGate.BlocksForeground(), ct).ConfigureAwait(false)) return;
+        if (!config.EnableAiFeedback || string.IsNullOrWhiteSpace(outcome)) return;
+        if (sourceWindow == 0) sourceWindow = Win32Api.GetForegroundWindow();
+        var process = WindowsAppCategory.ProcessName(sourceWindow);
+        if (!LearningPolicy.AllowsApp(config, process) || !LearningPolicy.AllowsText(config, original, rejected, accepted) ||
+            await Task.Run(() => LocalPrivacyGate.BlocksForeground(sourceWindow), ct).ConfigureAwait(false)) return;
+        var current = ConfigStore.Shared.Config;
+        if (!current.EnableAiFeedback || config.LearningRevision != current.LearningRevision || !LearningPolicy.SameHost(config, current) ||
+            !LearningPolicy.AllowsApp(current, process) || !LearningPolicy.AllowsText(current, original, rejected, accepted)) return;
 
-        if (outcome is "accepted_first" or "accepted_other" && original.Length <= 64 && accepted.Length is >= 2 and <= 8)
-            LearningSyncManager.Shared.Record(new { type = "ai_fix", raw_code = original, accepted }, config);
+        if (config.EnableLearningUpload &&
+            LearningPolicy.AiCorrection(outcome, selectedIndex, original, rejected, accepted) is { } correction)
+            LearningSyncManager.Shared.Record(correction, config, process!);
         await SendFeedbackPayloadAsync(config, new
         {
             request_id = requestId ?? "",
@@ -300,7 +307,10 @@ public sealed partial class HostClient
 
     internal Task SendTimingAsync(TypeFlowConfig config, string requestId, ClientLatencySample timing)
     {
-        if (!config.EnableLearning || !ConfigStore.Shared.Config.EnableLearning || string.IsNullOrWhiteSpace(requestId)) return Task.CompletedTask;
+        var current = ConfigStore.Shared.Config;
+        if (!config.EnableAiFeedback || !current.EnableAiFeedback || !LearningPolicy.SameHost(config, current) ||
+            config.LearningRevision != current.LearningRevision ||
+            string.IsNullOrWhiteSpace(requestId)) return Task.CompletedTask;
 
         return SendFeedbackPayloadAsync(config, new { request_id = requestId, timing }, CancellationToken.None);
     }

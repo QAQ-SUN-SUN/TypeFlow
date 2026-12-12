@@ -108,7 +108,8 @@ internal static class LocalInputTests
                     "Mixed-case composition and raw commit");
                 foreach (char key in "shi") engine.Key(key);
                 var second = engine.Key('+');
-                Check(second is { Page: 1, Commit: "", Items.Length: >= 2 }, "Plus pages without committing");
+                Check(second is { Page: 1, PageSize: 5, Commit: "", Items.Length: >= 2 } &&
+                    CompositionLearning.DisplayRank(second.Page, second.PageSize, 0) == 6, "Actual second-page display rank");
                 Check(engine.Key('2', asciiPunct: true)?.Commit == second!.Items[1],
                     "Number selects from visible page even when punctuation preference changes");
                 foreach (char key in "shi") engine.Key(key);

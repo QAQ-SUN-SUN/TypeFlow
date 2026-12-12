@@ -628,6 +628,9 @@ public sealed partial class TsfIpcServer : IDisposable
             var primaryText = result.Candidates.Count > 0 ? result.Candidates[0] : "";
             var session = new ActiveSession
             {
+                RequestId = result.RequestId,
+                RequestConfig = config,
+                SourceWindow = sourceWindow,
                 Action = action,
                 OriginalText = text,
                 Candidates = result.Candidates,
@@ -655,7 +658,8 @@ public sealed partial class TsfIpcServer : IDisposable
                 ["latencyMs"] = result.TotalMs,
                 ["requestId"] = result.RequestId
             };
-            if (timing != null && !linkedCts.IsCancellationRequested &&
+            if (config.EnableAiFeedback && LearningPolicy.AllowsApp(config, WindowsAppCategory.ProcessName(sourceWindow)) &&
+                LearningPolicy.AllowsText(config, text, primaryText) && timing != null && !linkedCts.IsCancellationRequested &&
                 !string.IsNullOrWhiteSpace(result.RequestId) && TryTrackCommit(result.RequestId, timing, config))
             {
                 payload["timingTracked"] = true;
@@ -732,15 +736,14 @@ public sealed partial class TsfIpcServer : IDisposable
 
         if (!string.IsNullOrWhiteSpace(outcome))
         {
-            var config = ConfigStore.Shared.Config.Clone();
-            _ = HostClient.Shared.SendFeedbackAsync(
-                config,
-                requestId,
-                outcome,
-                selectedIndex,
-                original,
-                rejected,
-                accepted);
+            ActiveSession? session;
+            lock (_stateLock) session = _activeTsfSession;
+            if (session?.RequestConfig == null || session.RequestId != requestId || session.OriginalText != original ||
+                selectedIndex < 0 || selectedIndex >= session.Candidates.Count ||
+                outcome != "reverted" && (session.Candidates[selectedIndex] != accepted || session.Candidates[0] != rejected))
+                return "{\"ok\":true}";
+            _ = HostClient.Shared.SendFeedbackAsync(session.RequestConfig, requestId, outcome, selectedIndex,
+                original, rejected, accepted, sourceWindow: session.SourceWindow);
 
             if (string.Equals(outcome, "accepted_first", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(outcome, "accepted_other", StringComparison.OrdinalIgnoreCase)
@@ -748,6 +751,7 @@ public sealed partial class TsfIpcServer : IDisposable
             {
                 lock (_stateLock)
                 {
+                    if (_activeTsfSession != session) return "{\"ok\":true}";
                     _activeTsfSession = null;
                 }
                 HideHud?.Invoke();

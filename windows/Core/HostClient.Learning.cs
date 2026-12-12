@@ -44,7 +44,7 @@ public sealed partial class HostClient
             "&text=" + Uri.EscapeDataString(term), privateFields: [term, code]);
     }
 
-    internal Task SendEvents(TypeFlowConfig c, JsonElement[] events) =>
+    internal Task<string> SendEvents(TypeFlowConfig c, JsonElement[] events, CancellationToken token) =>
         LearningRequest(c, HttpMethod.Post, "/v1/learning/events", new { device_id = "windows", events },
-            events.SelectMany(LearningSyncManager.TextFields));
+            events.SelectMany(LearningSyncManager.TextFields), token);
 }

@@ -20,6 +20,7 @@ struct TransformResponse {
 struct LocalReply {
     bool handled = false;
     std::wstring preedit, commit;
+    bool watchTail = false;
 };
 
 class PipeBridge final {
