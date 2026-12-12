@@ -57,6 +57,11 @@ internal static class LocalInputTests
             Check(new LocalCandidateReranker(cache).Rank(["次", "词"], "ci", "新")[0] == 0, "Synced deletion removes local boosts");
 
             string templates = Path.Combine(AppContext.BaseDirectory, "rime");
+            Check(!RimeEngine.HasUserEntries([]) &&
+                !RimeEngine.HasUserEntries(["---", "name: typeflow_user", "...", "  # comment\tignored", " "]) &&
+                RimeEngine.HasUserEntries(["---", "import_tables:", "  - custom", "..."]) &&
+                RimeEngine.HasUserEntries(["---", "...", "同步词\ttong bu ci\t1000"]),
+                "Distinguish empty syncs from imported and inline dictionaries");
             var schema = File.ReadAllText(Path.Combine(templates, "typeflow_pinyin.schema.yaml"));
             const string patch = "    - derive/fud$/fu/\n    - bogus";
             var strict = RimeEngine.PrepareSchema(schema, true, patch);
@@ -82,8 +87,9 @@ internal static class LocalInputTests
             {
                 File.Copy(dll, Path.Combine(path, "rime.dll"));
                 Directory.CreateDirectory(Path.Combine(path, "user"));
-                File.WriteAllText(Path.Combine(path, "user", "typeflow_user.dict.yaml"),
-                    "---\nname: typeflow_user\nversion: '1'\nsort: by_weight\n...\n同步词\ttong bu ci\t1000\n");
+                var dictionary = Path.Combine(path, "user", "typeflow_user.dict.yaml");
+                const string empty = "---\nname: typeflow_user\nversion: '1'\nsort: by_weight\n...\n# No entries\n";
+                File.WriteAllText(dictionary, empty);
                 var data = Directory.CreateDirectory(Path.Combine(path, "data")).FullName;
                 File.WriteAllText(Path.Combine(data, "default.yaml"), "config_version: '1'\nkey_binder: {bindings: []}\npunctuator: {half_shape: {}}\nrecognizer: {patterns: {}}\nschema_list:\n  - schema: typeflow_pinyin\n");
                 File.WriteAllText(Path.Combine(data, "rime_ice.dict.yaml"), "---\nname: rime_ice\nversion: '1'\nsort: by_weight\n...\n你好\tni hao\t100\n你\tni\t99\n好\thao\t99\n");
@@ -92,9 +98,24 @@ internal static class LocalInputTests
                 File.WriteAllText(Path.Combine(data, "melt_eng.dict.yaml"), "---\nname: melt_eng\nversion: '1'\nsort: by_weight\n...\nhello\thello\t1\n");
                 File.Copy(Path.Combine(templates, "typeflow_shortcodes.schema.yaml"), Path.Combine(data, "melt_eng.schema.yaml"));
                 File.WriteAllText(Path.Combine(data, "melt_eng.schema.yaml"), File.ReadAllText(Path.Combine(data, "melt_eng.schema.yaml")).Replace("typeflow_shortcodes", "melt_eng"));
+                RimeEngine.Output? result = null;
+                async Task CheckEmptyDictionary()
+                {
+                    await Deploy(engine);
+                    Check(engine.Ready, "Empty user dictionary: " + engine.Status);
+                    Check(File.ReadAllText(dictionary) == empty, "Do not modify the synced dictionary");
+                    foreach (char key in "nihao") result = engine.Key(key);
+                    Check(result?.Items.Contains("你好") == true && engine.Key(' ')?.Commit == "你好",
+                        "Base dictionary candidates and space commit with no personal entries");
+                    foreach (char key in "tongbuci") result = engine.Key(key);
+                    Check(result?.Items.Contains("同步词") != true, "Removed terms must not leak from a compiled table");
+                    engine.Key(0xff1b);
+                    engine.SetComposing(false);
+                }
+                await CheckEmptyDictionary();
+                File.WriteAllText(dictionary, empty + "同步词\ttong bu ci\t1000\n");
                 await Deploy(engine);
                 Check(engine.Ready, engine.Status);
-                RimeEngine.Output? result = null;
                 foreach (char key in "nihao") result = engine.Key(key);
                 Check(result?.Items.Contains("你好") == true, "Native Rime lookup");
                 Check(engine.Key(0xff0d) is { Commit: "nihao", Preedit: "" }, "Return commits unsegmented raw input");
@@ -133,7 +154,10 @@ internal static class LocalInputTests
                 await WaitReady(engine);
                 foreach (char key in "tongbuci") result = engine.Key(key);
                 Check(result?.Items.Contains("同步词") == true, "Synced dictionary survived redeployment");
+                engine.Key(0xff1b);
                 engine.SetComposing(false);
+                File.WriteAllText(dictionary, empty);
+                await CheckEmptyDictionary();
                 await CheckIdleFocus(engine);
                 Console.WriteLine("Official x64 Rime deployed, committed 你好 and loaded the synced dictionary after redeployment.");
             }
