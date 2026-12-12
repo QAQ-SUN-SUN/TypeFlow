@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-SERVER_VERSION = "0.5.1"
+SERVER_VERSION = "0.6.0"
 DEFAULT_REPO = "QAQ-SUN-SUN/TypeFlow"
 DEFAULT_CHANNEL = "stable"
 DEFAULT_CACHE_TTL_SECONDS = 600
