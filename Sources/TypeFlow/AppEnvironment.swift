@@ -1,17 +1,26 @@
 import Foundation
 
-/// A copy opened from the build folder must not register a second IMK server
-/// or read and write the running input source's learning queue and Rime files.
 enum AppEnvironment {
+    private static let installDirectories = [
+        NSHomeDirectory() + "/Library/Input Methods",
+        "/Library/Input Methods",
+        "/Network/Library/Input Methods"
+    ]
+
     static func isInputSource(at bundle: URL) -> Bool {
-        let parent = bundle.standardizedFileURL.deletingLastPathComponent().path
-        return parent == NSHomeDirectory() + "/Library/Input Methods"
-            || parent == "/Library/Input Methods"
-            || parent == "/Network/Library/Input Methods"
+        installDirectories.contains(bundle.standardizedFileURL.deletingLastPathComponent().path)
     }
 
-    static let preview = !isInputSource(at: Bundle.main.bundleURL)
-    static let defaults = preview ? UserDefaults(suiteName: "com.local.TypeFlow.SettingsPreview")! : .standard
-    static let dataDirectory = URL.applicationSupportDirectory
-        .appending(path: preview ? "TypeFlow/SettingsPreview" : "TypeFlow", directoryHint: .isDirectory)
+    static func settingsTarget(version: (URL) -> String? = MacUpdateFiles.version) -> URL? {
+        for directory in installDirectories {
+            let app = URL(fileURLWithPath: directory).appendingPathComponent("TypeFlow.app")
+            guard let installed = version(app) else { continue }
+            // An older user installation takes priority over a system-wide copy.
+            return MacUpdateFiles.newer("0.8.1", than: installed) ? nil : app
+        }
+        return nil
+    }
+
+    static let defaults = UserDefaults.standard
+    static let dataDirectory = URL.applicationSupportDirectory.appending(path: "TypeFlow", directoryHint: .isDirectory)
 }

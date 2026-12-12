@@ -3,6 +3,15 @@ import Testing
 @testable import TypeFlow
 
 struct DesktopParityTests {
+    @Test func settingsOpenOnlyInCompatibleInputSource() {
+        let personal = NSHomeDirectory() + "/Library/Input Methods/TypeFlow.app"
+        let system = "/Library/Input Methods/TypeFlow.app"
+        #expect(AppEnvironment.settingsTarget(version: { _ in nil }) == nil)
+        #expect(AppEnvironment.settingsTarget(version: { _ in "0.8.1" })?.path == personal)
+        #expect(AppEnvironment.settingsTarget(version: { $0.path == system ? "0.9.0" : nil })?.path == system)
+        #expect(AppEnvironment.settingsTarget(version: { $0.path == personal ? "0.1.0" : "0.8.1" }) == nil)
+    }
+
     @Test func inputSourceRequiresInstallation() {
         for path in [NSHomeDirectory() + "/Library/Input Methods", "/Library/Input Methods", "/Network/Library/Input Methods"] {
             #expect(AppEnvironment.isInputSource(at: URL(fileURLWithPath: path + "/TypeFlow.app")))

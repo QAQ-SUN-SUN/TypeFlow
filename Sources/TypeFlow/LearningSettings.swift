@@ -66,6 +66,7 @@ struct LearningSettings: View {
             HStack {
                 Button(deploying ? "部署中…" : "重新部署词库") { prepareEngine(redeploy: true) }.disabled(deploying)
                 Text(rime).font(.caption).foregroundStyle(DesktopStyle.muted)
+                    .onReceive(RimeEngine.shared.$statusMessage.receive(on: RunLoop.main)) { rime = $0 }
             }
         }
     }
@@ -151,10 +152,9 @@ struct LearningSettings: View {
     private func prepareEngine(redeploy: Bool) {
         deploying = true
         Task {
-            rime = await Task.detached(priority: .utility) {
+            await Task.detached(priority: .utility) {
                 if redeploy { _ = RimeEngine.shared.redeploy() }
                 else { RimeEngine.shared.ensureStarted() }
-                return RimeEngine.shared.statusMessage
             }.value
             deploying = false
         }
@@ -203,7 +203,6 @@ struct LearningSettings: View {
             do {
                 try await operation(config, api)
                 guard config.learningScope == store.config.learningScope else { return }
-                rime = RimeEngine.shared.statusMessage
                 memories = []
                 let data = try await api.request(LearningSection.memory.endpoint)
                 guard config.learningScope == store.config.learningScope else { return }

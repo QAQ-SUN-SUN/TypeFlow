@@ -1,5 +1,6 @@
 import AppKit
 import CRimeShim
+import Combine
 import Foundation
 
 public struct RimeCandidateItem: Equatable, Identifiable {
@@ -65,7 +66,7 @@ public final class RimeEngine {
     private var initialized = false
     private(set) public var isAvailable = false
     private(set) public var loadedLibraryPath: String?
-    private(set) public var statusMessage: String = "尚未初始化"
+    @Published private(set) public var statusMessage: String = "尚未初始化"
 
     public private(set) var userDataDir: URL
     private let baseRimeDir: URL
@@ -113,6 +114,7 @@ public final class RimeEngine {
             return
         }
         initialized = true
+        statusMessage = "正在初始化本地词库…"
         let usePersonal = prepareDirectoriesAndConfigs()
 
         guard let dylibPath = locateLibrime() else {
@@ -162,6 +164,7 @@ public final class RimeEngine {
         let version = UpdateClient.currentAppVersion
         if whenIdle && !composingSessions.isEmpty { return false }
         composingSessions.removeAll()
+        statusMessage = "正在重新部署词库…"
         let usePersonal = prepareDirectoriesAndConfigs()
         let ok = sharedDataDir.path.withCString { sharedC in
             userDataDir.path.withCString { userC in
