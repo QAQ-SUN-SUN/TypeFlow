@@ -463,10 +463,13 @@ public sealed partial class TsfIpcServer : IDisposable
             }
 
             var type = GetStringProperty(root, "type");
+            if (type == "takeCommand") return TakeCommand(root, pipe);
             if (type == "localMode") return QueryLocalMode(root, pipe);
             if (type == "local") return HandleLocal(root, pipe);
             if (string.Equals(type, "focus", StringComparison.OrdinalIgnoreCase))
             {
+                if (!Win32Api.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint caller) ||
+                    caller != GetUInt32Property(root, "pid")) return "{}";
                 return HandleFocusMessage(root);
             }
 

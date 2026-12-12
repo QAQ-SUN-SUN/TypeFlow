@@ -115,13 +115,18 @@ public sealed partial class TsfIpcServer
             learningCategory = c.EnableLearning && LearningPolicy.AllowsApp(c, process)
                 ? WindowsAppCategory.Classify(process) : "";
             localMode = UseLocalMode(c, process);
-            if (!localMode) ResetLocal();
-            Win32Api.PostMessage(_activeTsfMsgHwnd, Win32Api.WM_APP + 0x105, localMode ? 1 : 0, _activeFocusHwnd);
+            if (!localMode)
+            {
+                commandSignal?.Set();
+                ResetLocal();
+            }
+            modePostFailed = !Win32Api.PostMessage(_activeTsfMsgHwnd, Win32Api.WM_APP + 0x105, localMode ? 1 : 0, _activeFocusHwnd);
         }
     }
     private void EndPreedit()
     {
         bool visible = preedit.Length > 0;
+        DiscardCommand(endSession: true);
         deferredView = null;
         calculator = preedit = "";
         choices = []; indices = []; highlight = page = 0;
@@ -153,22 +158,22 @@ public sealed partial class TsfIpcServer
             var seq = GetTimestampProperty(root, "seq");
             var target = new LocalTarget(hwnd, service, epoch);
             var key = GetInt32Property(root, "key", 0);
-            if (hwnd == 0 || service == 0 || hwnd != _focusedWindow()) return "{}";
+            if (hwnd == 0 || service == 0 || hwnd != _focusedWindow() ||
+                !Win32Api.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var clientPid)) return "{}";
             if (!_isTsfActive || hwnd != _activeFocusHwnd || service != _activeTsfMsgHwnd)
             {
                 // A focus notification can be lost during daemon restart or a focus race.
                 // Only a new physical key from the foreground TSF thread may rebind.
                 if (key < 32 || key > 126 || epoch <= _focusSequence || !clock.CanStart(epoch, seq) ||
-                    !Win32Api.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var clientPid) ||
                     !_ownsFocusedWindow(hwnd, service, clientPid)) return "{}";
                 ActivateFocus(hwnd, service, clientPid, seq);
             }
+            else if (clientPid != _activePid) return "{}";
             if (!localMode) return "{}";
             // UI-less hosts decide whether to draw this exact page themselves.
             if (key is -10 or -11)
             {
-                if (clock.Target == target && clock.Revision == seq && deferredView is { } view &&
-                    Win32Api.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var caller) && caller == _activePid)
+                if (clock.Target == target && clock.Revision == seq && deferredView is { } view)
                 {
                     if (key == -10) ShowComposing?.Invoke(view);
                     else HideHud?.Invoke();
@@ -187,6 +192,7 @@ public sealed partial class TsfIpcServer
                 return "{}";
             }
             if (!clock.Advance(target, hwnd, _activeTsfMsgHwnd, seq, out var changed)) return "{}";
+            DiscardCommand(endSession: false);
             if (key < 0) { ResetLocal(); return "{}"; }
             if (changed) { EndPreedit(); ClearLearning(); }
             ObserveLearning(key, hwnd);
@@ -203,17 +209,23 @@ public sealed partial class TsfIpcServer
             string Show(string committed = "")
             {
                 _rime.SetComposing(true);
+                var signal = PrepareCommandPage(GetBoolProperty(root, "candidateUI", false) &&
+                                                GetBoolProperty(root, "commandV1", false));
                 var view = new ComposingView(preedit, choices, highlight, page, caret, index =>
                 {
                     lock (_stateLock)
-                        if (clock.Revision == seq && clock.Target == target && _focusedWindow() == hwnd)
-                            Win32Api.PostMessage(service, Win32Api.WM_APP + 0x106, index, (nint)seq);
+                    {
+                        if (clock.Revision != seq || clock.Target != target || _focusedWindow() != hwnd ||
+                            index < 0 || index >= 9 || index >= choices.Length) return;
+                        if (commandCapable) QueueCommand(index);
+                        else Win32Api.PostMessage(service, Win32Api.WM_APP + 0x106, index, (nint)seq);
+                    }
                 });
                 if (GetBoolProperty(root, "candidateUI", false))
                 {
                     deferredView = view;
                     return JsonSerializer.Serialize(new { ok = true, text = preedit, commit = committed,
-                        candidateUI = true, candidates = choices, selection = highlight }, ResponseJsonOptions);
+                        candidateUI = true, candidates = choices, selection = highlight, signal }, ResponseJsonOptions);
                 }
                 deferredView = null;
                 ShowComposing?.Invoke(view);

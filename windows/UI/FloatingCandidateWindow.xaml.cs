@@ -171,6 +171,14 @@ public partial class FloatingCandidateWindow : Window
 
     private void PositionAndShow(System.Drawing.Rectangle caretScreenPx)
     {
+        // A topmost WPF window can interrupt exclusive D3D presentation.
+        // Host-rendered TSF candidates do not use this window.
+        if (Win32Api.IsExclusivePresentation())
+        {
+            HideImmediate();
+            return;
+        }
+        if (caretScreenPx.Height <= 0) caretScreenPx = Win32Api.GetCaretScreenRect();
         if (!IsVisible)
         {
             Show();

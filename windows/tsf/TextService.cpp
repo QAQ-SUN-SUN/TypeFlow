@@ -18,6 +18,7 @@ namespace typeflow::tsf {
 namespace {
 
 constexpr UINT_PTR kTailTimer = 0x5446;
+constexpr UINT_PTR kCommandTimer = 0x5447;
 
 bool IsKeyDown(int vk) noexcept {
     return (GetKeyState(vk) & 0x8000) != 0;
@@ -429,6 +430,15 @@ LRESULT CALLBACK TextService::MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         self->CheckTail();
         return 0;
     }
+    if (self && msg == WM_TIMER && wParam == kCommandTimer) {
+        if (self->commandSignal && WaitForSingleObject(self->commandSignal, 0) == WAIT_OBJECT_0)
+            self->TakeCommand();
+        return 0;
+    }
+    if (self && msg == WM_APP + 0x108) {
+        self->TakeCommand();
+        return 0;
+    }
     if (self && msg == WM_APP + 0x105) {
         if (reinterpret_cast<HWND>(lParam) != self->LocalFocusWindow()) return 0;
         self->localMode.Notify(reinterpret_cast<HWND>(lParam), wParam != 0);
@@ -440,7 +450,14 @@ LRESULT CALLBACK TextService::MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam,
             self->HandleLocalKey(self->localContext.Get(), 0x10000 + static_cast<int>(wParam));
         return 0;
     }
-    if (self && msg == WM_APP + 0x107) { if (self->localSeq <= lParam) self->ResetState(); return 0; }
+    if (self && msg == WM_APP + 0x107) {
+        int64_t stamp = lParam;
+#ifndef _WIN64
+        stamp = static_cast<int64_t>((static_cast<uint64_t>(wParam) << 32) | static_cast<uint32_t>(lParam));
+#endif
+        if (self->localSeq <= stamp) self->ResetState();
+        return 0;
+    }
     if (msg == WM_TYPEFLOW_CANDIDATE) {
         if (!self || !self->m_canUndo || !self->m_pThreadMgr || !GetFocus()) return 0;
         ITfDocumentMgr* document = nullptr;
@@ -462,7 +479,8 @@ LRESULT CALLBACK TextService::MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam,
 
     if (msg == WM_TYPEFLOW_TRIGGER) {
         if (self != nullptr) {
-            self->OnTriggerTransform(wParam, lParam);
+            // An old tray's QPC in LPARAM is truncated on 32-bit receivers.
+            self->OnTriggerTransform(wParam, sizeof(LPARAM) == 8 ? lParam : 0);
         }
         return 0;
     }
@@ -974,7 +992,34 @@ void TextService::CheckTail() {
         PipeBridge::LocalKey(localFocus, m_msgHwnd, localEpoch, localSeq, -2 - removed, false, {});
 }
 
+void TextService::WatchCommands(const std::string& id) {
+    if (signalId == id) return;
+    if (commandSignal) {
+        if (m_msgHwnd) KillTimer(m_msgHwnd, kCommandTimer);
+        CloseHandle(commandSignal);
+        commandSignal = nullptr;
+        signalId.clear();
+    }
+    if (!m_msgHwnd || id.size() != 32 || id.find_first_not_of("0123456789abcdef") != std::string::npos) return;
+    const auto name = L"Local\\TypeFlow.Cmd." + std::wstring(id.begin(), id.end());
+    commandSignal = OpenEventW(SYNCHRONIZE, FALSE, name.c_str());
+    if (!commandSignal) return;
+    // Only while composing in a host that rejected the tray's notification.
+    // The timer checks a local handle; no idle pipe traffic or worker thread.
+    if (SetTimer(m_msgHwnd, kCommandTimer, 40, nullptr)) signalId = id;
+    else { CloseHandle(commandSignal); commandSignal = nullptr; }
+}
+
+void TextService::TakeCommand() {
+    if (!composition || !localContext || !localEpoch || !localFocus || localFocus != LocalFocusWindow()) return;
+    const int action = PipeBridge::TakeCommand(localFocus, m_msgHwnd, localEpoch, localSeq);
+    if (action == -1) ResetState();
+    else if (action >= 0 && action < 9 && !InputDisabled(localContext.Get()))
+        HandleLocalKey(localContext.Get(), 0x10000 + action);
+}
+
 void TextService::ReleaseLocal() {
+    WatchCommands({});
     candidateUI.End();
     ClearTail();
     if (localEpoch && m_msgHwnd)
@@ -1061,6 +1106,7 @@ bool TextService::HandleLocalKey(ITfContext* context, int key) {
     }
     localSeq = MonotonicTimestamp();
     auto reply = PipeBridge::LocalKey(localFocus, m_msgHwnd, localEpoch, localSeq, key, afterDigit, caret);
+    if (!reply.handled) localMode = {};
     bool partialCommit = !reply.commit.empty() && !reply.preedit.empty();
     if (partialCommit && !WriteLocal(context, reply.commit, true)) { ResetState(); return false; }
     if (!reply.handled || !WriteLocal(context, reply.preedit.empty() ? reply.commit : reply.preedit, reply.preedit.empty(), reply.watchTail)) {
@@ -1069,6 +1115,7 @@ bool TextService::HandleLocalKey(ITfContext* context, int key) {
     }
     AdvanceRequestSequence();
     m_buffer = reply.preedit;
+    WatchCommands(composition ? reply.signal : std::string{});
     afterDigit = !reply.commit.empty() && reply.commit.back() >= L'0' && reply.commit.back() <= L'9';
     if (!reply.commit.empty())
         PipeBridge::LocalKey(localFocus, m_msgHwnd, localEpoch, localSeq, -2, false, {});

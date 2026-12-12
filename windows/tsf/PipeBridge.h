@@ -24,13 +24,19 @@ struct LocalReply {
     bool candidateUI = false;
     std::vector<std::wstring> candidates;
     int selection = 0;
+    std::string signal;
 };
 
 class PipeBridge final {
 public:
     static bool QueryLocalMode(HWND focus, HWND service) noexcept;
+    static int TakeCommand(HWND focus, HWND service, int64_t epoch, int64_t seq) noexcept;
     static LocalReply LocalKey(HWND focus, HWND service, int64_t epoch, int64_t seq, int key, bool afterDigit, RECT caret) noexcept;
+#ifdef TYPEFLOW_TEST_PIPE
+    static inline const wchar_t* kPipeName = nullptr; // isolated native test executable only
+#else
     static constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\TypeFlow_TSF_IPC";
+#endif
 
     // Non-blocking fuse check: returns true if TypeFlow.exe daemon pipe exists.
     // If WaitNamedPipeW(..., 0) fails with ERROR_FILE_NOT_FOUND (or access denied),

@@ -117,6 +117,10 @@ private:
     );
 
     LocalMode localMode;
+    HANDLE commandSignal = nullptr;
+    std::string signalId;
+    void WatchCommands(const std::string& id);
+    void TakeCommand();
     bool afterDigit = false, ending = false;
     bool uiLess = false;
     CandidateUI candidateUI;
