@@ -546,7 +546,16 @@ private struct LocalSyncTabView: View {
                 GroupBox("主机中转服务与跨端词库同步") {
                     VStack(alignment: .leading, spacing: 8) {
                         Toggle("按需 AI 纠错 / 润色 / 翻译走自建主机中转服务", isOn: $store.config.useHostServer)
-                        Toggle("后台自动同步跨端个人词库（每 5 分钟）", isOn: $store.config.enableAutoLexiconSync)
+                        Group {
+                            Toggle("本机选词与纠错学习", isOn: $store.config.enableLocalLearning)
+                            Toggle("上传短词学习事件（关闭会清空待发队列）", isOn: $store.config.enableLearningUpload)
+                            Toggle("发送 AI 候选反馈", isOn: $store.config.enableAIFeedback)
+                            Toggle("自动下载跨端个人词库（每 5 分钟）", isOn: $store.config.enableAutoLexiconSync)
+                            TextField("禁止学习的 App（Bundle ID，逗号分隔）", text: $store.config.excludedLearningApps)
+                            TextField("禁止学习的词语（逗号分隔）", text: $store.config.excludedLearningTerms)
+                            Text("排除项同时限制本机学习、事件上传和 AI 反馈。AI 转换和预计算另行设置。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
 
                         HStack {
                             Text("主机地址").frame(width: 68, alignment: .leading)

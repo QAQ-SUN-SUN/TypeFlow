@@ -11,7 +11,8 @@ public final class LocalCandidateReranker {
         var contextBigrams: [String: [String: Double]]
         var syncedTombstones: [String: Int]?
         var localTombstones: [String: Int]?
-        var pendingDeletes: [String: Int]?
+        var localUnigrams: Scores?
+        var localBigrams: Scores?
     }
 
     private let lock = NSLock()
@@ -20,8 +21,10 @@ public final class LocalCandidateReranker {
     private var bundleVersion: Int = 0
     private var syncedTombstones: [String: Int] = [:]
     private var localTombstones: [String: Int] = [:]
-    private var pendingDeletes: [String: Int] = [:]
-    private let cacheURL: URL
+    private typealias Scores = [String: [String: Double]]
+    private var localUnigrams: Scores = [:]
+    private var localBigrams: Scores = [:]
+    private var cacheURL: URL
     private static let tombstoneLifetime = 90 * 86400
 
     private init() {
@@ -30,12 +33,28 @@ public final class LocalCandidateReranker {
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
         let dir = appSupport.appendingPathComponent("TypeFlow", isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        self.cacheURL = dir.appendingPathComponent("learning_cache.json")
+        self.cacheURL = dir.appendingPathComponent("learning-\(ConfigStore.shared.config.learningScope).json")
         loadCache()
     }
 
     init(cacheURL: URL) {
         self.cacheURL = cacheURL
+        loadCache()
+    }
+
+    func selectScope(_ scope: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        let url = cacheURL.deletingLastPathComponent().appendingPathComponent("learning-\(scope).json")
+        guard url != cacheURL else { return }
+        cacheURL = url
+        bundleVersion = 0
+        unigramBoost = [:]
+        contextBigrams = [:]
+        localUnigrams = [:]
+        localBigrams = [:]
+        syncedTombstones = [:]
+        localTombstones = [:]
         loadCache()
     }
 
@@ -75,7 +94,12 @@ public final class LocalCandidateReranker {
         }
 
         lock.lock()
+        guard version >= bundleVersion else { lock.unlock(); return }
         self.bundleVersion = version
+        // Acknowledging a POST does not imply the next top-eight snapshot contains the
+        // preference. Retire a local score only once the downloaded score covers it.
+        Self.reconcile(&localUnigrams, with: parsedU)
+        Self.reconcile(&localBigrams, with: parsedB)
         self.unigramBoost = parsedU
         self.contextBigrams = parsedB
         if let tombstones {
@@ -87,10 +111,20 @@ public final class LocalCandidateReranker {
                 entries[id] = syncedTombstones[id] ?? now
             }
         }
+        // A local block remains authoritative until it is visible on the host. Then
+        // a later host unblock must be able to clear it on this device as well.
+        localTombstones = localTombstones.filter { (syncedTombstones[$0.key] ?? 0) < $0.value }
         pruneTombstonesLocked()
         removeBlockedBoostsLocked()
         saveCacheLocked()
         lock.unlock()
+    }
+
+    private static func reconcile(_ local: inout Scores, with remote: Scores) {
+        for (key, scores) in local {
+            let remaining = scores.filter { (remote[key]?[$0.key] ?? 0) + 0.001 < $0.value }
+            local[key] = remaining.isEmpty ? nil : remaining
+        }
     }
 
     /// Immediate local update after a non-sensitive commit so the user feels adaptation right away.
@@ -105,16 +139,14 @@ public final class LocalCandidateReranker {
         let cutoff = Self.cutoff
         guard !isBlockedLocked(code: cleanCode, text: cleanText, cutoff: cutoff) else { return }
         if !cleanCode.isEmpty {
-            let delta = rank > 1 ? 1.5 : 0.4
-            var map = unigramBoost[cleanCode] ?? [:]
-            map[cleanText] = min(30.0, (map[cleanText] ?? 0.0) + delta)
-            unigramBoost[cleanCode] = map
+            let delta = rank > 1 ? 1.5 : 0.5
+            let base = max(unigramBoost[cleanCode]?[cleanText] ?? 0, localUnigrams[cleanCode]?[cleanText] ?? 0)
+            localUnigrams[cleanCode, default: [:]][cleanText] = min(30, base + delta)
         }
         if !cleanPrev.isEmpty && cleanPrev.count <= 6 && cleanText.count <= 6
             && !isBlockedLocked(code: "", text: cleanPrev, cutoff: cutoff) {
-            var bmap = contextBigrams[cleanPrev] ?? [:]
-            bmap[cleanText] = min(30.0, (bmap[cleanText] ?? 0.0) + 1.0)
-            contextBigrams[cleanPrev] = bmap
+            let base = max(contextBigrams[cleanPrev]?[cleanText] ?? 0, localBigrams[cleanPrev]?[cleanText] ?? 0)
+            localBigrams[cleanPrev, default: [:]][cleanText] = min(30, base + 1)
         }
         saveCacheLocked()
     }
@@ -125,24 +157,7 @@ public final class LocalCandidateReranker {
         pruneTombstonesLocked()
         let timestamp = Int(Date().timeIntervalSince1970)
         localTombstones[text] = timestamp
-        pendingDeletes[text] = timestamp
         removeBlockedBoostsLocked()
-        saveCacheLocked()
-    }
-
-    func pendingTermDeletions() -> [String: Int] {
-        lock.lock()
-        defer { lock.unlock() }
-        return pendingDeletes.filter { $0.value > Self.cutoff }
-    }
-
-    func acknowledgeDeletions(_ sent: [String: Int]) {
-        lock.lock()
-        defer { lock.unlock() }
-        for (text, timestamp) in sent where pendingDeletes[text] == timestamp {
-            pendingDeletes.removeValue(forKey: text)
-        }
-        pruneTombstonesLocked()
         saveCacheLocked()
     }
 
@@ -169,10 +184,14 @@ public final class LocalCandidateReranker {
         let cutoff = Self.cutoff
         syncedTombstones = syncedTombstones.filter { $0.value > cutoff }
         localTombstones = localTombstones.filter { $0.value > cutoff }
-        pendingDeletes = pendingDeletes.filter { $0.value > cutoff }
     }
 
     private func removeBlockedBoostsLocked() {
+        removeBlockedBoostsLocked(&unigramBoost, &contextBigrams)
+        removeBlockedBoostsLocked(&localUnigrams, &localBigrams)
+    }
+
+    private func removeBlockedBoostsLocked(_ unigramBoost: inout Scores, _ contextBigrams: inout Scores) {
         let cutoff = Self.cutoff
         for (code, boosts) in unigramBoost {
             let remaining = boosts.filter { !isBlockedLocked(code: code, text: $0.key, cutoff: cutoff) }
@@ -195,8 +214,8 @@ public final class LocalCandidateReranker {
         let cleanPrev = prevText.trimmingCharacters(in: .whitespacesAndNewlines)
 
         lock.lock()
-        let uMap = cleanCode.isEmpty ? nil : unigramBoost[cleanCode]
-        let bMap = cleanPrev.isEmpty ? nil : contextBigrams[cleanPrev]
+        let uMap = Self.combined(unigramBoost[cleanCode], localUnigrams[cleanCode])
+        let bMap = Self.combined(contextBigrams[cleanPrev], localBigrams[cleanPrev])
         let cutoff = Self.cutoff
         let visible = candidates.enumerated().filter {
             !isBlockedLocked(code: cleanCode, text: $0.element.text, cutoff: cutoff)
@@ -228,6 +247,11 @@ public final class LocalCandidateReranker {
         return (sorted.map(\.item), sorted.map(\.origIdx))
     }
 
+    private static func combined(_ remote: [String: Double]?, _ local: [String: Double]?) -> [String: Double]? {
+        guard let local, let remote else { return local ?? remote }
+        return remote.merging(local, uniquingKeysWith: max)
+    }
+
     private func loadCache() {
         guard let data = try? Data(contentsOf: cacheURL),
               let payload = try? JSONDecoder().decode(CachePayload.self, from: data) else {
@@ -238,7 +262,8 @@ public final class LocalCandidateReranker {
         self.contextBigrams = payload.contextBigrams
         self.syncedTombstones = payload.syncedTombstones ?? [:]
         self.localTombstones = payload.localTombstones ?? [:]
-        self.pendingDeletes = payload.pendingDeletes ?? [:]
+        localUnigrams = payload.localUnigrams ?? [:]
+        localBigrams = payload.localBigrams ?? [:]
     }
 
     private func saveCacheLocked() {
@@ -248,7 +273,8 @@ public final class LocalCandidateReranker {
             contextBigrams: contextBigrams,
             syncedTombstones: syncedTombstones,
             localTombstones: localTombstones,
-            pendingDeletes: pendingDeletes
+            localUnigrams: localUnigrams,
+            localBigrams: localBigrams
         )
         if let data = try? JSONEncoder().encode(payload) {
             try? data.write(to: cacheURL, options: .atomic)

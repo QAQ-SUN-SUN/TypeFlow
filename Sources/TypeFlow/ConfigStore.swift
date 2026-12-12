@@ -151,6 +151,13 @@ public struct TypeFlowConfig: Codable, Equatable {
     public var preserveColloquial = true
     public var hostProfileID: String
     public var enableAutoLexiconSync: Bool
+    public var enableLocalLearning = true
+    public var enableLearningUpload = false
+    public var enableAIFeedback = false
+    public var excludedLearningApps = ""
+    public var excludedLearningTerms = ""
+    var learningGeneration = UUID()
+    var learningQueueID = UUID()
 
     public var activeProfile: ModelProfile {
         profiles.first(where: { $0.id == activeProfileID }) ?? profiles.first ?? ModelProfile.defaults[0]
@@ -210,7 +217,7 @@ public struct TypeFlowConfig: Codable, Equatable {
             hostServerURL: "http://127.0.0.1:8765",
             hostAccessToken: "",
             hostProfileID: "",
-            enableAutoLexiconSync: true
+            enableAutoLexiconSync: false
         )
     }
 
@@ -231,7 +238,7 @@ public struct TypeFlowConfig: Codable, Equatable {
         hostServerURL: String = "http://127.0.0.1:8765",
         hostAccessToken: String = "",
         hostProfileID: String = "",
-        enableAutoLexiconSync: Bool = true,
+        enableAutoLexiconSync: Bool = false,
         enableProgrammerPunctuation: Bool = false,
         enableShiftSpaceFullShape: Bool = false
     ) {
@@ -280,6 +287,14 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.preserveColloquial = try c.decodeIfPresent(Bool.self, forKey: .preserveColloquial) ?? true
         self.hostProfileID = try c.decodeIfPresent(String.self, forKey: .hostProfileID) ?? def.hostProfileID
         self.enableAutoLexiconSync = try c.decodeIfPresent(Bool.self, forKey: .enableAutoLexiconSync) ?? def.enableAutoLexiconSync
+        // Older builds bundled uploads with automatic downloads. Require separate opt-in.
+        enableLocalLearning = try c.decodeIfPresent(Bool.self, forKey: .enableLocalLearning) ?? true
+        enableLearningUpload = try c.decodeIfPresent(Bool.self, forKey: .enableLearningUpload) ?? false
+        enableAIFeedback = try c.decodeIfPresent(Bool.self, forKey: .enableAIFeedback) ?? false
+        excludedLearningApps = try c.decodeIfPresent(String.self, forKey: .excludedLearningApps) ?? ""
+        excludedLearningTerms = try c.decodeIfPresent(String.self, forKey: .excludedLearningTerms) ?? ""
+        learningQueueID = try c.decodeIfPresent(UUID.self, forKey: .learningQueueID) ?? UUID()
+        learningGeneration = try c.decodeIfPresent(UUID.self, forKey: .learningGeneration) ?? UUID()
     }
 }
 
@@ -290,9 +305,18 @@ public final class ConfigStore: ObservableObject {
 
     @Published public var config: TypeFlowConfig {
         didSet {
-            if oldValue.hostServerURL != config.hostServerURL {
+            let hostChanged = oldValue.hostServerURL != config.hostServerURL || oldValue.hostAccessToken != config.hostAccessToken
+            if hostChanged {
                 config.cachedHostProfiles = []
                 config.hostProfileID = ""
+            }
+            if hostChanged || !config.sameLearningSettings(as: oldValue) {
+                if hostChanged || !config.enableLearningUpload || oldValue.excludedLearningApps != config.excludedLearningApps
+                    || oldValue.excludedLearningTerms != config.excludedLearningTerms {
+                    config.learningQueueID = UUID()
+                }
+                config.learningGeneration = UUID()
+                MainActor.assumeIsolated { HostSyncClient.shared.configure(config) }
             }
             save()
         }
