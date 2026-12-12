@@ -1,0 +1,14 @@
+timeout: 600s
+options:
+  logging: CLOUD_LOGGING_ONLY
+steps:
+  - name: python:3.12-bookworm
+    id: linux-tests
+    entrypoint: bash
+    args:
+      - -euc
+      - |
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends librime-dev librime-data
+        python Tests/Rime/test_offline.py
+        python -m unittest discover -s server -p 'test_*.py' -v
