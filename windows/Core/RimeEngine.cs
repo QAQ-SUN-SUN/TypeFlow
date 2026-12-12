@@ -87,6 +87,21 @@ internal sealed class RimeEngine : IDisposable
     internal static string? FindLibrary(IEnumerable<string> roots) =>
         roots.SelectMany(root => new[] { "rime.dll", "librime.dll" }.Select(name => Path.Combine(root, name))).FirstOrDefault(File.Exists);
 
+    // A valid sync after deleting the last word can contain just a YAML header.
+    // Rime cannot compile a table without entries. Imported tables need no inline rows.
+    internal static bool HasUserEntries(IEnumerable<string> lines)
+    {
+        bool body = false;
+        foreach (var raw in lines)
+        {
+            var line = raw.Trim();
+            if (line.Length == 0 || line.StartsWith('#')) continue;
+            if (body || line.StartsWith("import_tables:", StringComparison.Ordinal)) return true;
+            if (line == "...") body = true;
+        }
+        return false;
+    }
+
     private void Initialize()
     {
 
@@ -96,19 +111,34 @@ internal sealed class RimeEngine : IDisposable
             .FirstOrDefault(p => File.Exists(Path.Combine(p, "rime_ice.dict.yaml")) && File.Exists(Path.Combine(p, "default.yaml")))
             ?? throw new DirectoryNotFoundException("缺少 Rime 基础数据或雾凇词库");
         Directory.CreateDirectory(user);
-        foreach (var src in Directory.GetFiles(templates, "*.yaml"))
+        // Install missing templates before deciding whether to attach the user dictionary.
+        bool usePersonal = false;
+        foreach (var src in Directory.GetFiles(templates, "*.yaml")
+            .OrderBy(path => Path.GetFileName(path) == "typeflow_pinyin.schema.yaml"))
         {
             string name = Path.GetFileName(src), dst = Path.Combine(user, name);
             if (name == "typeflow_pinyin.schema.yaml")
             {
+                var dictionary = Path.Combine(user, "typeflow_user.dict.yaml");
+                usePersonal = File.Exists(dictionary) && HasUserEntries(File.ReadLines(dictionary));
                 var patch = Path.Combine(user, "typeflow_typo.custom.yaml");
                 var schema = PrepareSchema(File.ReadAllText(src), strictPinyin(), File.Exists(patch) ? File.ReadAllText(patch) : "");
                 // Synced dictionaries encode phrases with space-separated syllables.
                 schema = schema.Replace("table_translator@typeflow_user", "script_translator@typeflow_user");
+                // Detach both references so a previous host's compiled table cannot reappear.
+                if (!usePersonal)
+                    schema = Regex.Replace(schema, @"(?m)^ +- (?:script_translator@)?typeflow_user[ \t]*\r?$", "");
                 const string model = "wanxiang-lts-zh-hans.gram";
                 if (!File.Exists(Path.Combine(user, model)) && !File.Exists(Path.Combine(shared, model)))
                     schema = schema.Replace("language: wanxiang-lts-zh-hans", "language: ''");
-                File.WriteAllText(dst, schema);
+                // Rime's schema cache timestamps have one-second resolution. A sync can
+                // toggle the translator twice in that interval during startup.
+                if (!File.Exists(dst) || File.ReadAllText(dst) != schema)
+                {
+                    var compiled = Path.Combine(user, "build", name);
+                    if (File.Exists(compiled)) File.Delete(compiled);
+                    File.WriteAllText(dst, schema);
+                }
             }
             else if (name.EndsWith(".schema.yaml", StringComparison.Ordinal)) File.Copy(src, dst, true);
             else if (!File.Exists(dst))
@@ -141,6 +171,7 @@ internal sealed class RimeEngine : IDisposable
         if (Fn<DeployConfig>(11)("default.yaml", "config_version") == 0) throw new InvalidDataException("无法部署 Rime 基础配置");
         foreach (var schema in new[] { "melt_eng", "typeflow_shortcodes", "typeflow_user", "typeflow_pinyin" })
         {
+            if (schema == "typeflow_user" && !usePersonal) continue;
             string name = schema + ".schema.yaml";
             string source = Path.Combine(user, name);
             if (!File.Exists(source)) source = Path.Combine(shared, name);
