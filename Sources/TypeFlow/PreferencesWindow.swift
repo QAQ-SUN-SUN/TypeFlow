@@ -494,6 +494,7 @@ private struct PlaygroundTabView: View {
 }
 
 private struct LocalSyncTabView: View {
+    @State private var showingLearningCenter = false
     @State private var profileStatus = ""
     @AppStorage("typeflow.strictPinyin") private var strictPinyin = false
     @AppStorage("typeflow.aiPreview") private var aiPreview = false
@@ -585,6 +586,11 @@ private struct LocalSyncTabView: View {
                                 }
                             }
                             .disabled(syncClient.isSyncing)
+
+                            Button("学习中心") { showingLearningCenter = true }
+                                .sheet(isPresented: $showingLearningCenter) {
+                                    LearningCenterView(config: store.config)
+                                }
 
                             Text(syncClient.lastSyncStatus)
                                 .font(.system(size: 11))

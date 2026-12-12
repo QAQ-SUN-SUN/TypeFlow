@@ -23,6 +23,7 @@ foreach (var terminal in new[] { "WindowsTerminal.exe", "wt", "powershell", "pws
         !TypeFlow.Native.WindowsAppCategory.IsDevelopmentApp(terminal, TypeFlow.Native.WindowsAppCategory.DefaultDevProcesses))
         throw new Exception($"Missing terminal {terminal}");
 }
+LearningCenterTests.Run();
 await LocalInputTests.Run();
 var queue = new List<System.Text.Json.JsonElement>();
 for (int i = 0; i < 205; i++)

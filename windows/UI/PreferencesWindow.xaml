@@ -254,6 +254,7 @@
                 <TextBlock DockPanel.Dock="Top" Style="{StaticResource Subtitle}" Margin="0,0,0,9" Text="管理本地拼音引擎、跨端个人词库和 AI 个人记忆。"/>
                 <DockPanel DockPanel.Dock="Top" Margin="0,0,0,12">
                     <Button x:Name="SyncLearningBtn" Content="立即同步" Style="{StaticResource Primary}" Click="ManageLearning" Tag="sync"/>
+                    <Button Content="学习中心" Margin="8,0,0,0" Click="OpenLearningCenter"/>
                     <TextBlock x:Name="LearningStatus" MaxHeight="66" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Margin="12,0,0,0" Style="{StaticResource Hint}" Text="同步后可查看主机上的词条和记忆。" AutomationProperties.LiveSetting="Polite"/>
                 </DockPanel>
                 <ScrollViewer VerticalScrollBarVisibility="Auto">

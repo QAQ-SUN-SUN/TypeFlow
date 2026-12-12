@@ -1,0 +1,28 @@
+using TypeFlow.Core;
+
+internal static class LearningCenterTests
+{
+    internal static void Run()
+    {
+        const string data = """
+            {"items":[
+              {"kind":"word","text":"打","code":"da","score":3.5,"count":4,"last_ts":1700000000},
+              {"kind":"context","text":"打","previous":"准备","count":2,"score":2},
+              {"kind":"blocked","text":"词","code":"ci","expires_at":1900000000}],
+             "devices":[{"id":"device-a","last_ts":1700000000}],
+             "entries":[{"id":"e","term":"词语","pinyin":"ci yu","weight":200}],
+             "learned":[{"id":"m","wrong":"哈吉米","term":"哈基米","hits":2}],
+             "pinned":[{"id":"p","term":"主机"}]}
+            """;
+        var items = LearningItem.Parse(data, "items").ToArray();
+        if (items[0].Score != 3.5 || items[0].Count != 4 || items[0].ActionTitle != "屏蔽此编码" ||
+            items[1].Detail != "准备 → 打" || items[1].ActionTitle != "屏蔽整词" ||
+            items[2].ActionTitle != "解除屏蔽" || items[2].Date == "—" ||
+            LearningItem.Parse(data, "devices").Single() is not { Text: "device-a", ActionTitle: "" } ||
+            LearningItem.Parse(data, "entries").Single().Score != 200 ||
+            LearningItem.Parse(data, "learned").Single() is not { Id: "m", Count: 2, Detail: "哈吉米 → 哈基米" } ||
+            LearningItem.Parse(data, "pinned").Single().Label != "手动置顶")
+            throw new Exception("Learning center display or operation scope mismatch");
+        Console.WriteLine("Learning center records and action scopes passed.");
+    }
+}

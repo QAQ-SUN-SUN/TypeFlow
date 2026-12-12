@@ -31,6 +31,9 @@ public partial class PreferencesWindow : Window
     private void DeployRime(object sender, RoutedEventArgs e) => RimeEngine.Shared.Redeploy(whenIdle: true);
     private void RefreshRime() => Dispatcher.BeginInvoke(() => RimeStatus.Text = ConfigStore.Shared.Config.EnableLocalRime ? RimeEngine.Shared.Status : "已关闭，使用云端模式");
 
+    private void OpenLearningCenter(object sender, RoutedEventArgs e) =>
+        new LearningCenterWindow { Owner = this }.ShowDialog();
+
     private void InitControls()
     {
         HotkeyComboBox.ItemsSource = Enum.GetValues<HotkeyOption>()
