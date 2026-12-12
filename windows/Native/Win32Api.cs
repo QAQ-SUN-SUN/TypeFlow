@@ -230,6 +230,13 @@ internal static class Win32Api
     [DllImport("user32.dll")]
     internal static extern nint WindowFromPoint(POINT point);
 
+    [DllImport("user32.dll")]
+    internal static extern nint GetAncestor(nint hwnd, uint flags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool GetWindowRect(nint hwnd, out RECT bounds);
+
     [DllImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);

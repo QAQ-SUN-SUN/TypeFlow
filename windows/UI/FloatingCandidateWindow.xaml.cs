@@ -5,12 +5,17 @@ using System.Windows.Interop;
 using System.Windows.Threading;
 using TypeFlow.Core;
 using TypeFlow.Native;
+using Rectangle = System.Drawing.Rectangle;
+using Screen = System.Windows.Forms.Screen;
 
 namespace TypeFlow.UI;
 
 public partial class FloatingCandidateWindow : Window
 {
     private readonly DispatcherTimer _autoHideTimer;
+    private readonly DispatcherTimer _visibilityTimer = new(DispatcherPriority.Background);
+    private Rectangle _anchor;
+    private nint _foreground, _obstacle;
     public event Action<int>? CandidateClicked;
     public event Action? RevertClicked;
     public event Action? AutoHidden;
@@ -18,6 +23,23 @@ public partial class FloatingCandidateWindow : Window
     public FloatingCandidateWindow()
     {
         InitializeComponent();
+        _visibilityTimer.Tick += (_, _) =>
+        {
+            _visibilityTimer.Interval = TimeSpan.FromMilliseconds(300);
+            if (!IsVisible || _foreground != Win32Api.GetForegroundWindow() || Win32Api.IsExclusivePresentation())
+            {
+                HideImmediate();
+                return;
+            }
+            PlaceWindow(checkCover: true);
+        };
+        IsVisibleChanged += (_, _) =>
+        {
+            if (IsVisible) return;
+            _visibilityTimer.Stop();
+            _obstacle = 0;
+        };
+        Closed += (_, _) => _visibilityTimer.Stop();
         _autoHideTimer = new DispatcherTimer();
         _autoHideTimer.Tick += (_, _) =>
         {
@@ -178,7 +200,13 @@ public partial class FloatingCandidateWindow : Window
             HideImmediate();
             return;
         }
-        if (caretScreenPx.Height <= 0) caretScreenPx = Win32Api.GetCaretScreenRect();
+        var foreground = Win32Api.GetForegroundWindow();
+        if (_foreground != foreground) _obstacle = 0;
+        _foreground = foreground;
+        _anchor = caretScreenPx;
+        if (_anchor.Height <= 0 || !Screen.AllScreens.Any(s =>
+                s.Bounds.Contains(_anchor.Location) && _anchor.Height <= s.Bounds.Height))
+            _anchor = Win32Api.GetCaretScreenRect();
         if (!IsVisible)
         {
             Show();
@@ -186,50 +214,69 @@ public partial class FloatingCandidateWindow : Window
 
         UpdateLayout();
 
-        var source = PresentationSource.FromVisual(this);
-        double dpiX = source?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
-        double dpiY = source?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
-
-        double anchorX = caretScreenPx.Left / dpiX;
-        double anchorBottomY = caretScreenPx.Bottom / dpiY;
-        double anchorTopY = caretScreenPx.Top / dpiY;
-
-        var screen = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(caretScreenPx.Left, caretScreenPx.Top));
-        var workArea = screen.WorkingArea;
-        double waLeft = workArea.Left / dpiX;
-        double waTop = workArea.Top / dpiY;
-        double waRight = workArea.Right / dpiX;
-        double waBottom = workArea.Bottom / dpiY;
-
-        double width = ActualWidth > 0 ? ActualWidth : 260;
-        double height = ActualHeight > 0 ? ActualHeight : 64;
-
-        double left = anchorX;
-        if (left + width > waRight - 8) left = waRight - width - 8;
-        if (left < waLeft + 8) left = waLeft + 8;
-
-        double top = anchorBottomY + 6;
-        if (top + height > waBottom - 8)
+        PlaceWindow(checkCover: false);
+        // Let WPF paint before hit-testing. Keep checking while composing because
+        // shell flyouts can animate over us after the last keystroke.
+        if (!_visibilityTimer.IsEnabled)
         {
-            top = anchorTopY - height - 6;
+            _visibilityTimer.Interval = TimeSpan.FromMilliseconds(75);
+            _visibilityTimer.Start();
         }
-        if (top < waTop + 8) top = waTop + 8;
-
-        Left = left;
-        Top = top;
-        PromoteTopmost();
     }
 
-    private void PromoteTopmost()
+    private static Rectangle BoundsOf(nint hwnd) =>
+        hwnd != 0 && Win32Api.GetWindowRect(hwnd, out var r)
+            ? Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom) : Rectangle.Empty;
+
+    private static nint CoverAt(nint hwnd, Rectangle bounds, int inset, nint only = 0)
     {
-        Topmost = true;
+        // Probe opaque interior points, not the transparent shadow or rounded corners.
+        int middle = bounds.Top + bounds.Height / 2;
+        int pad = Math.Min(inset, Math.Min(bounds.Width, bounds.Height) / 2);
+        nint Hit(int x, int y)
+        {
+            var hit = Win32Api.WindowFromPoint(new() { X = x, Y = y });
+            if (hit == 0 || hit == hwnd) return 0;
+            var root = Win32Api.GetAncestor(hit, 2 /* GA_ROOT */);
+            return root == hwnd || (only != 0 && root != only) ? 0 : root;
+        }
+        var blocker = Hit(bounds.Left + bounds.Width / 2, middle);
+        if (blocker == 0) blocker = Hit(bounds.Left + pad, bounds.Top + pad);
+        if (blocker == 0) blocker = Hit(bounds.Right - pad, bounds.Top + pad);
+        if (blocker == 0) blocker = Hit(bounds.Left + pad, bounds.Bottom - pad);
+        if (blocker == 0) blocker = Hit(bounds.Right - pad, bounds.Bottom - pad);
+        return blocker;
+    }
+
+    private void PlaceWindow(bool checkCover)
+    {
         var hwnd = new WindowInteropHelper(this).Handle;
-        if (hwnd == IntPtr.Zero) return;
-        Win32Api.SetWindowPos(
-            hwnd,
-            Win32Api.HWND_TOPMOST,
-            0, 0, 0, 0,
-            Win32Api.SWP_NOMOVE | Win32Api.SWP_NOSIZE | Win32Api.SWP_NOACTIVATE | Win32Api.SWP_SHOWWINDOW);
+        var current = BoundsOf(hwnd);
+        if (current.Width <= 0 || current.Height <= 0) return;
+        int gap = (int)Math.Ceiling(8 * System.Windows.Media.VisualTreeHelper.GetDpi(this).DpiScaleX);
+        var work = Screen.FromPoint(_anchor.Location).WorkingArea;
+        if (checkCover)
+        {
+            var cover = CoverAt(hwnd, current, gap * 3);
+            if (cover != 0)
+            {
+                // First reclaim normal topmost order without activating the window.
+                Win32Api.SetWindowPos(hwnd, Win32Api.HWND_TOPMOST, 0, 0, 0, 0,
+                    Win32Api.SWP_NOMOVE | Win32Api.SWP_NOSIZE | Win32Api.SWP_NOACTIVATE);
+                _obstacle = CoverAt(hwnd, current, gap * 3);
+            }
+            else if (_obstacle != 0)
+            {
+                var normal = CandidatePlacement.Place(work, _anchor, current.Size, gap);
+                // The normal position can span both a shell panel and the editor
+                // underneath. Look for this panel specifically to avoid oscillation.
+                if (CoverAt(hwnd, normal, gap * 3, _obstacle) == 0) _obstacle = 0;
+            }
+        }
+        var target = CandidatePlacement.Place(work, _anchor, current.Size, gap, BoundsOf(_obstacle));
+        if (checkCover && target.Location == current.Location) return;
+        Win32Api.SetWindowPos(hwnd, Win32Api.HWND_TOPMOST, target.X, target.Y, 0, 0,
+            Win32Api.SWP_NOSIZE | Win32Api.SWP_NOACTIVATE);
     }
 
     private void RevertHintText_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
