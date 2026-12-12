@@ -54,13 +54,16 @@ public sealed partial class TsfIpcServer
     private int[] indices = [];
     private int highlight, page;
     private bool localMode;
+    private ComposingView? deferredView;
     private (bool Enabled, bool Strict)? deploymentSettings;
 
     private static nint FocusedWindow()
     {
-        var thread = Win32Api.GetWindowThreadProcessId(Win32Api.GetForegroundWindow(), out _);
+        var foreground = Win32Api.GetForegroundWindow();
+        var thread = Win32Api.GetWindowThreadProcessId(foreground, out _);
         var info = new Win32Api.GUITHREADINFO { cbSize = Marshal.SizeOf<Win32Api.GUITHREADINFO>() };
-        return thread != 0 && Win32Api.GetGUIThreadInfo(thread, ref info) ? info.hwndFocus : 0;
+        if (thread == 0 || !Win32Api.GetGUIThreadInfo(thread, ref info)) return 0;
+        return info.hwndFocus != 0 ? info.hwndFocus : foreground;
     }
 
     private static bool OwnsFocusedWindow(nint hwnd, nint service, uint clientPid)
@@ -83,6 +86,25 @@ public sealed partial class TsfIpcServer
         }
         UpdateLocalMode();
     }
+    private bool UseLocalMode(TypeFlowConfig c, string process) =>
+        c.IsEnabled && c.EnableLocalRime && _rime.Ready &&
+        !c.AppAsciiModes.GetValueOrDefault(process, c.EnableAutoAsciiForDevApps &&
+            WindowsAppCategory.IsDevelopmentApp(process, c.DevProcesses));
+
+    private string QueryLocalMode(JsonElement root, NamedPipeServerStream pipe)
+    {
+        var hwnd = GetHandleProperty(root, "hwnd");
+        var service = GetHandleProperty(root, "service");
+        lock (_stateLock)
+        {
+            if (hwnd == 0 || hwnd != _focusedWindow() ||
+                !Win32Api.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var pid) ||
+                !_ownsFocusedWindow(hwnd, service, pid)) return "{}";
+            return UseLocalMode(ConfigStore.Shared.Config, WindowsAppCategory.ProcessName(hwnd) ?? "")
+                ? "{\"ok\":true}" : "{}";
+        }
+    }
+
     internal void UpdateLocalMode()
     {
         lock (_stateLock)
@@ -92,9 +114,7 @@ public sealed partial class TsfIpcServer
             var process = WindowsAppCategory.ProcessName(_activeFocusHwnd) ?? "";
             learningCategory = c.EnableLearning && LearningPolicy.AllowsApp(c, process)
                 ? WindowsAppCategory.Classify(process) : "";
-            var dev = WindowsAppCategory.IsDevelopmentApp(process, c.DevProcesses);
-            localMode = c.IsEnabled && c.EnableLocalRime && _rime.Ready &&
-                !c.AppAsciiModes.GetValueOrDefault(process, dev && c.EnableAutoAsciiForDevApps);
+            localMode = UseLocalMode(c, process);
             if (!localMode) ResetLocal();
             Win32Api.PostMessage(_activeTsfMsgHwnd, Win32Api.WM_APP + 0x105, localMode ? 1 : 0, _activeFocusHwnd);
         }
@@ -102,6 +122,7 @@ public sealed partial class TsfIpcServer
     private void EndPreedit()
     {
         bool visible = preedit.Length > 0;
+        deferredView = null;
         calculator = preedit = "";
         choices = []; indices = []; highlight = page = 0;
         _rime.SetComposing(false);
@@ -143,6 +164,17 @@ public sealed partial class TsfIpcServer
                 ActivateFocus(hwnd, service, clientPid, seq);
             }
             if (!localMode) return "{}";
+            // UI-less hosts decide whether to draw this exact page themselves.
+            if (key is -10 or -11)
+            {
+                if (clock.Target == target && clock.Revision == seq && deferredView is { } view &&
+                    Win32Api.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var caller) && caller == _activePid)
+                {
+                    if (key == -10) ShowComposing?.Invoke(view);
+                    else HideHud?.Invoke();
+                }
+                return "{}";
+            }
             if (key == -2)
             {
                 if (clock.Target == target) ConfirmLearning(seq, hwnd);
@@ -171,12 +203,20 @@ public sealed partial class TsfIpcServer
             string Show(string committed = "")
             {
                 _rime.SetComposing(true);
-                ShowComposing?.Invoke(new(preedit, choices, highlight, page, caret, index =>
+                var view = new ComposingView(preedit, choices, highlight, page, caret, index =>
                 {
                     lock (_stateLock)
                         if (clock.Revision == seq && clock.Target == target && _focusedWindow() == hwnd)
                             Win32Api.PostMessage(service, Win32Api.WM_APP + 0x106, index, (nint)seq);
-                }));
+                });
+                if (GetBoolProperty(root, "candidateUI", false))
+                {
+                    deferredView = view;
+                    return JsonSerializer.Serialize(new { ok = true, text = preedit, commit = committed,
+                        candidateUI = true, candidates = choices, selection = highlight }, ResponseJsonOptions);
+                }
+                deferredView = null;
+                ShowComposing?.Invoke(view);
                 return JsonSerializer.Serialize(new { ok = true, text = preedit, commit = committed }, ResponseJsonOptions);
             }
 

@@ -178,17 +178,9 @@ public partial class PreferencesWindow : Window
         VersionStatusText.Text = "正在检查更新…";
         try
         {
-            var res = await UpdateManager.Shared.CheckForUpdatesAsync(ConfigStore.Shared.Config, force: true);
-            if (!res.HasUpdate)
-            {
-                VersionStatusText.Text = $"当前已是最新版本（v{UpdateManager.CurrentVersion}）";
-                return;
-            }
-
-            VersionStatusText.Text = $"发现新版本 v{res.LatestVersion}（当前 v{res.CurrentVersion}）";
             if (System.Windows.Application.Current is App app)
             {
-                await app.CheckAndPromptUpdateAsync(interactive: true);
+                await app.CheckAndPromptUpdateAsync(interactive: true, status: text => VersionStatusText.Text = text);
             }
         }
         catch (Exception ex)

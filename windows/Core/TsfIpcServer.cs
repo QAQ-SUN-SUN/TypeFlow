@@ -463,6 +463,7 @@ public sealed partial class TsfIpcServer : IDisposable
             }
 
             var type = GetStringProperty(root, "type");
+            if (type == "localMode") return QueryLocalMode(root, pipe);
             if (type == "local") return HandleLocal(root, pipe);
             if (string.Equals(type, "focus", StringComparison.OrdinalIgnoreCase))
             {

@@ -21,10 +21,14 @@ struct LocalReply {
     bool handled = false;
     std::wstring preedit, commit;
     bool watchTail = false;
+    bool candidateUI = false;
+    std::vector<std::wstring> candidates;
+    int selection = 0;
 };
 
 class PipeBridge final {
 public:
+    static bool QueryLocalMode(HWND focus, HWND service) noexcept;
     static LocalReply LocalKey(HWND focus, HWND service, int64_t epoch, int64_t seq, int key, bool afterDigit, RECT caret) noexcept;
     static constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\TypeFlow_TSF_IPC";
 

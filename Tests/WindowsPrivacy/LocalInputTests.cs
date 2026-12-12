@@ -164,7 +164,11 @@ internal static class LocalInputTests
             Send(new { type = "local", hwnd, service = owner, epoch, seq, key });
         Task<JsonElement> Focus(bool active, int hwnd, int msgHwnd, int seq) =>
             Send(new { type = "focus", active, hwnd, msgHwnd, pid, seq });
+        Task<JsonElement> Probe(int owner = service) => Send(new { type = "localMode", hwnd = editor, service = owner });
 
+        if ((await Probe()).TryGetProperty("ok", out _) != engine.Ready ||
+            (await Probe(service + 1)).TryGetProperty("ok", out _) || server.IsTsfActive)
+            throw new Exception("Mode query returned the wrong engine state or claimed focus");
         await Focus(true, editor, service, 1);
         if (engine.Ready && Environment.GetEnvironmentVariable("TYPEFLOW_TEST_IDLE") == "1")
             await Task.Delay(TimeSpan.FromSeconds(31));
@@ -209,6 +213,7 @@ internal static class LocalInputTests
         {
             modes[""] = true; // The synthetic HWND has no process name.
             focused = editor;
+            if ((await Probe()).TryGetProperty("ok", out _)) throw new Exception("Mode probe ignored ASCII mode");
             if ((await Key('n', 25, 26)).TryGetProperty("ok", out _) || server.ActiveFocusHwnd != editor)
                 throw new Exception("Recovery bypassed English passthrough");
         }
@@ -216,6 +221,35 @@ internal static class LocalInputTests
         {
             if (hadMode) modes[""] = previous;
             else modes.Remove("");
+        }
+        if (engine.Ready)
+        {
+            await Focus(true, editor, service, 27);
+            int shown = 0, hidden = 0;
+            server.ShowComposing += _ => shown++;
+            server.HideHud += () => hidden++;
+            Task<JsonElement> Native(int key, int seq) =>
+                Send(new { type = "local", hwnd = editor, service, epoch = 28, seq, key, candidateUI = true });
+            await Native('s', 29);
+            await Native('h', 30);
+            var page = await Native('i', 31);
+            if (shown != 0 || !page.GetProperty("candidateUI").GetBoolean() ||
+                page.GetProperty("candidates").GetArrayLength() < 2 || page.GetProperty("selection").GetInt32() != 0)
+                throw new Exception($"Native TSF list unavailable or HUD shown before host decision: {page}, shown={shown}");
+            await Native(-11, 31);
+            if (shown != 0 || hidden != 1) throw new Exception("Game-owned candidate list leaked the desktop HUD");
+            var selected = await Native(0xff53, 32);
+            if (selected.GetProperty("selection").GetInt32() != 1) throw new Exception("Native selection not updated");
+            await Native(-10, 31);
+            if (shown != 0) throw new Exception("Stale page reclaimed the HUD");
+            await Native(-10, 32);
+            if (shown != 1) throw new Exception("Desktop candidate fallback failed");
+            var result = await Native('2', 33);
+            if (result.GetProperty("commit").GetString() != selected.GetProperty("candidates")[1].GetString())
+                throw new Exception("Game candidate does not match committed text");
+            await Native(-10, 32);
+            if (shown != 1) throw new Exception("Closed UI appeared again");
+            Console.WriteLine("TSF game list, selection, visibility negotiation and stale page checks passed.");
         }
         Console.WriteLine("TSF idle focus, first-key recovery and uninterrupted composition passed.");
     }

@@ -7,18 +7,21 @@ namespace TypeFlow.Core;
 
 internal sealed record QuietAppUpdate(string DirectoryPath, string Target, string OldHash, string NewHash)
 {
-    public static async Task<QuietAppUpdate?> PrepareAsync(TypeFlowConfig cfg, UpdateCheckResult update, CancellationToken ct)
+    public static async Task<QuietAppUpdate?> PrepareAsync(TypeFlowConfig cfg, UpdateCheckResult update,
+        CancellationToken ct, bool confirmedHttp = false)
     {
         var asset = update.AppExeAsset;
+        var url = string.IsNullOrWhiteSpace(asset?.Url) ? update.DownloadUrl : asset.Url;
+        var hash = string.IsNullOrWhiteSpace(asset?.Sha256) ? update.Sha256 : asset.Sha256;
         var target = Environment.ProcessPath;
+        var host = UpdateHost(cfg.HostUrl);
         if (!update.HasUpdate || UpdateManager.CompareSemVer(update.LatestVersion, UpdateManager.CurrentVersion) <= 0 ||
             target is null || !Path.GetFileName(target).Equals("TypeFlow.exe", StringComparison.OrdinalIgnoreCase) ||
-            asset is null || asset.Sha256.Length != 64 || !asset.Sha256.All(Uri.IsHexDigit) ||
-            !Uri.TryCreate(asset.Url, UriKind.Absolute, out var download) || !TrustedTransport(download))
+            hash.Length != 64 || !hash.All(Uri.IsHexDigit) ||
+            !Uri.TryCreate(url, UriKind.Absolute, out var download) || !AllowedDownload(download, host, confirmedHttp))
             return null;
 
-        Uri.TryCreate(cfg.HostUrl, UriKind.Absolute, out var host);
-        if (update.Source != "github_direct" && (host is null || !TrustedTransport(host))) return null;
+        if (update.Source != "github_direct" && (host is null || !AllowedDownload(host, host, confirmedHttp))) return null;
         using var identity = WindowsIdentity.GetCurrent();
         if (new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator)) return null;
 
@@ -28,7 +31,7 @@ internal sealed record QuietAppUpdate(string DirectoryPath, string Target, strin
         {
             var exe = Path.Combine(folder, "TypeFlow.exe");
             var sameHost = host is not null && download.Scheme == host.Scheme && download.Authority == host.Authority;
-            await UpdateManager.Shared.DownloadAndVerifyAsync(asset.Url, exe, asset.Sha256,
+            await UpdateManager.Shared.DownloadAndVerifyAsync(url, exe, hash,
                 sameHost ? cfg.AccessToken : "", ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             var version = FileVersionInfo.GetVersionInfo(exe).ProductVersion?.Split('+')[0];
@@ -37,7 +40,7 @@ internal sealed record QuietAppUpdate(string DirectoryPath, string Target, strin
             using var source = typeof(QuietAppUpdate).Assembly.GetManifestResourceStream("TypeFlow.QuietUpdate.ps1")!;
             using (var script = File.Create(Path.Combine(folder, "apply.ps1"))) source.CopyTo(script);
             using var current = File.OpenRead(target);
-            return new(folder, target, Convert.ToHexString(SHA256.HashData(current)), asset.Sha256);
+            return new(folder, target, Convert.ToHexString(SHA256.HashData(current)), hash);
         }
         catch
         {
@@ -49,18 +52,37 @@ internal sealed record QuietAppUpdate(string DirectoryPath, string Target, strin
     internal static bool TrustedTransport(Uri uri) =>
         uri.Scheme == Uri.UriSchemeHttps || (uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback);
 
+    internal static Uri? UpdateHost(string address)
+    {
+        var value = address.Trim();
+        if (!value.Contains("://")) value = "http://" + value;
+        return Uri.TryCreate(value, UriKind.Absolute, out var host) ? host : null;
+    }
+
+    internal static bool AllowedDownload(Uri download, Uri? host, bool confirmedHttp) =>
+        TrustedTransport(download) || (confirmedHttp && host?.Scheme == Uri.UriSchemeHttp &&
+            download.Scheme == host.Scheme && download.Authority == host.Authority);
+
     public void Discard()
     {
         try { Directory.Delete(DirectoryPath, true); } catch (IOException) { }
         catch (UnauthorizedAccessException) { }
     }
 
-    public void ApplyAfterExit()
+    internal static string PowerShell => Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+
+    internal ProcessStartInfo WorkerStart(int parentId, bool restart)
     {
-        var powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-        var start = new ProcessStartInfo(powershell) { UseShellExecute = false, CreateNoWindow = true };
+        var start = new ProcessStartInfo(PowerShell) { UseShellExecute = false, CreateNoWindow = true };
         foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", Path.Combine(DirectoryPath, "apply.ps1"),
-            Environment.ProcessId.ToString(), Target, OldHash, NewHash }) start.ArgumentList.Add(arg);
-        using var worker = Process.Start(start);
+            parentId.ToString(), Target, OldHash, NewHash }) start.ArgumentList.Add(arg);
+        if (restart) start.ArgumentList.Add("-Restart");
+        return start;
+    }
+
+    public void ApplyAfterExit(bool restart = false)
+    {
+        using var worker = Process.Start(WorkerStart(Environment.ProcessId, restart))
+            ?? throw new InvalidOperationException("无法启动 TypeFlow 更新程序。");
     }
 }

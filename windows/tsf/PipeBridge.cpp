@@ -154,7 +154,8 @@ struct ParsedTransformJson {
     std::vector<std::string> candidates;
     std::string requestId;
     int latencyMs = 0;
-    bool timingTracked = false, watchTail = false;
+    bool timingTracked = false, watchTail = false, candidateUI = false;
+    int selection = 0;
 };
 
 // Lightweight parser for transform response JSON:
@@ -236,6 +237,10 @@ public:
                 } else if (!ParseInt(out.latencyMs)) {
                     return false;
                 }
+            } else if (*key == "candidateUI" && MatchLiteral("true")) {
+                out.candidateUI = true;
+            } else if (*key == "selection") {
+                if (!ParseInt(out.selection)) return false;
             } else if (*key == "watchTail" && MatchLiteral("true")) {
                 out.watchTail = true;
             } else if (*key == "timingTracked" && MatchLiteral("true")) {
@@ -781,12 +786,27 @@ void PipeBridge::NotifyFocus(
     }
 }
 
+bool PipeBridge::QueryLocalMode(HWND focus, HWND service) noexcept {
+    try {
+        const auto deadline = GetTickCount64() + 25;
+        auto pipe = ConnectPipeWithTimeout(5);
+        if (!pipe.IsValid()) return false;
+        auto request = "{\"type\":\"localMode\",\"hwnd\":" + std::to_string(reinterpret_cast<uintptr_t>(focus)) +
+            ",\"service\":" + std::to_string(reinterpret_cast<uintptr_t>(service)) + "}\n";
+        std::string line;
+        ParsedTransformJson reply;
+        return WriteAllOverlapped(pipe.Get(), request, deadline) &&
+            ReadLineOverlapped(pipe.Get(), line, deadline) &&
+            ResponseJsonParser(line).ParseTransformResponse(reply) && reply.ok;
+    } catch (...) { return false; }
+}
+
 LocalReply PipeBridge::LocalKey(HWND focus, HWND service, int64_t epoch, int64_t seq, int key, bool afterDigit, RECT caret) noexcept {
     try {
         auto deadline = GetTickCount64() + 45;
         auto pipe = ConnectPipeWithTimeout(5);
         if (!pipe.IsValid()) return {};
-        auto request = "{\"type\":\"local\",\"hwnd\":" + std::to_string(reinterpret_cast<uintptr_t>(focus)) +
+        auto request = "{\"type\":\"local\",\"candidateUI\":true,\"hwnd\":" + std::to_string(reinterpret_cast<uintptr_t>(focus)) +
             ",\"service\":" + std::to_string(reinterpret_cast<uintptr_t>(service)) +
             ",\"epoch\":" + std::to_string(epoch) + ",\"seq\":" + std::to_string(seq) +
             ",\"key\":" + std::to_string(key) + ",\"afterDigit\":" + (afterDigit ? "true" : "false") +
@@ -797,7 +817,10 @@ LocalReply PipeBridge::LocalKey(HWND focus, HWND service, int64_t epoch, int64_t
         if (!ReadLineOverlapped(pipe.Get(), line, deadline)) return {};
         ParsedTransformJson reply;
         if (!ResponseJsonParser(line).ParseTransformResponse(reply) || !reply.ok) return {};
-        return {true, Utf8ToWide(reply.text), Utf8ToWide(reply.commit), reply.watchTail};
+        LocalReply result{true, Utf8ToWide(reply.text), Utf8ToWide(reply.commit), reply.watchTail,
+                          reply.candidateUI, {}, reply.selection};
+        for (const auto& item : reply.candidates) result.candidates.push_back(Utf8ToWide(item));
+        return result;
     } catch (...) { return {}; }
 }
 

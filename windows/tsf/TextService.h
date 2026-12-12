@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <msctf.h>
 #include <wrl/client.h>
+#include "CandidateUI.h"
 
 #include <cstdint>
 #include <memory>
@@ -115,13 +116,17 @@ private:
     );
 
     bool localEnabled = false, afterDigit = false, ending = false;
+    bool uiLess = false;
+    CandidateUI candidateUI;
+    HWND LocalFocusWindow() const noexcept;
     int64_t localEpoch = 0, localSeq = 0;
     HWND localFocus = nullptr;
     Microsoft::WRL::ComPtr<ITfRange> aiCaret;
     bool CaptureAiCaret();
     Microsoft::WRL::ComPtr<ITfContext> localContext;
     Microsoft::WRL::ComPtr<ITfComposition> composition;
-    int LocalKeyCode(WPARAM vk, LPARAM flags) const;
+    ULONGLONG nextModeQuery = 0;
+    int LocalKeyCode(WPARAM vk, LPARAM flags);
     bool HandleLocalKey(ITfContext* context, int key);
     bool WriteLocal(ITfContext* context, const std::wstring& text, bool finish, bool watchTail = false);
     void ReleaseLocal();
