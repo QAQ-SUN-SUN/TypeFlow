@@ -97,6 +97,15 @@ public sealed partial class TsfIpcServer
         learning = null;
         clock.End();
     }
+
+    // Return must reach the schema's commit_raw_input binding, even with a highlighted choice.
+    internal static int CandidateIndex(int key, int highlighted) => key switch
+    {
+        ' ' => highlighted,
+        >= '1' and <= '9' => key - '1',
+        _ => -1
+    };
+
     private string HandleLocal(JsonElement root)
     {
         lock (_stateLock)
@@ -182,7 +191,7 @@ public sealed partial class TsfIpcServer
                     var trimmed = OfflineTools.Trim(word, preedit, key == ']');
                     return Finish(trimmed.Text, true, true, trimmed.Code, word, highlight + 1);
                 }
-                int selected = key is >= '1' and <= '9' ? key - '1' : key is 32 or 0xff0d ? highlight : -1;
+                int selected = CandidateIndex(key, highlight);
                 if (selected >= 0)
                 {
                     if (selected >= choices.Length) return Show();
@@ -196,7 +205,7 @@ public sealed partial class TsfIpcServer
                 return Finish(((char)key).ToString());
             var state = RimeEngine.Shared.Key(key, ConfigStore.Shared.Config.ProgrammerPunctuation);
             if (state == null) { if (preedit.Length != 0) return Show(); return "{}"; }
-            if (state.Preedit.Length == 0) return Finish(state.Commit, choices.Length > 0, code: preedit, rank: highlight + 1);
+            if (state.Preedit.Length == 0) return Finish(state.Commit, key != 0xff0d && choices.Length > 0, code: preedit, rank: highlight + 1);
             preedit = state.Preedit;
             page = state.Page;
             indices = LocalCandidateReranker.Shared.Rank(state.Items, preedit, previous);

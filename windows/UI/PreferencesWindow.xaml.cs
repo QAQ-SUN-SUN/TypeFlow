@@ -13,6 +13,8 @@ public partial class PreferencesWindow : Window
     public PreferencesWindow()
     {
         InitializeComponent();
+        Width = Math.Min(Width, SystemParameters.WorkArea.Width);
+        Height = Math.Min(Height, SystemParameters.WorkArea.Height);
         RimeEngine.Shared.Changed += RefreshRime;
         InitControls();
         LoadFromStore();
@@ -247,8 +249,8 @@ public partial class PreferencesWindow : Window
     private async void ManageLearning(object sender, RoutedEventArgs e)
     {
         var button = (System.Windows.Controls.Button)sender;
-        var panel = (System.Windows.Controls.StackPanel)LearningStatus.Parent;
-        panel.IsEnabled = false;
+        SyncLearningBtn.IsEnabled = LearningPanel.IsEnabled = false;
+        LearningStatus.Text = "正在同步…";
         try
         {
             var cfg = ConfigStore.Shared.Config.Clone();
@@ -278,7 +280,7 @@ public partial class PreferencesWindow : Window
             LearningStatus.Text = $"已同步 {DateTime.Now:T}";
         }
         catch (Exception ex) { LearningStatus.Text = ex.Message; }
-        finally { panel.IsEnabled = true; }
+        finally { SyncLearningBtn.IsEnabled = LearningPanel.IsEnabled = true; }
     }
 
     private void AutoPauseDelaySlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
