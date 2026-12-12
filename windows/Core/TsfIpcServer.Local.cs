@@ -45,8 +45,6 @@ public sealed partial class TsfIpcServer
     private string[] choices = [];
     private int[] indices = [];
     private int highlight, page;
-    private sealed record LearnedEdit(long Seq, string Code, string Word, string OriginalCode, string OriginalWord, int Rank, string Previous, bool Trim);
-    private LearnedEdit? learning;
     private bool localMode;
     private (bool Enabled, bool Strict)? deploymentSettings;
 
@@ -93,8 +91,7 @@ public sealed partial class TsfIpcServer
     private void ResetLocal()
     {
         EndPreedit();
-        previous = "";
-        learning = null;
+        ClearLearning();
         clock.End();
     }
 
@@ -120,37 +117,28 @@ public sealed partial class TsfIpcServer
             var key = GetInt32Property(root, "key", 0);
             if (key == -2)
             {
-                if (clock.Target == target && learning is { } ev && ev.Seq == seq)
-                {
-                    learning = null;
-                    var config = ConfigStore.Shared.Config.Clone();
-                    if (config.EnableLearning)
-                    {
-                        _ = Task.Run(() =>
-                        {
-                            if (LocalPrivacyGate.BlocksForeground(hwnd) || !ConfigStore.Shared.Config.EnableLearning ||
-                                new[] { ev.Code, ev.Word, ev.OriginalCode, ev.OriginalWord, ev.Previous }.Any(LocalPrivacyGate.IsSensitive)) return;
-                            LocalCandidateReranker.Shared.Record(ev.Code, ev.Word, ev.Rank, ev.Previous);
-                            object item = ev.Trim ? new { type = "trim_commit", original_code = ev.OriginalCode,
-                                original_text = ev.OriginalWord, kept_text = ev.Word } :
-                                new { type = "commit", code = ev.Code, text = ev.Word, rank = ev.Rank, prev_text = ev.Previous };
-                            LearningSyncManager.Shared.Record(item, config);
-                        });
-                    }
-                }
+                if (clock.Target == target) ConfirmLearning(seq, hwnd);
+                return "{}";
+            }
+            // Native TSF verified that Backspace removed this many trailing characters.
+            if (key is <= -3 and >= -9)
+            {
+                if (clock.Target == target) ConfirmLearning(seq, hwnd, -key - 2);
                 return "{}";
             }
             if (!clock.Advance(target, hwnd, _activeTsfMsgHwnd, seq, out var changed)) return "{}";
             if (key < 0) { ResetLocal(); return "{}"; }
-            if (changed) { EndPreedit(); previous = ""; learning = null; }
+            if (changed) { EndPreedit(); ClearLearning(); }
+            ObserveLearning(key, hwnd);
             var caret = ParseCaretRect(root);
-            string Finish(string text, bool learn = false, bool trim = false, string code = "", string original = "", int rank = 1)
+            string Finish(string text, bool learn = false, string? edge = null, string original = "")
             {
                 if (learn && text.Length > 0)
-                    learning = new(seq, code, text, preedit, original, rank, previous, trim);
-                previous = learn ? text : "";
+                    PrepareLearning(seq, hwnd, text, edge, original);
+                else if (key != 0xff08) ClearLearning();
                 EndPreedit();
-                return JsonSerializer.Serialize(new { ok = true, commit = text }, ResponseJsonOptions);
+                return JsonSerializer.Serialize(new { ok = true, commit = text,
+                    watchTail = learning is { Word.Edge: null } && text.Length > 1 && LearningPolicy.ShortWord(text) }, ResponseJsonOptions);
             }
             string Show(string committed = "")
             {
@@ -189,7 +177,7 @@ public sealed partial class TsfIpcServer
                 {
                     var word = choices[highlight];
                     var trimmed = OfflineTools.Trim(word, preedit, key == ']');
-                    return Finish(trimmed.Text, true, true, trimmed.Code, word, highlight + 1);
+                    return Finish(trimmed.Text, true, key == ']' ? "last" : "first", word);
                 }
                 int selected = CandidateIndex(key, highlight);
                 if (selected >= 0)
@@ -205,9 +193,10 @@ public sealed partial class TsfIpcServer
                 return Finish(((char)key).ToString());
             var state = RimeEngine.Shared.Key(key, ConfigStore.Shared.Config.ProgrammerPunctuation);
             if (state == null) { if (preedit.Length != 0) return Show(); return "{}"; }
-            if (state.Preedit.Length == 0) return Finish(state.Commit, key != 0xff0d && choices.Length > 0, code: preedit, rank: highlight + 1);
+            if (state.Preedit.Length == 0) return Finish(state.Commit, key != 0xff0d && choices.Length > 0 && state.Commit == choices[highlight]);
             preedit = state.Preedit;
             page = state.Page;
+            pageSize = state.PageSize;
             indices = LocalCandidateReranker.Shared.Rank(state.Items, preedit, previous);
             choices = indices.Select(i => state.Items[i]).ToArray();
             highlight = 0;

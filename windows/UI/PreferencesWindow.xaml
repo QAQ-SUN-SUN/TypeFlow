@@ -273,8 +273,16 @@
                         <Border Style="{StaticResource Section}">
                             <StackPanel>
                                 <TextBlock Text="同步与学习" Style="{StaticResource Title}" Margin="0,0,0,8"/>
-                                <CheckBox x:Name="SyncEnabled" Content="后台自动同步跨端个人词库（每 5 分钟）" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
-                                <CheckBox x:Name="LearningEnabled" Content="允许本地学习与反馈上报" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                                <CheckBox x:Name="SyncEnabled" Content="后台自动下载词库与学习包（每 5 分钟）" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                                <CheckBox x:Name="LearningEnabled" Content="在本机学习选词与纠错偏好" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                                <CheckBox x:Name="UploadEnabled" Content="上传学习事件（含拼音、短词和纠错片段）" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                                <CheckBox x:Name="FeedbackEnabled" Content="发送 AI 反馈（含原文、候选、选择结果和耗时）" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                                <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap" Text="关闭上传即丢弃待发事件。AI 改选学习还需同时开启 AI 反馈和学习上传。"/>
+                                <TextBlock Text="禁止学习的应用（进程名，如 notepad.exe）" Margin="0,12,0,4"/>
+                                <TextBox x:Name="BlockedApps" AutomationProperties.Name="禁止学习的应用" LostFocus="BehaviorControl_Changed"/>
+                                <TextBlock Text="禁止学习的词（包含即跳过）" Margin="0,10,0,4"/>
+                                <TextBox x:Name="BlockedTerms" AutomationProperties.Name="禁止学习的词" LostFocus="BehaviorControl_Changed"/>
+                                <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap" Text="用逗号分隔，移开焦点后保存。禁学同时阻止 AI 反馈，不影响 AI 转换请求。保护词表只用于保留原文。"/>
                             </StackPanel>
                         </Border>
                         <Border Style="{StaticResource Section}">

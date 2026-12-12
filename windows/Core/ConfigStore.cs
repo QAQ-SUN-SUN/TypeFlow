@@ -88,7 +88,17 @@ public sealed class TypeFlowConfig
     public bool EnableLocalRime { get; set; } = true;
     public bool StrictPinyin { get; set; }
     public bool ProgrammerPunctuation { get; set; }
+    // Existing EnableLearning represented combined consent. Keep local learning only
+    // on upgrade. Upload now includes new correction signals and needs an explicit opt-in.
     public bool EnableLearning { get; set; }
+    public bool EnableLearningUpload { get; set; }
+    public bool EnableAiFeedback { get; set; }
+    public string NoLearningApps { get; set; } = "";
+    public string NoLearningTerms { get; set; } = "";
+    // Invalidates in-flight work even if consent is switched off and back on.
+    [JsonIgnore] internal long LearningRevision { get; set; }
+    internal (string, string, bool, bool, bool, string, string) LearningSettings =>
+        (HostUrl, AccessToken, EnableLearning, EnableLearningUpload, EnableAiFeedback, NoLearningApps, NoLearningTerms);
     public bool EnableAutoLexiconSync { get; set; }
     public bool DisableAutoTriggerInDevApps { get; set; } = true;
     public bool EnableAutoAsciiForDevApps { get; set; } = true;
@@ -162,6 +172,11 @@ public sealed class TypeFlowConfig
         StrictPinyin = StrictPinyin,
         ProgrammerPunctuation = ProgrammerPunctuation,
         EnableLearning = EnableLearning,
+        EnableLearningUpload = EnableLearningUpload,
+        EnableAiFeedback = EnableAiFeedback,
+        NoLearningApps = NoLearningApps,
+        NoLearningTerms = NoLearningTerms,
+        LearningRevision = LearningRevision,
         EnableAutoLexiconSync = EnableAutoLexiconSync,
         DisableAutoTriggerInDevApps = DisableAutoTriggerInDevApps,
         EnableAutoAsciiForDevApps = EnableAutoAsciiForDevApps,
@@ -247,7 +262,9 @@ public sealed class ConfigStore
     {
         lock (_lock)
         {
+            var learning = Config.LearningSettings;
             mutator(Config);
+            if (learning != Config.LearningSettings) Config.LearningRevision++;
             SaveInternal(Config);
         }
         ConfigChanged?.Invoke();

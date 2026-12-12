@@ -154,7 +154,7 @@ struct ParsedTransformJson {
     std::vector<std::string> candidates;
     std::string requestId;
     int latencyMs = 0;
-    bool timingTracked = false;
+    bool timingTracked = false, watchTail = false;
 };
 
 // Lightweight parser for transform response JSON:
@@ -236,6 +236,8 @@ public:
                 } else if (!ParseInt(out.latencyMs)) {
                     return false;
                 }
+            } else if (*key == "watchTail" && MatchLiteral("true")) {
+                out.watchTail = true;
             } else if (*key == "timingTracked" && MatchLiteral("true")) {
                 out.timingTracked = true;
             } else {
@@ -795,7 +797,7 @@ LocalReply PipeBridge::LocalKey(HWND focus, HWND service, int64_t epoch, int64_t
         if (!ReadLineOverlapped(pipe.Get(), line, deadline)) return {};
         ParsedTransformJson reply;
         if (!ResponseJsonParser(line).ParseTransformResponse(reply) || !reply.ok) return {};
-        return {true, Utf8ToWide(reply.text), Utf8ToWide(reply.commit)};
+        return {true, Utf8ToWide(reply.text), Utf8ToWide(reply.commit), reply.watchTail};
     } catch (...) { return {}; }
 }
 

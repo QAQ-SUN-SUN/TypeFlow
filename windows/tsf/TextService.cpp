@@ -17,6 +17,8 @@
 namespace typeflow::tsf {
 namespace {
 
+constexpr UINT_PTR kTailTimer = 0x5446;
+
 bool IsKeyDown(int vk) noexcept {
     return (GetKeyState(vk) & 0x8000) != 0;
 }
@@ -389,6 +391,10 @@ LRESULT CALLBACK TextService::MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         return 0;
     }
 
+    if (self && msg == WM_TIMER && wParam == kTailTimer) {
+        self->CheckTail();
+        return 0;
+    }
     if (self && msg == WM_APP + 0x105) {
         self->localEnabled = wParam && reinterpret_cast<HWND>(lParam) == GetFocus();
         if (!self->localEnabled && self->localEpoch) self->ResetState();
@@ -839,7 +845,7 @@ int TextService::LocalKeyCode(WPARAM vk, LPARAM flags) const {
     return ch;
 }
 
-bool TextService::WriteLocal(ITfContext* context, const std::wstring& text, bool finish) {
+bool TextService::WriteLocal(ITfContext* context, const std::wstring& text, bool finish, bool watchTail) {
     if (!context || GetFocus() != localFocus || (localContext && context != localContext.Get())) return false;
     return EditNow(context, m_tfClientId, [&](TfEditCookie ec) -> HRESULT {
         TF_SELECTION sel{};
@@ -864,6 +870,13 @@ bool TextService::WriteLocal(ITfContext* context, const std::wstring& text, bool
             }
         }
         if (FAILED(range->SetText(ec, 0, text.data(), static_cast<LONG>(text.size())))) return E_FAIL;
+        if (watchTail && finish && text.size() > 1 && text.size() <= 8 &&
+            SUCCEEDED(range->Clone(&tailRange))) {
+            tailWord = text;
+            tailContext = context;
+            tailDeadline = GetTickCount64() + 2200;
+            if (!SetTimer(m_msgHwnd, kTailTimer, 2200, nullptr)) ClearTail();
+        }
         range->Collapse(ec, TF_ANCHOR_END);
         sel.range = range.Get();
         sel.style = {TF_AE_NONE, FALSE};
@@ -880,7 +893,45 @@ bool TextService::WriteLocal(ITfContext* context, const std::wstring& text, bool
     });
 }
 
+void TextService::ClearTail() {
+    if (tailRange && m_msgHwnd) KillTimer(m_msgHwnd, kTailTimer);
+    tailRange.Reset();
+    tailContext.Reset();
+    tailWord.clear();
+    backspaces = 0;
+}
+
+void TextService::CheckTail() {
+    if (!tailRange) return;
+    const auto owner = tailContext;
+    const auto range = tailRange;
+    const auto word = tailWord;
+    const int removed = backspaces;
+    ClearTail();
+    if (!removed || removed >= static_cast<int>(word.size()) || GetTickCount64() > tailDeadline ||
+        !localEpoch || localFocus != GetFocus() || !AllowsLocalInput(owner.Get())) return;
+    // The editor owns Backspace. Only accept an exact retained prefix of our
+    // own live range, with a collapsed selection still at its end.
+    bool verified = EditNow(owner.Get(), m_tfClientId, [&](TfEditCookie ec) -> HRESULT {
+        TF_SELECTION sel{};
+        ULONG count = 0;
+        if (FAILED(owner->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &count)) || !count) return E_FAIL;
+        ComPtr<ITfRange> cursor;
+        cursor.Attach(sel.range);
+        LONG start = -1, end = -1;
+        wchar_t kept[9]{};
+        if (FAILED(cursor->CompareStart(ec, range.Get(), TF_ANCHOR_END, &start)) || start ||
+            FAILED(cursor->CompareEnd(ec, range.Get(), TF_ANCHOR_END, &end)) || end ||
+            FAILED(range->GetText(ec, 0, kept, 9, &count)) || count != word.size() - removed ||
+            word.compare(0, count, kept, count) != 0) return E_FAIL;
+        return S_OK;
+    }, TF_ES_READ);
+    if (verified && localEpoch && localFocus == GetFocus())
+        PipeBridge::LocalKey(localFocus, m_msgHwnd, localEpoch, localSeq, -2 - removed, false, {});
+}
+
 void TextService::ReleaseLocal() {
+    ClearTail();
     if (localEpoch && m_msgHwnd)
         PipeBridge::LocalKey(localFocus, m_msgHwnd, localEpoch, MonotonicTimestamp(), -1, false, {});
     localEpoch = localSeq = 0;
@@ -905,40 +956,43 @@ STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie, ITfComposition* 
     return S_OK;
 }
 
+bool TextService::AllowsLocalInput(ITfContext* context) {
+    // Input scopes can change within a single HWND, even during composition.
+    return EditNow(context, m_tfClientId, [&](TfEditCookie ec) -> HRESULT {
+        TF_SELECTION selection{};
+        ULONG fetched = 0;
+        if (FAILED(context->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &selection, &fetched)) || !fetched) return E_FAIL;
+        ComPtr<ITfRange> range;
+        range.Attach(selection.range);
+        ComPtr<ITfReadOnlyProperty> property;
+        VARIANT value{};
+        bool privateField = false;
+        if (SUCCEEDED(context->GetAppProperty(GUID_PROP_INPUTSCOPE, &property)) && property &&
+            SUCCEEDED(property->GetValue(ec, range.Get(), &value)) && value.vt == VT_UNKNOWN && value.punkVal) {
+            ComPtr<ITfInputScope> scope;
+            InputScope* scopes = nullptr;
+            UINT count = 0;
+            if (SUCCEEDED(value.punkVal->QueryInterface(IID_PPV_ARGS(&scope))) && SUCCEEDED(scope->GetInputScopes(&scopes, &count))) {
+                for (UINT i = 0; i < count; ++i) {
+                    if (scopes[i] == IS_PASSWORD || scopes[i] == IS_PRIVATE || scopes[i] == IS_NUMERIC_PASSWORD || scopes[i] == IS_NUMERIC_PIN)
+                        privateField = true;
+                }
+                CoTaskMemFree(scopes);
+            }
+        }
+        VariantClear(&value);
+        return privateField ? E_ACCESSDENIED : S_OK;
+    }, TF_ES_READ);
+}
+
 bool TextService::HandleLocalKey(ITfContext* context, int key) {
     ComPtr<ITfContext> owner = context;
     if (!owner || (localEpoch && (localFocus != GetFocus() || (localContext && context != localContext.Get()))))
         ResetState();
     if (!owner || !GetFocus()) return false;
-    if (!composition) {
-        // TSF input scopes belong to the active selection, including fields sharing one HWND.
-        bool allowed = EditNow(context, m_tfClientId, [&](TfEditCookie ec) -> HRESULT {
-            TF_SELECTION selection{};
-            ULONG fetched = 0;
-            if (FAILED(context->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &selection, &fetched)) || !fetched) return E_FAIL;
-            ComPtr<ITfRange> range;
-            range.Attach(selection.range);
-            ComPtr<ITfReadOnlyProperty> property;
-            VARIANT value{};
-            bool privateField = false;
-            if (SUCCEEDED(context->GetAppProperty(GUID_PROP_INPUTSCOPE, &property)) && property &&
-                SUCCEEDED(property->GetValue(ec, range.Get(), &value)) && value.vt == VT_UNKNOWN && value.punkVal) {
-                ComPtr<ITfInputScope> scope;
-                InputScope* scopes = nullptr;
-                UINT count = 0;
-                if (SUCCEEDED(value.punkVal->QueryInterface(IID_PPV_ARGS(&scope))) && SUCCEEDED(scope->GetInputScopes(&scopes, &count))) {
-                    for (UINT i = 0; i < count; ++i) {
-                        if (scopes[i] == IS_PASSWORD || scopes[i] == IS_PRIVATE || scopes[i] == IS_NUMERIC_PASSWORD || scopes[i] == IS_NUMERIC_PIN)
-                            privateField = true;
-                    }
-                    CoTaskMemFree(scopes);
-                }
-            }
-            VariantClear(&value);
-            return privateField ? E_ACCESSDENIED : S_OK;
-        }, TF_ES_READ);
-        if (!allowed) { ResetState(); return false; }
-    }
+    if (!AllowsLocalInput(context)) { ResetState(); return false; }
+    if (tailContext.Get() == context) CheckTail();
+    else ClearTail();
     FinalizePendingCandidateSession(true);
     localFocus = GetFocus();
     if (!localEpoch) localEpoch = MonotonicTimestamp();
@@ -964,7 +1018,7 @@ bool TextService::HandleLocalKey(ITfContext* context, int key) {
     auto reply = PipeBridge::LocalKey(localFocus, m_msgHwnd, localEpoch, localSeq, key, afterDigit, caret);
     bool partialCommit = !reply.commit.empty() && !reply.preedit.empty();
     if (partialCommit && !WriteLocal(context, reply.commit, true)) { ResetState(); return false; }
-    if (!reply.handled || !WriteLocal(context, reply.preedit.empty() ? reply.commit : reply.preedit, reply.preedit.empty())) {
+    if (!reply.handled || !WriteLocal(context, reply.preedit.empty() ? reply.commit : reply.preedit, reply.preedit.empty(), reply.watchTail)) {
         ResetState();
         return partialCommit;
     }
@@ -986,6 +1040,13 @@ void TextService::ObservePassthrough(WPARAM vk, LPARAM flags, bool testing) {
     observedTime = testing ? time : -1;
     observedKey = vk;
     observedFlags = flags;
+    if (tailRange && !IsModifierKey(vk)) {
+        if (vk == VK_BACK && !IsKeyDown(VK_CONTROL) && !IsKeyDown(VK_MENU) && !IsKeyDown(VK_SHIFT) &&
+            localFocus == GetFocus() && GetTickCount64() < tailDeadline) {
+            ++backspaces;
+            if (!SetTimer(m_msgHwnd, kTailTimer, 250, nullptr)) ClearTail();
+        } else ClearTail();
+    }
     if (composition && !IsModifierKey(vk)) ResetState();
     TrackPassthroughKeyDown(vk, flags);
 }
