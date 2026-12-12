@@ -31,14 +31,6 @@ public sealed partial class HostClient
     internal async Task<HostLatencyReport> DiagnoseLatencyAsync(TypeFlowConfig config, CancellationToken ct)
     {
         var baseUrl = NormalizeBaseUrl(config.HostUrl);
-        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var hostUri)
-            || string.IsNullOrEmpty(hostUri.Host)
-            || !string.IsNullOrEmpty(hostUri.UserInfo)
-            || !string.IsNullOrEmpty(hostUri.Query)
-            || !string.IsNullOrEmpty(hostUri.Fragment))
-        {
-            throw new HostClientException("请填写有效的 TypeFlow 主机地址");
-        }
 
         var probeConfig = new TypeFlowConfig
         {

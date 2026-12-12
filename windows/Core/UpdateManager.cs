@@ -124,18 +124,12 @@ public sealed class UpdateManager
         var current = CurrentVersion;
 
         // 1. 优先请求 TypeFlow 主机统一更新接口（支持代理统一出口与缓存）
-        if (!string.IsNullOrWhiteSpace(config.HostUrl) &&
-            (!trustedManifestOnly || (Uri.TryCreate(config.HostUrl, UriKind.Absolute, out var host) &&
-                QuietAppUpdate.TrustedTransport(host))))
+        var host = HostClient.ParseBaseUrl(config.HostUrl);
+        if (host != null && (!trustedManifestOnly || QuietAppUpdate.TrustedTransport(host)))
         {
             try
             {
-                var baseUrl = config.HostUrl.Trim().TrimEnd('/');
-                if (!baseUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
-                    !baseUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-                {
-                    baseUrl = "http://" + baseUrl;
-                }
+                var baseUrl = host.AbsoluteUri.TrimEnd('/');
 
                 var channel = string.IsNullOrWhiteSpace(config.UpdateChannel) ? "stable" : config.UpdateChannel.Trim();
                 var url = $"{baseUrl}/v1/updates/check?platform=windows&arch=x64&current_version={Uri.EscapeDataString(current)}&channel={Uri.EscapeDataString(channel)}&force={(force ? "true" : "false")}";
@@ -315,7 +309,7 @@ public sealed class UpdateManager
             (!File.Exists(Path.Combine(root, TsfDll)) && !File.Exists(Path.Combine(root, "x86", TsfDll))) ||
             TsfIsCurrent(root, asset)) return;
 
-        var host = QuietAppUpdate.UpdateHost(config.HostUrl);
+        var host = HostClient.ParseBaseUrl(config.HostUrl);
         if (!Uri.TryCreate(asset.Url, UriKind.Absolute, out var download) || !QuietAppUpdate.AllowedDownload(download, host, confirmedHttp) ||
             asset.Sha256.Length != 64 || !asset.Sha256.All(Uri.IsHexDigit))
             throw new InvalidDataException("TSF 更新包缺少可信下载地址或校验值。");

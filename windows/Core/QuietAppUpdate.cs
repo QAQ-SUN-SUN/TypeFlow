@@ -14,7 +14,7 @@ internal sealed record QuietAppUpdate(string DirectoryPath, string Target, strin
         var url = string.IsNullOrWhiteSpace(asset?.Url) ? update.DownloadUrl : asset.Url;
         var hash = string.IsNullOrWhiteSpace(asset?.Sha256) ? update.Sha256 : asset.Sha256;
         var target = Environment.ProcessPath;
-        var host = UpdateHost(cfg.HostUrl);
+        var host = HostClient.ParseBaseUrl(cfg.HostUrl);
         if (!update.HasUpdate || UpdateManager.CompareSemVer(update.LatestVersion, UpdateManager.CurrentVersion) <= 0 ||
             target is null || !Path.GetFileName(target).Equals("TypeFlow.exe", StringComparison.OrdinalIgnoreCase) ||
             hash.Length != 64 || !hash.All(Uri.IsHexDigit) ||
@@ -51,13 +51,6 @@ internal sealed record QuietAppUpdate(string DirectoryPath, string Target, strin
 
     internal static bool TrustedTransport(Uri uri) =>
         uri.Scheme == Uri.UriSchemeHttps || (uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback);
-
-    internal static Uri? UpdateHost(string address)
-    {
-        var value = address.Trim();
-        if (!value.Contains("://")) value = "http://" + value;
-        return Uri.TryCreate(value, UriKind.Absolute, out var host) ? host : null;
-    }
 
     internal static bool AllowedDownload(Uri download, Uri? host, bool confirmedHttp) =>
         TrustedTransport(download) || (confirmedHttp && host?.Scheme == Uri.UriSchemeHttp &&

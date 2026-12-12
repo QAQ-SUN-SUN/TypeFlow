@@ -358,7 +358,7 @@ public partial class App : System.Windows.Application
                 ? ""
                 : $"\n\n更新说明：\n{(res.ReleaseNotes.Length > 300 ? res.ReleaseNotes[..300] + "…" : res.ReleaseNotes)}";
 
-            var host = QuietAppUpdate.UpdateHost(config.HostUrl);
+            var host = HostClient.ParseBaseUrl(config.HostUrl);
             bool remoteHttp = res.Source != "github_direct" && host is { Scheme: "http", IsLoopback: false };
             var warning = remoteHttp ? $"更新主机 {host!.Authority} 使用未加密的 HTTP。安装包和校验值均可能被篡改，建议改用 HTTPS。\n\n" : "";
             var answer = System.Windows.MessageBox.Show(

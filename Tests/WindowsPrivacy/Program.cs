@@ -4,13 +4,51 @@ using TypeFlow.Core;
 using TypeFlow.Native;
 
 TsfPackageTests.Run();
-var updateHost = QuietAppUpdate.UpdateHost("test.invalid:8788");
+foreach (var (address, expected) in new[]
+{
+    (" test.invalid:8788/ime/ ", "https://test.invalid:8788/ime/"),
+    ("203.0.113.8", "https://203.0.113.8/"),
+    ("[2001:db8::1]:8443", "https://[2001:db8::1]:8443/"),
+    ("HTTPS://test.invalid", "https://test.invalid/"),
+    ("http://127.0.0.1:8765", "http://127.0.0.1:8765/"),
+    ("http://192.168.1.10:8765", "http://192.168.1.10:8765/")
+})
+    if (HostClient.ParseBaseUrl(address)?.AbsoluteUri != expected)
+        throw new Exception($"Unexpected host transport for {address}");
+foreach (var address in new[] { "", "https://", "https:/test.invalid", "ftp://test.invalid", "user@test.invalid", "test.invalid?q=1", "test.invalid#fragment" })
+    if (HostClient.ParseBaseUrl(address) != null)
+        throw new Exception($"Invalid host accepted: {address}");
+var updateHost = HostClient.ParseBaseUrl("http://test.invalid:8788");
 var localAsset = new Uri("http://test.invalid:8788/v1/updates/download/1");
-if (QuietAppUpdate.AllowedDownload(localAsset, updateHost, false) ||
+if (QuietAppUpdate.AllowedDownload(localAsset, HostClient.ParseBaseUrl("test.invalid:8788"), true) ||
+    QuietAppUpdate.AllowedDownload(localAsset, updateHost, false) ||
     !QuietAppUpdate.AllowedDownload(localAsset, updateHost, true) ||
     QuietAppUpdate.AllowedDownload(new Uri("http://elsewhere.invalid/download"), updateHost, true) ||
     !QuietAppUpdate.AllowedDownload(new Uri("https://github.com/"), updateHost, false))
     throw new Exception("Update transport or host confirmation failed");
+
+// A 307 would replay a POST body even if the HTTP stack stripped Authorization.
+using (var origin = new TcpListener(IPAddress.Loopback, 0))
+using (var target = new TcpListener(IPAddress.Loopback, 0))
+using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+{
+    origin.Start();
+    target.Start();
+    var fetch = HostClient.Shared.FetchProfilesAsync($"http://{origin.LocalEndpoint}", "test", deadline.Token);
+    using var peer = await origin.AcceptTcpClientAsync(deadline.Token);
+    using var stream = peer.GetStream();
+    using var reader = new StreamReader(stream);
+    while (await reader.ReadLineAsync(deadline.Token) is { Length: > 0 }) { }
+    var redirect = $"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target.LocalEndpoint}/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(redirect), deadline.Token);
+    try
+    {
+        await fetch;
+        throw new Exception("Host redirect accepted");
+    }
+    catch (HostClientException ex) when (ex.Message.Contains("HTTP 307")) { }
+    if (target.Pending()) throw new Exception("Host request followed a redirect");
+}
 
 if (LoginStartup.IsBackgroundLaunch([]) || LoginStartup.IsBackgroundLaunch(["--startup-test"]) ||
     !LoginStartup.IsBackgroundLaunch(["--startup"]) ||
