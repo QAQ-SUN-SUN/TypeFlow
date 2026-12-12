@@ -1,4 +1,6 @@
 import json
+import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,6 +23,10 @@ class LearningArchiveTests(unittest.TestCase):
             learning = ContinuousLearningStore(directory)
             event = {"type": "commit", "code": "da", "text": "打", "rank": 2}
             learning.ingest_events([event, event])
+            with closing(sqlite3.connect(directory / archive.RECEIPTS)) as db, db:
+                db.execute("CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY) WITHOUT ROWID")
+                db.execute("INSERT INTO receipts VALUES (?)", ("e:" + "a" * 32,))
+                db.execute("INSERT INTO receipts VALUES (?)", ("f:" + "b" * 64,))
             UserMemoryStore(directory, lambda: {}).add_pinned("你好", "nihao")
             path = directory / "export.tflearn"
             archive.backup(directory, path)
@@ -31,6 +37,7 @@ class LearningArchiveTests(unittest.TestCase):
             current = archive.read_directory(directory)
             new = directory / "restored"
             archive.prepare(directory, new, path)
+            self.assertEqual(archive.read_directory(new)[archive.RECEIPTS], current[archive.RECEIPTS])
             self.assertIn("打", ContinuousLearningStore(new).export_bundle()["rime_user_dict_yaml"])
             version, words = LexiconSyncStore(new).export_rime_dict()
             self.assertGreater(version, current[archive.LEXICON]["version"])
@@ -39,6 +46,7 @@ class LearningArchiveTests(unittest.TestCase):
             self.assertEqual(UserMemoryStore(new, lambda: {}).get_all()["pinned"][0]["term"], "你好")
             empty = directory / "reset"
             archive.prepare(directory, empty, None)
+            self.assertFalse((empty / archive.RECEIPTS).exists())
             self.assertEqual(ContinuousLearningStore(empty).export_bundle()["unigram_boost"], {})
             self.assertEqual(UserMemoryStore(empty, lambda: {}).get_all()["pinned"], [])
             with self.assertRaises(FileExistsError):

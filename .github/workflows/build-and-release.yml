@@ -21,7 +21,11 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Generate desktop learning fixtures from the local host
+        run: python3 Tests/Learning/desktop_contract.py --output "$RUNNER_TEMP/learning-fixtures"
       - run: swift test
+        env:
+          TYPEFLOW_LEARNING_FIXTURES: ${{ runner.temp }}/learning-fixtures
 
   test-host-server:
     name: Host Server Unit Tests
@@ -77,7 +81,11 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
+      - name: Generate desktop learning fixtures from the local host
+        run: python Tests/Learning/desktop_contract.py --output "$env:RUNNER_TEMP/learning-fixtures"
       - name: Verify outbound privacy gate
+        env:
+          TYPEFLOW_LEARNING_FIXTURES: ${{ runner.temp }}/learning-fixtures
         run: dotnet run --project Tests/WindowsPrivacy --configuration Release
       - name: Publish single-file TypeFlow.exe
         shell: pwsh

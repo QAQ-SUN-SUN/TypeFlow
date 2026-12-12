@@ -4,6 +4,17 @@ internal static class LearningCenterTests
 {
     internal static void Run()
     {
+        if (Environment.GetEnvironmentVariable("TYPEFLOW_LEARNING_FIXTURES") is string directory)
+        {
+            string Sample(string name) => File.ReadAllText(Path.Combine(directory, name + ".json"));
+            if (LearningItem.Parse(Sample("overview"), "items").Single(x => x.Kind == "word") is not { Text: "打", Count: 2, Score: 3 } ||
+                LearningItem.Parse(Sample("overview"), "devices").Count() != 2 ||
+                LearningItem.Parse(Sample("blocked"), "items").Single().ActionTitle != "解除屏蔽" ||
+                LearningItem.Parse(Sample("entries"), "entries").Single().Code != "ci yu" ||
+                LearningItem.Parse(Sample("memory"), "pinned").Single().Text != "词语")
+                throw new Exception("Unexpected host learning records");
+            Console.WriteLine("Verified host-generated learning, memory, device and deletion records.");
+        }
         const string data = """
             {"items":[
               {"kind":"word","text":"打","code":"da","score":3.5,"count":4,"last_ts":1700000000},

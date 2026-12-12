@@ -7,10 +7,14 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 FORMAT = "typeflow.learning.v1"
+RECEIPTS = "learning_receipts.sqlite3"
 STATE, LEXICON, MEMORY = "learning_state.json", "lexicon_sync.json", "user_memory.json"
 SCHEMA = {
     STATE: {"unigrams": dict, "bigrams": dict, "typos": dict, "typo_patterns": dict,
@@ -26,9 +30,14 @@ def canonical(data: Any) -> bytes:
 
 
 def check(files: dict) -> None:
-    if not isinstance(files, dict) or not files or not set(files).issubset(SCHEMA):
+    if not isinstance(files, dict) or not files or not set(files).issubset(set(SCHEMA) | {RECEIPTS}):
         raise ValueError("备份为空或含未允许的文件")
     for name, obj in files.items():
+        if name == RECEIPTS:
+            if not isinstance(obj, list) or not all(isinstance(key, str) and re.fullmatch(
+                    r"e:[0-9a-f]{32}|f:[0-9a-f]{64}", key) for key in obj):
+                raise ValueError("学习去重索引无效")
+            continue
         if not isinstance(obj, dict) or not set(obj).intersection(SCHEMA[name]):
             raise ValueError(f"{name} 结构无效")
         if name != MEMORY and (type(obj.get("version")) is not int or obj["version"] < 0):
@@ -46,6 +55,12 @@ def read_directory(directory: Path) -> dict:
     if not directory.is_dir():
         raise ValueError("请指定现有主机数据目录")
     files = {}
+    index = directory / RECEIPTS
+    if index.is_symlink():
+        raise ValueError("不读取符号链接形式的去重索引")
+    if index.exists():
+        with closing(sqlite3.connect(index.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            files[RECEIPTS] = [row[0] for row in db.execute("SELECT id FROM receipts ORDER BY id")]
     for name in SCHEMA:
         path = directory / name
         if path.is_symlink():
@@ -94,6 +109,12 @@ def prepare(current: Path, destination: Path, archive: Path | None) -> None:
     destination.mkdir(mode=0o700, exist_ok=False)
     for name in SCHEMA:
         write_new(destination / name, canonical(files[name]) + b"\n")
+    if files.get(RECEIPTS):
+        index = destination / RECEIPTS
+        write_new(index, b"")
+        with closing(sqlite3.connect(index)) as db, db:
+            db.execute("CREATE TABLE receipts (id TEXT PRIMARY KEY) WITHOUT ROWID")
+            db.executemany("INSERT INTO receipts VALUES (?)", ((key,) for key in files[RECEIPTS]))
 
 
 def main() -> None:
@@ -115,7 +136,7 @@ def main() -> None:
             read_backup(args.archive)
         else:
             prepare(args.data, args.output, getattr(args, "archive", None))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, sqlite3.Error) as exc:
         parser.error(str(exc))
     print("完成。未修改当前主机数据。")
 

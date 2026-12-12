@@ -2,6 +2,24 @@ import XCTest
 @testable import TypeFlow
 
 final class LearningCenterTests: XCTestCase {
+    func testHostGeneratedLearningRecords() throws {
+        guard let directory = ProcessInfo.processInfo.environment["TYPEFLOW_LEARNING_FIXTURES"] else {
+            throw XCTSkip("Run Tests/Learning/desktop_contract.py first to compare host responses")
+        }
+        func sample(_ name: String, _ section: LearningSection) throws -> [LearningCenterRow] {
+            let file = URL(fileURLWithPath: directory).appendingPathComponent(name + ".json")
+            return try LearningCenterRow.decode(Data(contentsOf: file), section: section)
+        }
+        let choice = try XCTUnwrap(sample("overview", .word).first)
+        XCTAssertEqual(choice.text, "打")
+        XCTAssertEqual(choice.count, 2)
+        XCTAssertEqual(choice.score, 3)
+        XCTAssertEqual(try sample("overview", .device).count, 2)
+        XCTAssertEqual(try sample("blocked", .blocked).first?.action, "解除屏蔽")
+        XCTAssertEqual(try sample("entries", .entry).first?.code, "ci yu")
+        XCTAssertEqual(try sample("memory", .memory).first?.text, "词语")
+    }
+
     func testRecordScopeAndCandidateDisplay() throws {
         let data = Data("""
             {"items":[
