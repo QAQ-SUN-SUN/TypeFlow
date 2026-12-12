@@ -59,6 +59,15 @@ public final class HostSyncClient: ObservableObject {
     private var learningVersionKey: String { "com.local.inputmethod.TypeFlow.bundle.\(scope)" }
     private var queueScope: String { scope + config.learningQueueID.uuidString }
 
+    // Avoid publishing the computer name or linking installations across hosts.
+    private var deviceID: String {
+        let key = "com.local.inputmethod.TypeFlow.learningDevice.\(scope)"
+        if let id = UserDefaults.standard.string(forKey: key) { return id }
+        let id = "macos-" + UUID().uuidString.lowercased()
+        UserDefaults.standard.set(id, forKey: key)
+        return id
+    }
+
     init(session: URLSession? = nil, config: TypeFlowConfig = ConfigStore.shared.config,
          storage: LearningQueueStorage = LearningQueueStorage(), reranker: LocalCandidateReranker = .shared) {
         let cfg = URLSessionConfiguration.ephemeral
@@ -160,9 +169,10 @@ public final class HostSyncClient: ObservableObject {
               config.permitsLearning([originalCode, originalText, keptText], context: prevText, bundleID: bundleID),
               !reranker.isBlocked(code: originalCode, text: originalText), !reranker.isBlocked(text: keptText) else { return }
         let prev = ShortLearning.word(prevText, limit: 6) ? prevText : ""
-        if config.enableLocalLearning, let code = Self.inferTrimmedPinyin(
+        guard let code = Self.inferTrimmedPinyin(
             fullCode: originalCode, totalChars: originalText.count, keptChars: keptText.count, keepLast: keepLast
-        ) {
+        ), !reranker.isBlocked(code: code, text: keptText) else { return }
+        if config.enableLocalLearning {
             reranker.recordLocalCommit(code: code, text: keptText, rank: 2, prevText: prev)
         }
         enqueue(["type": "trim_commit", "original_code": originalCode, "original_text": originalText,
@@ -242,7 +252,7 @@ public final class HostSyncClient: ObservableObject {
         var event = fields
         event["event_id"] = UUID().uuidString.lowercased()
         event["ts"] = Int(Date().timeIntervalSince1970)
-        event["device"] = "macos"
+        event["device"] = deviceID
         event["app_category"] = MacAppCategory.classify(bundleID)
         pendingEvents.append(event)
         persistQueue()
@@ -265,7 +275,7 @@ public final class HostSyncClient: ObservableObject {
         let batch = pendingEvents.snapshot().events
         let url = base.appendingPathComponent("v1/learning/events")
         var req = authorizedRequest(url: url, method: "POST", token: config.hostAccessToken)
-        let payload: [String: Any] = ["device_id": "macos", "events": batch]
+        let payload: [String: Any] = ["device_id": deviceID, "events": batch]
         do {
             req.httpBody = try JSONSerialization.data(withJSONObject: payload)
             let (data, response) = try await session.data(for: req)
@@ -535,7 +545,7 @@ public final class HostSyncClient: ObservableObject {
         let url = base.appendingPathComponent("v1/lexicon/sync")
         var req = authorizedRequest(url: url, method: "POST", token: config.hostAccessToken)
         let payload: [String: Any] = [
-            "device_id": "macos-\(Host.current().localizedName ?? "mac")",
+            "device_id": deviceID,
             "base_version": lexiconVersion,
             "upserts": [
                 [

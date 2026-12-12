@@ -138,6 +138,11 @@ final class TypingLearningStateTests: XCTestCase {
         XCTAssertEqual(reloaded.rerank(candidates: candidates, code: "shi'li", prevText: "").indexMap, [1])
         XCTAssertTrue(reloaded.rerank(candidates: [candidates[0]], code: "wuci", prevText: "").items.isEmpty)
         XCTAssertTrue(reloaded.isBlocked(code: "wuci", text: "误词"))
+        reloaded.applySyncedBundle(version: 3, unigramBoost: [:], contextBigrams: [:],
+                                  tombstones: ["误词": Int(Date().timeIntervalSince1970)])
+        XCTAssertTrue(reloaded.isBlocked(text: "误词"))
+        reloaded.applySyncedBundle(version: 4, unigramBoost: [:], contextBigrams: [:], tombstones: [:])
+        XCTAssertFalse(reloaded.isBlocked(text: "误词"))
     }
 
     func testRetypeDraftsAreBoundedAndExpireWithinFifteenSeconds() throws {

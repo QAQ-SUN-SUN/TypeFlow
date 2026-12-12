@@ -111,6 +111,9 @@ public final class LocalCandidateReranker {
                 entries[id] = syncedTombstones[id] ?? now
             }
         }
+        // A local block remains authoritative until it is visible on the host. Then
+        // a later host unblock must be able to clear it on this device as well.
+        localTombstones = localTombstones.filter { (syncedTombstones[$0.key] ?? 0) < $0.value }
         pruneTombstonesLocked()
         removeBlockedBoostsLocked()
         saveCacheLocked()
