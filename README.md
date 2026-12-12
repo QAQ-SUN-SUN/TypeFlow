@@ -17,7 +17,7 @@
 | `Sources/` | **macOS 原生 InputMethodKit 端**（Swift + `CRimeShim`），内置本地 Rime 离线打字、开发工具自动英文直通、菜单栏 `[中]/[En]` 徽标、主机模型同步与延迟诊断、跨端词库与 90 天删词屏蔽同步、分阶段自动更新 |
 | `windows/` | **Windows 端客户端**（.NET 8 WPF 守护进程 + `windows/tsf/` 原生 C++20 TSF 系统输入法），支持本地 `librime` 离线组字与离线工具（`rq`/`sj`/`xq`、`=计算器`、程序员标点、`[`/`]` 定字）、开发工具自动英文与模式气泡、跨端词库与持续学习管理 UI、无焦点置顶悬浮候选窗、主机延迟诊断与退出时静默更新 |
 | `ios/` | **iOS 端主 App + 自定义键盘扩展**（SwiftUI + `UIInputViewController`，iOS 16+），自签友好（支持 App Group 同步 + 自签剥离 App Group 时剪贴板 JSON 一键导入），可打包未签名 `.ipa` |
-| `.github/workflows/build-and-release.yml` | GitHub Actions 自动运行服务端单元测试与主机热更，并自动产出 Windows `TypeFlow.exe` + TSF DLL（含 `rime/` 模板）、macOS 通用安装包及 iOS 未签名 `TypeFlow-iOS-unsigned.ipa` |
+| `.github/workflows/build-and-release.yml` | GitHub Actions 仅手动运行，可单选主机测试、Windows、macOS 或 iOS，也可执行全平台构建与发布。见[按需构建说明](使用说明.md#manual-builds) |
 
 ---
 
