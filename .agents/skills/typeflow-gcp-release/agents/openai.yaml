@@ -1,0 +1,4 @@
+interface:
+  display_name: "TypeFlow 构建与发布"
+  short_description: "核验版本标签与发布附件，排查 Windows、GCP 和 Mac 构建队列"
+  default_prompt: "使用 $typeflow-gcp-release 只读核对当前发布进度和阻塞原因，不触发构建或发布。"

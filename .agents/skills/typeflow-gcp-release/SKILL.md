@@ -1,0 +1,50 @@
+---
+name: typeflow-gcp-release
+description: 处理 TypeFlow 的 GCP Cloud Build Linux 测试、Windows 标签构建、Mac 离线补编译、VPS 备用验证与 GitHub Release 验收。用于检查构建状态、排查发布失败、准备草稿或按明确指令发布 vX.Y.Z。
+---
+
+# TypeFlow 构建与发布
+
+从仓库根目录执行命令。先核对 [AGENTS.md](../../../AGENTS.md) 和[维护者说明](../../../使用说明.md#tag-release)。GitHub 保存代码、标签、排队草稿和发布附件。Windows 轮询标签并调用 GCP，Mac 读取草稿。以仓库 `ci/` 中的实现为准。
+
+## 按用户意图选一个入口
+
+| 请求 | 操作 | 外部影响 |
+| --- | --- | --- |
+| 查进度、诊断、确认能否发布 | 先按下节只读检查 | 不启动构建 |
+| 本地验证发布流程 | `python -m unittest discover -s ci -p "test_*.py" -v` | 临时 Git 仓库与模拟发布 |
+| 仅打 Windows 包 | `python ci/windows_queue.py vX.Y.Z` | 打包本地 HEAD，不入队 |
+| 仅云端验证 | `python ci/cloud_check.py <已核对的提交>` | 上传测试源码并运行可能计费的 Linux 测试 |
+| 明确要求创建草稿 | `python ci/windows_queue.py vX.Y.Z --queue` | 使用远端 main，GCP 通过后创建草稿，Mac 补齐后仍为草稿 |
+| 明确要求发布指定正式版 | 按下文推送一个附注标签 | 自动构建并正式发布 |
+
+把版本占位符替换为用户明确指定的版本。仅提出准备、测试、排障、修改规范或调用本技能时，不推标签、不补发、不重试付费任务。版本或对外操作意图不清时，先做只读检查。仅在用户选择无标签手动发布时给 `--queue` 追加 `--publish`。若指定 VPS 验证，给手动队列追加 `--vps`，它只认同一 SHA 的 `typeflow/vps-linux` 成功状态。不要将这些入口叠加到已推送的标签上。
+
+## 先确认现场
+
+1. 核对 `git remote get-url origin` 指向 [QAQ-SUN-SUN/TypeFlow](https://github.com/QAQ-SUN-SUN/TypeFlow)，避免在分叉仓库误操作。检查本地标签与工作区。用有草稿读取权限的 GitHub 账号执行下列命令。没有指定版本时先用 `gh release list --repo QAQ-SUN-SUN/TypeFlow` 和 `git ls-remote --tags origin` 确定范围。
+
+   ```sh
+   python .agents/skills/typeflow-gcp-release/scripts/check_release.py vX.Y.Z
+   ```
+
+2. `not_visible` 仅表示未查到，先确认权限。`tag_only` 需查 Windows 任务。`queued` 表示草稿协议与三个 Windows 附件通过核对，查看 `queued_sha` 和 `auto_publish`，再查 Mac。`draft` 可能是手动保留或其他草稿，不改正文。`published` 仍需验收。旧版或预发布版不一定符合当前协议。
+3. 有同名本地标签、远端标签、草稿或 Release 时先核实其提交和来源。发现重复、标签改指、缺件、摘要不符或权限不足，停止写操作并报告证据。不要强推、覆盖附件、删除记录或改用 GitHub Actions 兜底。
+
+## 正式发布
+
+1. 确认用户要求正式发布该版本。执行 `git fetch origin` 和 `git rev-parse origin/main`，记录完整 SHA。核对待发布 PR 已合入、版本和升级说明匹配、相应测试通过。检查下方 Windows 任务和 GCP 配置，确认 Mac 已安装兼容标签的工作程序。Mac 暂时离线可以等待。
+2. 仓库约定新标签为小写 `v` 加三段数字。按已核对的完整 SHA 创建附注标签，例如 `git tag -a vX.Y.Z <SHA> -m "TypeFlow vX.Y.Z"`。复核 `git rev-parse "vX.Y.Z^{commit}"` 一致后，只执行 `git push origin refs/tags/vX.Y.Z`。若推送响应中断，先查远端实际状态。不要同时创建草稿。
+3. 沿同一 SHA 跟进。Windows 打包 EXE 和双架构 TSF，Cloud Build 验证 Rime 与服务端，成功后才写入私有草稿。Mac 运行 Swift 测试、编译通用 Mac 包与未签名 IPA，补齐说明和校验文件。Mac 离线且已有有效草稿时汇报「等待 Mac 补编译」。
+
+## 定位阻塞点
+
+- **Windows** 在指定构建机执行 `Get-ScheduledTaskInfo -TaskName TypeFlowReleaseTags`。查看 `%LOCALAPPDATA%\TypeFlowRelease\build\` 下的 `tag-state.json`、`tag-worker.log`。用 `python "$env:LOCALAPPDATA\TypeFlowRelease\ci\watch_tags.py" --dry-run` 预览。每五分钟检查，首次安装跳过历史标签。任务返回 0 也可能没有待办。`baseline`、`existing`、`queued` 不会自动重排。失败间隔一小时，最多三次。修复后确认没有活跃构建、草稿或标签变动，获准重试才用 `--retry vX.Y.Z` 替代 `--dry-run`。
+- **GCP** 查实际执行副本的 `build/ci-settings.json` 及 `TYPEFLOW_GCP_PROJECT`、`TYPEFLOW_CI_BUCKET` 覆盖值。由 [cloud_check.py](../../../ci/cloud_check.py) 仅归档提交中允许的文件，专用账号运行 [cloudbuild.yaml](../../../ci/cloudbuild.yaml)。从 Windows 日志取构建 ID，执行 `gcloud builds describe <ID> --project=<项目> --region=us-central1` 和 `gcloud builds log <ID> --project=<项目> --region=us-central1`。确认 `linux-tests` 和整体状态，不能仅凭最近一条成功记录推断。上传到私有桶的 `source/`，核对两天清理规则。600 秒超时不能保证免费。不要输出令牌、上传工作区或自动升级计费。
+- **Mac** 用 `launchctl print "gui/$(id -u)/local.typeflow.build"` 检查用户任务，查看 `~/Library/Application Support/TypeFlowBuild/worker.log`。登录或唤醒后可补处理，失败约一小时后重试。开发包 `dev-<SHA>` 仅在本机。安装或更新两端后台任务会改变机器配置，按维护者说明和已获授权执行，仓库更新不会自动替换已安装副本。
+
+## 验收并汇报
+
+用发布前记录的 SHA 执行 `python .agents/skills/typeflow-gcp-release/scripts/check_release.py vX.Y.Z --verify-sha <SHA>`。仅 `verified` 表示正式版、远端提交、八个附件和两份元数据相互一致。脚本使用 GitHub 提供的文件摘要，只下载更新清单和校验文件。若要求验证二进制内容，另行下载附件计算 SHA-256，核对 TSF 包内两种架构与更新清单，按目标平台测试安装或升级。
+
+报告版本、提交、已验证的阶段、构建或 Release 链接、未完成项及原因。没有实际运行的测试不得记为通过。
