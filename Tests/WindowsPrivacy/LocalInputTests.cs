@@ -147,8 +147,11 @@ internal static class LocalInputTests
         const int editor = 0x7fffffe0, service = 0x7fffffe2;
         var pid = Environment.ProcessId;
         int focused = editor;
+        // The pipe client and server share this test process. Simulate an external editor.
+        var diagnostics = new CompatibilityDiagnostics(() => (focused, (uint)pid), ownPid: uint.MaxValue);
         using var server = new TsfIpcServer($"TypeFlow-Focus-{Guid.NewGuid():N}", () => focused,
-            (window, owner, sender) => window == editor && owner == service && sender == pid, engine);
+            (window, owner, sender) => window == editor && owner == service && sender == pid, engine, diagnostics);
+        diagnostics.Start();
         server.Start();
         async Task<JsonElement> Send(object message)
         {
@@ -169,7 +172,11 @@ internal static class LocalInputTests
         if ((await Probe()).TryGetProperty("ok", out _) != engine.Ready ||
             (await Probe(service + 1)).TryGetProperty("ok", out _) || server.IsTsfActive)
             throw new Exception("Mode query returned the wrong engine state or claimed focus");
+        if (diagnostics.Read().Snapshot is not { ModeQuery: true, Focus: false } query || query.EngineReady != engine.Ready)
+            throw new Exception("Mode diagnostic must distinguish the query from a focus edge");
         await Focus(true, editor, service, 1);
+        if (diagnostics.Read().Snapshot is not { Focus: true, ModePostFailed: true })
+            throw new Exception("Synthetic HWND should fail mode posting and preserve the focus edge");
         if (engine.Ready && Environment.GetEnvironmentVariable("TYPEFLOW_TEST_IDLE") == "1")
             await Task.Delay(TimeSpan.FromSeconds(31));
         await Focus(false, 0, service + 2, 2);
@@ -190,6 +197,7 @@ internal static class LocalInputTests
         if (server.IsTsfActive) throw new Exception("Stale or foreign request reclaimed focus");
 
         var first = await Key('n', 15, 16);
+        if (!diagnostics.Read().Snapshot.Recovered) throw new Exception("Missing recovery signal");
         if (!server.IsTsfActive || server.ActivePid != pid) throw new Exception("Lost focus was not recovered");
         if (engine.Ready)
         {
@@ -237,12 +245,18 @@ internal static class LocalInputTests
                 page.GetProperty("candidates").GetArrayLength() < 2 || page.GetProperty("selection").GetInt32() != 0)
                 throw new Exception($"Native TSF list unavailable or HUD shown before host decision: {page}, shown={shown}");
             await Native(-11, 31);
+            if (diagnostics.Read().Snapshot is not { Candidate: CompatibilitySignal.DesktopSuppressed, EngineResponse: true })
+                throw new Exception("Missing native visibility or Rime response");
             if (shown != 0 || hidden != 1) throw new Exception("Game-owned candidate list leaked the desktop HUD");
             var selected = await Native(0xff53, 32);
             if (selected.GetProperty("selection").GetInt32() != 1) throw new Exception("Native selection not updated");
             await Native(-10, 31);
+            if (diagnostics.Read().Snapshot.Candidate != CompatibilitySignal.Negotiating)
+                throw new Exception("Stale callback changed the renderer");
             if (shown != 0) throw new Exception("Stale page reclaimed the HUD");
             await Native(-10, 32);
+            if (diagnostics.Read().Snapshot.Candidate != CompatibilitySignal.DesktopRequested)
+                throw new Exception("Missing desktop fallback request");
             if (shown != 1) throw new Exception("Desktop candidate fallback failed");
             var result = await Native('2', 33);
             if (result.GetProperty("commit").GetString() != selected.GetProperty("candidates")[1].GetString())

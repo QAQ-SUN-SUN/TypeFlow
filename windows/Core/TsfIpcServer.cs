@@ -20,6 +20,7 @@ public sealed partial class TsfIpcServer : IDisposable
     public const string DefaultPipeName = "TypeFlow_TSF_IPC";
 
     public static TsfIpcServer Shared { get; } = new();
+    internal CompatibilityDiagnostics Diagnostics { get; }
 
     private static readonly TimeSpan TransformTimeout = TimeSpan.FromSeconds(35);
     private const int MaxPendingCommitTimings = 64;
@@ -58,12 +59,19 @@ public sealed partial class TsfIpcServer : IDisposable
         : this(pipeName, FocusedWindow, OwnsFocusedWindow, RimeEngine.Shared) { }
 
     internal TsfIpcServer(string pipeName, Func<nint> focusedWindow,
-        Func<nint, nint, uint, bool> ownsFocusedWindow, RimeEngine rime)
+        Func<nint, nint, uint, bool> ownsFocusedWindow, RimeEngine rime,
+        CompatibilityDiagnostics? diagnostics = null)
     {
         _pipeName = string.IsNullOrWhiteSpace(pipeName) ? DefaultPipeName : pipeName;
         _focusedWindow = focusedWindow;
         _ownsFocusedWindow = ownsFocusedWindow;
         _rime = rime;
+        Diagnostics = diagnostics ?? new(() =>
+        {
+            var window = _focusedWindow();
+            Win32Api.GetWindowThreadProcessId(window, out var pid);
+            return (window, pid);
+        });
     }
 
     public string PipeName => _pipeName;
@@ -534,6 +542,7 @@ public sealed partial class TsfIpcServer : IDisposable
                     (hwnd != _activeFocusHwnd || !_ownsFocusedWindow(hwnd, msgHwnd, pid)))
                     return "{\"ok\":true}";
                 ActivateFocus(hwnd, msgHwnd, pid, seq);
+                Diagnostics.Observe(CompatibilitySignal.Focus, hwnd, pid, msgHwnd);
             }
             // Focus notifications are edges, not heartbeats. A different TSF instance
             // being torn down cannot expire the current editor's focus, even after hours.
