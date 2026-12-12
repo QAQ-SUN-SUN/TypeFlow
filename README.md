@@ -19,6 +19,7 @@
 | `ios/` | **iOS 端主 App + 自定义键盘扩展**（SwiftUI + `UIInputViewController`，iOS 16+），自签友好（支持 App Group 同步 + 自签剥离 App Group 时剪贴板 JSON 一键导入），可打包未签名 `.ipa` |
 | `ci/` | [推送版本标签自动发布](使用说明.md#tag-release)。Windows 本地打包，GCP Cloud Build 运行 Linux 测试，Mac 上线后补编译并发布。 |
 | `.github/workflows/build-and-release.yml` | GitHub Actions 仅手动运行，可单选主机测试、Windows、macOS 或 iOS，也可执行全平台构建与发布。见[按需构建说明](使用说明.md#manual-builds) |
+| [`$typeflow-gcp-release`](.agents/skills/typeflow-gcp-release/SKILL.md) | 项目级构建与发布技能。按请求选择只读检查、云测、草稿或正式发布，核对标签与附件。 |
 
 ---
 
@@ -49,7 +50,7 @@ python3 -m unittest discover -s server -p "test_*.py" -v
 ## 第二步：Windows 端使用与编译 (`windows/`)
 
 ### 直接下载或本地编译
-- **GitHub Actions**：在仓库的 Actions 页面下载 `TypeFlow-Windows-x64` 产物，得到绿色单文件 `TypeFlow.exe` 双击即用。
+- 从 [GitHub Releases](https://github.com/QAQ-SUN-SUN/TypeFlow/releases) 下载并完整解压 `TypeFlow-Windows-x64.zip`。只使用托盘快捷键时也可单独下载 `TypeFlow.exe`。
 - **本地编译**（需安装 .NET 8 SDK）：
   ```powershell
   .\windows\scripts\build_windows.ps1
@@ -82,7 +83,7 @@ python3 -m unittest discover -s server -p "test_*.py" -v
 ## 第三步：iOS 端自签与使用 (`ios/`)
 
 ### 获取未签名 IPA
-- **GitHub Actions**：在仓库的 Actions 页面下载 `TypeFlow-iOS-Unsigned-IPA` 产物（`TypeFlow-iOS-unsigned.ipa`）。
+- 从 [GitHub Releases](https://github.com/QAQ-SUN-SUN/TypeFlow/releases) 选择提供 `TypeFlow-iOS-unsigned.ipa` 的版本，下载后自行签名侧载。
 - **macOS 本地打包**：
   ```bash
   brew install xcodegen
