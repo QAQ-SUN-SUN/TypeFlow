@@ -3,6 +3,15 @@ using System.Net.Sockets;
 using TypeFlow.Core;
 using TypeFlow.Native;
 
+TsfPackageTests.Run();
+var updateHost = QuietAppUpdate.UpdateHost("test.invalid:8788");
+var localAsset = new Uri("http://test.invalid:8788/v1/updates/download/1");
+if (QuietAppUpdate.AllowedDownload(localAsset, updateHost, false) ||
+    !QuietAppUpdate.AllowedDownload(localAsset, updateHost, true) ||
+    QuietAppUpdate.AllowedDownload(new Uri("http://elsewhere.invalid/download"), updateHost, true) ||
+    !QuietAppUpdate.AllowedDownload(new Uri("https://github.com/"), updateHost, false))
+    throw new Exception("Update transport or host confirmation failed");
+
 if (LoginStartup.IsBackgroundLaunch([]) || LoginStartup.IsBackgroundLaunch(["--startup-test"]) ||
     !LoginStartup.IsBackgroundLaunch(["--startup"]) ||
     LoginStartup.CommandFor(@"C:\输入 法\TypeFlow.exe") != "\"C:\\输入 法\\TypeFlow.exe\" --startup")
@@ -24,6 +33,7 @@ foreach (var terminal in new[] { "WindowsTerminal.exe", "wt", "powershell", "pws
         throw new Exception($"Missing terminal {terminal}");
 }
 LearningCenterTests.Run();
+CompatibilityDiagnosticsTests.Run();
 await LocalInputTests.Run();
 LearningTests.Run();
 var queue = new List<System.Text.Json.JsonElement>();

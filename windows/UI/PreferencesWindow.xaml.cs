@@ -9,10 +9,16 @@ public partial class PreferencesWindow : Window
     private bool _loadingUi = true;
     private CancellationTokenSource? _playRequest;
     private CancellationTokenSource? _latencyDiagnosis;
+    private readonly CompatibilityDiagnostics _compatibility;
+    private readonly System.Windows.Threading.DispatcherTimer _compatibilityTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
 
-    public PreferencesWindow()
+    public PreferencesWindow() : this(TsfIpcServer.Shared.Diagnostics) { }
+
+    internal PreferencesWindow(CompatibilityDiagnostics compatibility)
     {
+        _compatibility = compatibility;
         InitializeComponent();
+        _compatibilityTimer.Tick += RefreshCompatibility;
         Width = Math.Min(Width, SystemParameters.WorkArea.Width);
         Height = Math.Min(Height, SystemParameters.WorkArea.Height);
         RimeEngine.Shared.Changed += RefreshRime;
@@ -22,10 +28,44 @@ public partial class PreferencesWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        ClearCompatibility();
         _latencyDiagnosis?.Cancel();
         _playRequest?.Cancel();
         RimeEngine.Shared.Changed -= RefreshRime;
         base.OnClosed(e);
+    }
+
+    private void ToggleCompatibility(object sender, RoutedEventArgs e)
+    {
+        if (CompatibilityPanel.Visibility == Visibility.Visible)
+        {
+            ClearCompatibility();
+            return;
+        }
+        _compatibility.Start();
+        ModelTestPanel.Visibility = Visibility.Collapsed;
+        CompatibilityPanel.Visibility = Visibility.Visible;
+        CompatibilityButton.Content = "关闭并清除";
+        _compatibilityTimer.Start();
+        RefreshCompatibility(this, EventArgs.Empty);
+    }
+
+    private void RefreshCompatibility(object? sender, EventArgs e)
+    {
+        var (seconds, result) = _compatibility.Read();
+        CompatibilityStatus.Text = seconds == 0 ? "兼容诊断已结束 · 结果已冻结" : $"兼容诊断 · 剩余 {seconds} 秒";
+        CompatibilityResult.Text = result.Describe();
+        if (seconds == 0) _compatibilityTimer.Stop();
+    }
+
+    private void ClearCompatibility()
+    {
+        _compatibilityTimer.Stop();
+        _compatibility.Clear();
+        CompatibilityResult.Text = CompatibilityStatus.Text = "";
+        CompatibilityPanel.Visibility = Visibility.Collapsed;
+        CompatibilityButton.Content = "启动兼容诊断（60 秒）";
+        ModelTestPanel.Visibility = Visibility.Visible;
     }
 
     private void DeployRime(object sender, RoutedEventArgs e) => RimeEngine.Shared.Redeploy(whenIdle: true);
@@ -178,17 +218,9 @@ public partial class PreferencesWindow : Window
         VersionStatusText.Text = "正在检查更新…";
         try
         {
-            var res = await UpdateManager.Shared.CheckForUpdatesAsync(ConfigStore.Shared.Config, force: true);
-            if (!res.HasUpdate)
-            {
-                VersionStatusText.Text = $"当前已是最新版本（v{UpdateManager.CurrentVersion}）";
-                return;
-            }
-
-            VersionStatusText.Text = $"发现新版本 v{res.LatestVersion}（当前 v{res.CurrentVersion}）";
             if (System.Windows.Application.Current is App app)
             {
-                await app.CheckAndPromptUpdateAsync(interactive: true);
+                await app.CheckAndPromptUpdateAsync(interactive: true, status: text => VersionStatusText.Text = text);
             }
         }
         catch (Exception ex)
@@ -359,6 +391,7 @@ public partial class PreferencesWindow : Window
 
         using var request = new CancellationTokenSource();
         _playRequest = request;
+        CompatibilityButton.IsEnabled = false;
         PlayRunBtn.Content = "取消测试";
         PlayMetricsText.Text = "";
         PlayOutputBox.Text = "";
@@ -390,6 +423,7 @@ public partial class PreferencesWindow : Window
         finally
         {
             _playRequest = null;
+            CompatibilityButton.IsEnabled = true;
             PlayRunBtn.Content = "运行测试";
         }
     }

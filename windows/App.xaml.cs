@@ -16,6 +16,7 @@ public partial class App : System.Windows.Application
     private PreferencesWindow? _prefsWindow;
     private UpdateCheckResult? _availableUpdate;
     private QuietAppUpdate? _pendingUpdate;
+    private bool _updating;
     private CancellationTokenSource? _updateChecks;
     private (bool Auto, bool Silent, string Host, string Token, string Channel, string Repo) _updateSettings;
 
@@ -211,7 +212,7 @@ public partial class App : System.Windows.Application
             ? $"立即更新到 v{_availableUpdate.LatestVersion}…"
             : $"检查更新 (v{UpdateManager.CurrentVersion})…";
         var updateItem = new System.Windows.Forms.ToolStripMenuItem(_pendingUpdate is null
-            ? updateLabel : $"v{_availableUpdate?.LatestVersion} 已就绪，退出后更新");
+            ? updateLabel : $"立即更新到 v{_availableUpdate?.LatestVersion} 并重启…");
         updateItem.Click += (_, _) => _ = CheckAndPromptUpdateAsync(interactive: true);
         menu.Items.Add(updateItem);
 
@@ -326,14 +327,19 @@ public partial class App : System.Windows.Application
         }
     }
 
-    public async Task CheckAndPromptUpdateAsync(bool interactive)
+    public async Task CheckAndPromptUpdateAsync(bool interactive, Action<string>? status = null)
     {
+        if (_updating) { status?.Invoke("已有更新任务正在进行。"); return; }
+        _updating = true;
         try
         {
-            var res = await UpdateManager.Shared.CheckForUpdatesAsync(ConfigStore.Shared.Config, force: interactive);
+            var config = ConfigStore.Shared.Config.Clone();
+            var res = _pendingUpdate != null && _availableUpdate != null ? _availableUpdate :
+                await UpdateManager.Shared.CheckForUpdatesAsync(config, force: interactive);
             if (!res.HasUpdate)
             {
-                if (interactive)
+                status?.Invoke($"当前已是最新版本（v{UpdateManager.CurrentVersion}）");
+                if (interactive && status == null)
                 {
                     System.Windows.MessageBox.Show(
                         $"当前已是最新版本（v{UpdateManager.CurrentVersion}）。",
@@ -345,51 +351,47 @@ public partial class App : System.Windows.Application
             }
 
             _availableUpdate = res;
+            status?.Invoke($"发现新版本 v{res.LatestVersion}（当前 v{res.CurrentVersion}）");
             RunOnUi(RebuildTrayMenu);
 
             var notes = string.IsNullOrWhiteSpace(res.ReleaseNotes)
                 ? ""
                 : $"\n\n更新说明：\n{(res.ReleaseNotes.Length > 300 ? res.ReleaseNotes[..300] + "…" : res.ReleaseNotes)}";
 
+            var host = QuietAppUpdate.UpdateHost(config.HostUrl);
+            bool remoteHttp = res.Source != "github_direct" && host is { Scheme: "http", IsLoopback: false };
+            var warning = remoteHttp ? $"更新主机 {host!.Authority} 使用未加密的 HTTP。安装包和校验值均可能被篡改，建议改用 HTTPS。\n\n" : "";
             var answer = System.Windows.MessageBox.Show(
-                $"发现新版本 v{res.LatestVersion}（当前 v{res.CurrentVersion}）。是否立即下载并自动更新？{notes}",
+                $"{warning}发现新版本 v{res.LatestVersion}（当前 v{res.CurrentVersion}）。是否立即更新并自动重启 TypeFlow？请先完成正在输入的内容。{notes}",
                 "TypeFlow 发现新版本",
                 MessageBoxButton.YesNo,
-                MessageBoxImage.Question);
+                remoteHttp ? MessageBoxImage.Warning : MessageBoxImage.Question, MessageBoxResult.No);
 
             if (answer != MessageBoxResult.Yes) return;
+            if (!LearningPolicy.SameHost(config, ConfigStore.Shared.Config))
+                throw new InvalidOperationException("更新主机已更改，请重新检查更新。");
 
-            var applied = await UpdateManager.Shared.ApplyUpdateAsync(res);
-            if (applied.AppReplacedAndRestarting)
-            {
-                StopUpdateChecks();
-                RunOnUi(ExitApp);
-            }
-            else if (interactive)
-            {
-                System.Windows.MessageBox.Show(applied.Message, "TypeFlow 更新", MessageBoxButton.OK, MessageBoxImage.Information);
-            }
+            var pending = ReferenceEquals(res, _availableUpdate) &&
+                string.Equals(_pendingUpdate?.NewHash, res.AppExeAsset?.Sha256, StringComparison.OrdinalIgnoreCase)
+                ? _pendingUpdate : null;
+            if (pending != null) _pendingUpdate = null;
+            StopUpdateChecks();
+            await UpdateManager.Shared.ApplyUpdateAsync(config, res, pending, remoteHttp, status);
+            ExitApp();
         }
         catch (Exception ex)
         {
+            status?.Invoke($"更新失败：{ex.Message}");
             if (interactive)
             {
                 System.Windows.MessageBox.Show($"检查或应用更新失败：{ex.Message}", "TypeFlow 更新", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
+        finally { _updating = false; }
     }
 
     private void ExitApp()
     {
-        _engine?.Dispose();
-        TsfIpcServer.Shared.Dispose();
-        if (_trayIcon != null)
-        {
-            _trayIcon.Visible = false;
-            _trayIcon.Dispose();
-        }
-        _singleInstanceMutex?.ReleaseMutex();
-        _singleInstanceMutex?.Dispose();
         Shutdown();
     }
 
@@ -410,6 +412,7 @@ public partial class App : System.Windows.Application
             _trayIcon.Dispose();
         }
         RimeEngine.Shared.Dispose();
+        _singleInstanceMutex?.Dispose();
         base.OnExit(e);
     }
 }

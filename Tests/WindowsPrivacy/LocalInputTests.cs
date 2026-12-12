@@ -1,6 +1,7 @@
 using System.IO.Pipes;
 using System.Text.Json;
 using TypeFlow.Core;
+using TypeFlow.Native;
 
 internal static class LocalInputTests
 {
@@ -11,6 +12,9 @@ internal static class LocalInputTests
             if (!condition) throw new Exception(description);
         }
         var temporary = Directory.CreateTempSubdirectory("TypeFlow-local-");
+        Check(Win32Api.IsExclusivePresentation(0, 3) && !Win32Api.IsExclusivePresentation(0, 2) &&
+              !Win32Api.IsExclusivePresentation(0, 5) && !Win32Api.IsExclusivePresentation(-1, 3), "Exclusive D3D only");
+        _ = Win32Api.IsExclusivePresentation();
         var path = temporary.FullName;
         try
         {
@@ -159,28 +163,68 @@ internal static class LocalInputTests
                 File.WriteAllText(dictionary, empty);
                 await CheckEmptyDictionary();
                 await CheckIdleFocus(engine);
+                if (Environment.GetEnvironmentVariable("TYPEFLOW_TEST_COMMAND_CLIENTS") is string clients)
+                    foreach (var client in clients.Split(';', StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        await CheckNativeCommand(engine, client, false);
+                        await CheckNativeCommand(engine, client, true);
+                    }
                 Console.WriteLine("Official x64 Rime deployed, committed 你好 and loaded the synced dictionary after redeployment.");
             }
         }
         finally { temporary.Delete(true); }
         Console.WriteLine("Local input, focus, fallback and ranking checks passed.");
     }
+    private static async Task CheckNativeCommand(RimeEngine engine, string path, bool direct)
+    {
+        const int editor = 0x7fffffe0, service = 0x7fffffe2;
+        int pid = 0;
+        using var server = new TsfIpcServer($"TypeFlow-Command-Test-{Guid.NewGuid():N}", () => editor,
+            (hwnd, owner, sender) => hwnd == editor && sender == Volatile.Read(ref pid) &&
+                (direct ? Win32Api.GetWindowThreadProcessId(owner, out var actual) != 0 && actual == sender
+                        : owner == service), engine);
+        server.ShowComposing += view => view.Pick(1);
+        server.Start();
+        var info = new System.Diagnostics.ProcessStartInfo(path, server.PipeName + (direct ? " window" : " event"))
+            { UseShellExecute = false, RedirectStandardInput = true, CreateNoWindow = true };
+        using var process = System.Diagnostics.Process.Start(info) ?? throw new Exception("Missing native client");
+        Volatile.Write(ref pid, process.Id);
+        process.StandardInput.WriteLine("1");
+        process.StandardInput.Close();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await process.WaitForExitAsync(timeout.Token);
+        if (process.ExitCode != 0) throw new Exception($"Native command client failed: {path}");
+    }
+
     private static async Task CheckIdleFocus(RimeEngine engine)
     {
         // Use a separate pipe and synthetic HWNDs. No real foreground text is read or changed.
         const int editor = 0x7fffffe0, service = 0x7fffffe2;
         var pid = Environment.ProcessId;
         int focused = editor;
+        // The pipe client and server share this test process. Simulate an external editor.
+        var diagnostics = new CompatibilityDiagnostics(() => (focused, (uint)pid), ownPid: uint.MaxValue);
         using var server = new TsfIpcServer($"TypeFlow-Focus-{Guid.NewGuid():N}", () => focused,
-            (window, owner, sender) => window == editor && owner == service && sender == pid, engine);
+            (window, owner, sender) => window == editor && owner == service && sender == pid, engine, diagnostics);
+        diagnostics.Start();
         server.Start();
         Task<JsonElement> Send(object message) => SendToPipe(server.PipeName, message);
         Task<JsonElement> Key(int key, int epoch, int seq, int hwnd = editor, int owner = service) =>
             Send(new { type = "local", hwnd, service = owner, epoch, seq, key });
         Task<JsonElement> Focus(bool active, int hwnd, int msgHwnd, int seq) =>
             Send(new { type = "focus", active, hwnd, msgHwnd, pid, seq });
+        Task<JsonElement> Probe(int owner = service) => Send(new { type = "localMode", hwnd = editor, service = owner });
 
+        if ((await Probe()).TryGetProperty("ok", out _) != engine.Ready ||
+            (await Probe(service + 1)).TryGetProperty("ok", out _) || server.IsTsfActive)
+            throw new Exception("Mode query returned the wrong engine state or claimed focus");
+        await Send(new { type = "focus", active = true, hwnd = editor, msgHwnd = service, pid = pid + 1, seq = 1000 });
+        if (server.IsTsfActive) throw new Exception("Foreign PID claimed TSF focus");
+        if (diagnostics.Read().Snapshot is not { ModeQuery: true, Focus: false } query || query.EngineReady != engine.Ready)
+            throw new Exception("Mode diagnostic must distinguish the query from a focus edge");
         await Focus(true, editor, service, 1);
+        if (diagnostics.Read().Snapshot is not { Focus: true, ModePostFailed: true })
+            throw new Exception("Synthetic HWND should fail mode posting and preserve the focus edge");
         if (engine.Ready && Environment.GetEnvironmentVariable("TYPEFLOW_TEST_IDLE") == "1")
             await Task.Delay(TimeSpan.FromSeconds(31));
         await Focus(false, 0, service + 2, 2);
@@ -201,6 +245,7 @@ internal static class LocalInputTests
         if (server.IsTsfActive) throw new Exception("Stale or foreign request reclaimed focus");
 
         var first = await Key('n', 15, 16);
+        if (!diagnostics.Read().Snapshot.Recovered) throw new Exception("Missing recovery signal");
         if (!server.IsTsfActive || server.ActivePid != pid) throw new Exception("Lost focus was not recovered");
         if (engine.Ready)
         {
@@ -224,6 +269,7 @@ internal static class LocalInputTests
         {
             modes[""] = true; // The synthetic HWND has no process name.
             focused = editor;
+            if ((await Probe()).TryGetProperty("ok", out _)) throw new Exception("Mode probe ignored ASCII mode");
             if ((await Key('n', 25, 26)).TryGetProperty("ok", out _) || server.ActiveFocusHwnd != editor)
                 throw new Exception("Recovery bypassed English passthrough");
         }
@@ -231,6 +277,88 @@ internal static class LocalInputTests
         {
             if (hadMode) modes[""] = previous;
             else modes.Remove("");
+        }
+        if (engine.Ready)
+        {
+            await Focus(true, editor, service, 27);
+            int shown = 0, hidden = 0;
+            server.ShowComposing += _ => shown++;
+            server.HideHud += () => hidden++;
+            Task<JsonElement> Native(int key, int seq) =>
+                Send(new { type = "local", hwnd = editor, service, epoch = 28, seq, key, candidateUI = true });
+            await Native('s', 29);
+            await Native('h', 30);
+            var page = await Native('i', 31);
+            if (shown != 0 || !page.GetProperty("candidateUI").GetBoolean() ||
+                page.GetProperty("candidates").GetArrayLength() < 2 || page.GetProperty("selection").GetInt32() != 0)
+                throw new Exception($"Native TSF list unavailable or HUD shown before host decision: {page}, shown={shown}");
+            await Native(-11, 31);
+            if (diagnostics.Read().Snapshot is not { Candidate: CompatibilitySignal.DesktopSuppressed, EngineResponse: true })
+                throw new Exception("Missing native visibility or Rime response");
+            if (shown != 0 || hidden != 1) throw new Exception("Game-owned candidate list leaked the desktop HUD");
+            var selected = await Native(0xff53, 32);
+            if (selected.GetProperty("selection").GetInt32() != 1) throw new Exception("Native selection not updated");
+            await Native(-10, 31);
+            if (diagnostics.Read().Snapshot.Candidate != CompatibilitySignal.Negotiating)
+                throw new Exception("Stale callback changed the renderer");
+            if (shown != 0) throw new Exception("Stale page reclaimed the HUD");
+            await Native(-10, 32);
+            if (diagnostics.Read().Snapshot.Candidate != CompatibilitySignal.DesktopRequested)
+                throw new Exception("Missing desktop fallback request");
+            if (shown != 1) throw new Exception("Desktop candidate fallback failed");
+            var result = await Native('2', 33);
+            if (result.GetProperty("commit").GetString() != selected.GetProperty("candidates")[1].GetString())
+                throw new Exception("Game candidate does not match committed text");
+            await Native(-10, 32);
+            if (shown != 1) throw new Exception("Closed UI appeared again");
+            Console.WriteLine("TSF game list, selection, visibility negotiation and stale page checks passed.");
+            diagnostics.Start();
+
+            // These synthetic HWNDs reject PostMessage, like a higher-integrity host.
+            // Keep the same low DWORD across pages to catch accidental x86 truncation.
+            const long epoch = (1L << 35) + 123;
+            const long firstPage = epoch + 1, nextPage = firstPage + (1L << 32);
+            ComposingView? desktop = null;
+            server.ShowComposing += view => desktop = view;
+            Task<JsonElement> Compose(int key, long seq) =>
+                Send(new { type = "local", hwnd = editor, service, epoch, seq, key, candidateUI = true, commandV1 = true });
+            Task<JsonElement> Take(long seq, int owner = service, long session = epoch) =>
+                Send(new { type = "takeCommand", hwnd = editor, service = owner, epoch = session, seq });
+            var initial = await Compose('s', firstPage);
+            var id = initial.GetProperty("signal").GetString();
+            if (!Guid.TryParseExact(id, "N", out _)) throw new Exception("Blocked notification did not allocate a wake event");
+            using var wake = EventWaitHandle.OpenExisting(@"Local\TypeFlow.Cmd." + id);
+            await Compose(-10, firstPage);
+            var oldPage = desktop ?? throw new Exception("Missing first desktop page");
+            oldPage.Pick(0);
+            if (!wake.WaitOne(0)) throw new Exception("Click did not signal the owner");
+            var next = await Compose('h', nextPage);
+            await Compose(-10, nextPage);
+            oldPage.Pick(0);
+            if (wake.WaitOne(0) || (await Take(nextPage)).TryGetProperty("command", out _))
+                throw new Exception("Old click escaped to the next page");
+            desktop!.Pick(1);
+            desktop.Pick(0);
+            if ((await Take(firstPage)).TryGetProperty("command", out _) ||
+                (await Take(nextPage, service + 1)).TryGetProperty("command", out _) ||
+                (await Take(nextPage, session: epoch + 1)).TryGetProperty("command", out _))
+                throw new Exception("Wrong page, service or epoch consumed the click");
+            focused = editor + 2;
+            if ((await Take(nextPage)).TryGetProperty("command", out _)) throw new Exception("Background click accepted");
+            focused = editor;
+            if ((await Take(nextPage)).GetProperty("command").GetInt32() != 1 || wake.WaitOne(0) ||
+                (await Take(nextPage)).TryGetProperty("command", out _))
+                throw new Exception("Click changed, replayed or remained signalled");
+            if (!diagnostics.Read().Snapshot.FallbackCommand) throw new Exception("Wake fallback missing from diagnostics");
+            var picked = await Compose(0x10001, nextPage + 1);
+            if (picked.GetProperty("commit").GetString() != next.GetProperty("candidates")[1].GetString())
+                throw new Exception("Cross-bitness pick committed the wrong item");
+            await Compose('a', nextPage + 2);
+            server.ResetAfterPointerDown(service);
+            if ((await Take(nextPage + 2)).GetProperty("command").GetInt32() != -1)
+                throw new Exception("Pointer reset did not reach the composing thread");
+            await Compose(-1, nextPage + 3);
+            Console.WriteLine("TSF high-bit command routing, wake fallback, focus, reset and replay checks passed.");
         }
         if (engine.Ready)
         {

@@ -20,6 +20,7 @@ public sealed partial class TsfIpcServer : IDisposable
     public const string DefaultPipeName = "TypeFlow_TSF_IPC";
 
     public static TsfIpcServer Shared { get; } = new();
+    internal CompatibilityDiagnostics Diagnostics { get; }
 
     private static readonly TimeSpan TransformTimeout = TimeSpan.FromSeconds(35);
     private const int MaxPendingCommitTimings = 64;
@@ -58,12 +59,19 @@ public sealed partial class TsfIpcServer : IDisposable
         : this(pipeName, FocusedWindow, OwnsFocusedWindow, RimeEngine.Shared) { }
 
     internal TsfIpcServer(string pipeName, Func<nint> focusedWindow,
-        Func<nint, nint, uint, bool> ownsFocusedWindow, RimeEngine rime)
+        Func<nint, nint, uint, bool> ownsFocusedWindow, RimeEngine rime,
+        CompatibilityDiagnostics? diagnostics = null)
     {
         _pipeName = string.IsNullOrWhiteSpace(pipeName) ? DefaultPipeName : pipeName;
         _focusedWindow = focusedWindow;
         _ownsFocusedWindow = ownsFocusedWindow;
         _rime = rime;
+        Diagnostics = diagnostics ?? new(() =>
+        {
+            var window = _focusedWindow();
+            Win32Api.GetWindowThreadProcessId(window, out var pid);
+            return (window, pid);
+        });
     }
 
     public string PipeName => _pipeName;
@@ -337,13 +345,15 @@ public sealed partial class TsfIpcServer : IDisposable
     private async Task AcceptLoopAsync(CancellationToken ct)
     {
         var pipeSecurity = CreatePipeSecurity();
+        NamedPipeServerStream? standby = null;
 
         while (!ct.IsCancellationRequested)
         {
             NamedPipeServerStream? serverPipe = null;
             try
             {
-                serverPipe = CreateServerPipe(pipeSecurity);
+                serverPipe = standby ?? CreateServerPipe(pipeSecurity);
+                standby = null;
 
                 lock (_lifecycleLock)
                 {
@@ -365,6 +375,12 @@ public sealed partial class TsfIpcServer : IDisposable
                     }
                 }
 
+                // A TSF click has two back-to-back requests: fetch the command,
+                // then apply it to the same page. Publish the next instance before
+                // the current handler can reply and close the last pipe handle.
+                // Never retry a key that might already have been processed.
+                try { standby = CreateServerPipe(pipeSecurity); }
+                catch (IOException) { /* Service this connection even at the instance limit. */ }
                 var connectedPipe = serverPipe;
                 serverPipe = null;
                 _ = Task.Run(() => HandleClientAsync(connectedPipe, ct), CancellationToken.None);
@@ -401,6 +417,7 @@ public sealed partial class TsfIpcServer : IDisposable
                 await DelayQuietlyAsync(100, ct).ConfigureAwait(false);
             }
         }
+        standby?.Dispose();
     }
 
     private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationToken serverCt)
@@ -463,9 +480,13 @@ public sealed partial class TsfIpcServer : IDisposable
             }
 
             var type = GetStringProperty(root, "type");
+            if (type == "takeCommand") return TakeCommand(root, pipe);
+            if (type == "localMode") return QueryLocalMode(root, pipe);
             if (type == "local") return HandleLocal(root, pipe);
             if (string.Equals(type, "focus", StringComparison.OrdinalIgnoreCase))
             {
+                if (!Win32Api.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint caller) ||
+                    caller != GetUInt32Property(root, "pid")) return "{}";
                 return HandleFocusMessage(root);
             }
 
@@ -533,6 +554,7 @@ public sealed partial class TsfIpcServer : IDisposable
                     (hwnd != _activeFocusHwnd || !_ownsFocusedWindow(hwnd, msgHwnd, pid)))
                     return "{\"ok\":true}";
                 ActivateFocus(hwnd, msgHwnd, pid, seq);
+                Diagnostics.Observe(CompatibilitySignal.Focus, hwnd, pid, msgHwnd);
             }
             // Focus notifications are edges, not heartbeats. A different TSF instance
             // being torn down cannot expire the current editor's focus, even after hours.

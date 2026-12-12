@@ -5,6 +5,19 @@ namespace TypeFlow.Native;
 
 internal static class Win32Api
 {
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    private static extern int SHQueryUserNotificationState(out int state);
+
+    // Only QUNS_RUNNING_D3D_FULL_SCREEN indicates exclusive presentation.
+    // A busy shell, presentation mode or a maximized window is not enough.
+    internal static bool IsExclusivePresentation(int hr, int state) => hr == 0 && state == 3;
+
+    internal static bool IsExclusivePresentation()
+    {
+        int hr = SHQueryUserNotificationState(out int state);
+        return IsExclusivePresentation(hr, state);
+    }
+
     public const int WH_KEYBOARD_LL = 13;
     public const int WH_MOUSE_LL = 14;
 

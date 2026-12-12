@@ -14,6 +14,7 @@ add_library(TypeFlowTSF SHARED
     DllMain.cpp
     ClassFactory.h
     ClassFactory.cpp
+    CandidateUI.cpp
     Register.h
     Register.cpp
     Guids.h
@@ -61,3 +62,10 @@ set_target_properties(TypeFlowTSF PROPERTIES
     OUTPUT_NAME "TypeFlowTSF"
     PREFIX ""
 )
+
+add_executable(TypeFlowCandidateTest EXCLUDE_FROM_ALL
+    ../../Tests/WindowsPrivacy/CandidateUI.cpp CandidateUI.cpp)
+target_include_directories(TypeFlowCandidateTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(TypeFlowCandidateTest PRIVATE UNICODE _UNICODE NOMINMAX)
+target_compile_options(TypeFlowCandidateTest PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+target_link_libraries(TypeFlowCandidateTest PRIVATE ole32.lib oleaut32.lib uuid.lib user32.lib)

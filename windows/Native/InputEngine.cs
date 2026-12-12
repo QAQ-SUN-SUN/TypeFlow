@@ -128,7 +128,7 @@ public sealed class InputEngine : IDisposable
             {
                 var point = Marshal.PtrToStructure<Win32Api.POINT>(lParam);
                 if (Win32Api.WindowFromPoint(point) != CandidateWindow && TsfIpcServer.Shared.TryGetActiveTsfMsgHwnd(out var service))
-                    Win32Api.PostMessage(service, Win32Api.WM_APP + 0x107, 0, (nint)Stopwatch.GetTimestamp());
+                    TsfIpcServer.Shared.ResetAfterPointerDown(service);
                 _inputRevision++;
                 _shadowBuffer.Clear();
                 CancelAutoPauseTimer();
