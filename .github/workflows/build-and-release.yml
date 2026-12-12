@@ -1,22 +1,32 @@
 name: Build and Release TypeFlow
 
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
   workflow_dispatch:
     inputs:
+      target:
+        description: "选择云端任务（会消耗 Actions 额度）"
+        type: choice
+        required: true
+        default: host
+        options:
+          - host
+          - windows
+          - macos
+          - ios
+          - full
+          - update-hosts
       release_tag:
-        description: "可选：手动发布 Release 标签（如 v0.4.0）；留空则仅执行构建"
+        description: "仅 full 发布时填写版本标签（如 v0.7.1），留空只构建"
+        type: string
         required: false
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test-macos-input:
+    if: inputs.target == 'macos' || inputs.target == 'full'
     name: macOS input and offline queue tests
     runs-on: macos-15
     steps:
@@ -28,6 +38,7 @@ jobs:
           TYPEFLOW_LEARNING_FIXTURES: ${{ runner.temp }}/learning-fixtures
 
   test-host-server:
+    if: inputs.target == 'host' || inputs.target == 'full' || (inputs.target == 'update-hosts' && github.ref == 'refs/heads/main')
     name: Host Server Unit Tests
     runs-on: ubuntu-latest
     steps:
@@ -45,7 +56,7 @@ jobs:
 
   trigger-server-update:
     name: Trigger Instant Host Server Update (TW & SG)
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: inputs.target == 'update-hosts' && github.ref == 'refs/heads/main'
     needs: [test-host-server]
     runs-on: ubuntu-latest
     steps:
@@ -68,12 +79,13 @@ jobs:
             curl -fsS -X POST "${host}/v1/updates/trigger-server-update" \
               -H "Authorization: Bearer ${TYPEFLOW_ACCESS_TOKEN}" \
               -H "Content-Type: application/json" \
-              -d "{\"reason\":\"github-push-main\",\"commit\":\"${COMMIT_SHA}\"}" \
+              -d "{\"reason\":\"github-manual-main\",\"commit\":\"${COMMIT_SHA}\"}" \
               --connect-timeout 10 --max-time 15
             echo ""
           done
 
   build-windows:
+    if: inputs.target == 'windows' || inputs.target == 'full'
     name: Build Windows (win-x64 Single-File EXE)
     runs-on: windows-latest
     steps:
@@ -90,7 +102,7 @@ jobs:
       - name: Publish single-file TypeFlow.exe
         shell: pwsh
         env:
-          RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
+          RELEASE_TAG: ${{ inputs.target == 'full' && inputs.release_tag || '' }}
         run: ./windows/scripts/build_windows.ps1 -SelfContained -ReleaseTag $env:RELEASE_TAG
       - name: Upload Windows EXE artifact
         uses: actions/upload-artifact@v4
@@ -101,6 +113,7 @@ jobs:
             windows/dist/rime/
 
   build-windows-tsf:
+    if: inputs.target == 'windows' || inputs.target == 'full'
     name: Build Windows TSF System IME (x64 + Win32)
     runs-on: windows-latest
     steps:
@@ -118,6 +131,7 @@ jobs:
           path: windows/tsf/dist/TypeFlow-Windows-TSF-x64.zip
 
   build-ios-unsigned:
+    if: inputs.target == 'ios' || inputs.target == 'full'
     name: Build iOS Unsigned IPA (Sideload Ready)
     runs-on: macos-15
     steps:
@@ -126,7 +140,7 @@ jobs:
         run: brew install xcodegen
       - name: Build unsigned IPA
         env:
-          TYPEFLOW_RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
+          TYPEFLOW_RELEASE_TAG: ${{ inputs.target == 'full' && inputs.release_tag || '' }}
         run: |
           chmod +x ios/scripts/build_unsigned_ipa.sh
           ./ios/scripts/build_unsigned_ipa.sh
@@ -137,6 +151,7 @@ jobs:
           path: ios/dist/TypeFlow-iOS-unsigned.ipa
 
   build-macos:
+    if: inputs.target == 'macos' || inputs.target == 'full'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -148,7 +163,7 @@ jobs:
           persist-credentials: false
       - name: Build universal input method
         env:
-          RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || 'v0.7.0' }}
+          RELEASE_TAG: ${{ inputs.target == 'full' && inputs.release_tag || 'v0.7.0' }}
         run: bash scripts/package_macos.sh "$RELEASE_TAG"
       - uses: actions/upload-artifact@v4
         with:
@@ -157,7 +172,9 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release & Update Manifest
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '')
+    if: inputs.target == 'full' && inputs.release_tag != ''
+    permissions:
+      contents: write
     needs: [test-host-server, test-macos-input, build-macos, build-windows, build-windows-tsf, build-ios-unsigned]
     runs-on: ubuntu-latest
     steps:
@@ -168,7 +185,7 @@ jobs:
           path: release-artifacts
       - name: Generate SHA256SUMS and update-manifest.json
         env:
-          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag || github.ref_name }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
           GITHUB_REPO: ${{ github.repository }}
         run: |
           mkdir -p release-upload
@@ -288,7 +305,7 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag || github.ref_name }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" release-upload/* --clobber
