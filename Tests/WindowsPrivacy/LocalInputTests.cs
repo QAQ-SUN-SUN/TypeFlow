@@ -1,3 +1,4 @@
+using System.IO.Pipes;
 using System.Text.Json;
 using TypeFlow.Core;
 
@@ -75,6 +76,7 @@ internal static class LocalInputTests
             await Deploy(engine);
             Check(!engine.Ready && engine.Key('n') == null, "Cloud fallback when DLL cannot load");
             File.Delete(library);
+            await CheckIdleFocus(engine);
 
             if (Environment.GetEnvironmentVariable("TYPEFLOW_TEST_RIME_DLL") is string dll)
             {
@@ -130,12 +132,93 @@ internal static class LocalInputTests
                 await WaitReady(engine);
                 foreach (char key in "tongbuci") result = engine.Key(key);
                 Check(result?.Items.Contains("同步词") == true, "Synced dictionary survived redeployment");
+                engine.SetComposing(false);
+                await CheckIdleFocus(engine);
                 Console.WriteLine("Official x64 Rime deployed, committed 你好 and loaded the synced dictionary after redeployment.");
             }
         }
         finally { temporary.Delete(true); }
         Console.WriteLine("Local input, focus, fallback and ranking checks passed.");
     }
+    private static async Task CheckIdleFocus(RimeEngine engine)
+    {
+        // Use a separate pipe and synthetic HWNDs. No real foreground text is read or changed.
+        const int editor = 0x7fffffe0, service = 0x7fffffe2;
+        var pid = Environment.ProcessId;
+        int focused = editor;
+        using var server = new TsfIpcServer($"TypeFlow-Focus-{Guid.NewGuid():N}", () => focused,
+            (window, owner, sender) => window == editor && owner == service && sender == pid, engine);
+        server.Start();
+        async Task<JsonElement> Send(object message)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var pipe = new NamedPipeClientStream(".", server.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            await pipe.ConnectAsync(timeout.Token);
+            await pipe.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(message), timeout.Token);
+            await pipe.WriteAsync(new byte[] { 10 }, timeout.Token);
+            using var reader = new StreamReader(pipe);
+            return JsonSerializer.Deserialize<JsonElement>(await reader.ReadLineAsync(timeout.Token) ?? "");
+        }
+        Task<JsonElement> Key(int key, int epoch, int seq, int hwnd = editor, int owner = service) =>
+            Send(new { type = "local", hwnd, service = owner, epoch, seq, key });
+        Task<JsonElement> Focus(bool active, int hwnd, int msgHwnd, int seq) =>
+            Send(new { type = "focus", active, hwnd, msgHwnd, pid, seq });
+
+        await Focus(true, editor, service, 1);
+        if (engine.Ready && Environment.GetEnvironmentVariable("TYPEFLOW_TEST_IDLE") == "1")
+            await Task.Delay(TimeSpan.FromSeconds(31));
+        await Focus(false, 0, service + 2, 2);
+        await Focus(false, 0, 0, 3);
+        await Focus(true, editor + 2, service + 2, 4);
+        await Focus(true, editor, service + 2, 4);
+        if (!server.IsTsfActive || server.ActiveTsfMsgHwnd != service)
+            throw new Exception("Unrelated focus notifications displaced the idle editor");
+        if (engine.Ready && (await Key('n', 5, 6)).GetProperty("text").GetString() != "n")
+            throw new Exception("First character lost after idle");
+
+        await Focus(false, 0, service, 7);
+        await Focus(true, editor, service, 6);
+        await Key('i', 5, 8);
+        await Key(-2, 9, 10);
+        await Key('i', 11, 12, editor + 2);
+        await Key('i', 13, 14, owner: service + 2);
+        if (server.IsTsfActive) throw new Exception("Stale or foreign request reclaimed focus");
+
+        var first = await Key('n', 15, 16);
+        if (!server.IsTsfActive || server.ActivePid != pid) throw new Exception("Lost focus was not recovered");
+        if (engine.Ready)
+        {
+            if (first.GetProperty("text").GetString() != "n") throw new Exception("Recovery lost or duplicated first key");
+            await Key('i', 15, 17);
+            await Focus(false, 0, service + 2, 18);
+            await Key('h', 15, 19);
+            await Key('a', 15, 20);
+            await Key('o', 15, 21);
+            if ((await Key(' ', 15, 22)).GetProperty("commit").GetString() != "你好")
+                throw new Exception("Unrelated deactivation interrupted the recovered composition");
+        }
+        focused = editor + 2;
+        await Focus(true, focused, service + 2, 23);
+        await Focus(false, 0, service, 24);
+        if (server.ActiveFocusHwnd != focused || server.ActiveTsfMsgHwnd != service + 2)
+            throw new Exception("Real foreground switch lost to a late deactivation");
+        var modes = ConfigStore.Shared.Config.AppAsciiModes;
+        var hadMode = modes.TryGetValue("", out bool previous);
+        try
+        {
+            modes[""] = true; // The synthetic HWND has no process name.
+            focused = editor;
+            if ((await Key('n', 25, 26)).TryGetProperty("ok", out _) || server.ActiveFocusHwnd != editor)
+                throw new Exception("Recovery bypassed English passthrough");
+        }
+        finally
+        {
+            if (hadMode) modes[""] = previous;
+            else modes.Remove("");
+        }
+        Console.WriteLine("TSF idle focus, first-key recovery and uninterrupted composition passed.");
+    }
+
     private static async Task Deploy(RimeEngine engine)
     {
         engine.Redeploy();
