@@ -5,6 +5,7 @@ import plistlib
 import tarfile
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
 import cloud_check
@@ -26,6 +27,16 @@ def request(publish=False):
 
 
 class OfflineTest(unittest.TestCase):
+    def test_desktop_development_versions_match(self):
+        root = Path(__file__).resolve().parents[1]
+        mac = plistlib.loads((root / "Resources/Info.plist").read_bytes())["CFBundleShortVersionString"]
+        windows = ET.parse(root / "windows/TypeFlow.csproj").findtext("./PropertyGroup/Version")
+        self.assertEqual(mac, windows)
+        self.assertRegex(mac, r"^\d+\.\d+\.\d+$")
+        self.assertIn('?? "' + mac + '"', (root / "Sources/TypeFlow/UpdateClient.swift").read_text())
+        self.assertIn(': "' + windows + '"', (root / "windows/Core/UpdateManager.cs").read_text())
+        self.assertIn("Print :CFBundleShortVersionString", (root / "scripts/package_macos.sh").read_text())
+
     def test_source_archive(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "src.tar.gz"

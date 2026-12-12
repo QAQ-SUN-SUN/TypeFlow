@@ -62,7 +62,7 @@ public final class UpdateClient {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 30
-        self.session = URLSession(configuration: cfg)
+        self.session = URLSession(configuration: cfg, delegate: HostRedirectPolicy(), delegateQueue: nil)
     }
 
     public static var currentArch: String {
@@ -74,7 +74,7 @@ public final class UpdateClient {
     }
 
     public static var currentAppVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.4.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.8.1"
     }
 
     public func checkForUpdates(
@@ -84,10 +84,8 @@ public final class UpdateClient {
         channel: String = "stable",
         force: Bool = false
     ) async throws -> TypeFlowUpdateCheckResult {
-        let trimmed = hostURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let base = (trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")) ? trimmed : "http://\(trimmed)"
-
-        var components = URLComponents(string: "\(base)/v1/updates/check")
+        guard let base = HostEndpoint.base(hostURL) else { throw URLError(.badURL) }
+        var components = URLComponents(url: base.appendingPathComponent("v1/updates/check"), resolvingAgainstBaseURL: false)
         components?.queryItems = [
             URLQueryItem(name: "platform", value: "macos"),
             URLQueryItem(name: "arch", value: Self.currentArch),

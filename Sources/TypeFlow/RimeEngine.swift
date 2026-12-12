@@ -134,7 +134,7 @@ public final class RimeEngine {
             return
         }
 
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.0"
+        let version = UpdateClient.currentAppVersion
         let ok = sharedDataDir.path.withCString { sharedC in
             userDataDir.path.withCString { userC in
                 logDir.path.withCString { logC in
@@ -161,7 +161,7 @@ public final class RimeEngine {
         defer { lock.unlock() }
         guard isAvailable else { return false }
 
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.0"
+        let version = UpdateClient.currentAppVersion
         if whenIdle && !composingSessions.isEmpty { return false }
         composingSessions.removeAll()
         prepareDirectoriesAndConfigs()

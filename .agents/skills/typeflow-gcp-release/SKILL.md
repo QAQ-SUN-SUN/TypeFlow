@@ -22,6 +22,8 @@ description: 处理 TypeFlow 的 GCP Cloud Build Linux 测试、Windows 标签�
 
 ## 先确认现场
 
+桌面开发版本以 `Resources/Info.plist` 和 `windows/TypeFlow.csproj` 为准，修改时同步两端更新客户端的备用版本号。运行 `ci/test_offline_build.py` 中的版本一致性测试。手动调用 `scripts/package_macos.sh` 省略参数时读取 Mac 工程版本，正式任务仍明确传入已核对的标签。此默认值调整不涉及后台任务副本。
+
 1. 核对 `git remote get-url origin` 指向 [QAQ-SUN-SUN/TypeFlow](https://github.com/QAQ-SUN-SUN/TypeFlow)，避免在分叉仓库误操作。检查本地标签与工作区。用有草稿读取权限的 GitHub 账号执行下列命令。没有指定版本时先用 `gh release list --repo QAQ-SUN-SUN/TypeFlow` 和 `git ls-remote --tags origin` 确定范围。
 
    ```sh

@@ -87,8 +87,7 @@ struct LearningCenterAPI {
 
     func request(_ endpoint: String, method: String = "GET", fields: [String: String] = [:]) async throws -> Data {
         let host = config.hostServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let base = URL(string: host), let scheme = base.scheme, ["http", "https"].contains(scheme),
-              base.host != nil, var parts = URLComponents(url: base.appendingPathComponent(endpoint), resolvingAgainstBaseURL: false)
+        guard let base = HostEndpoint.base(host), var parts = URLComponents(url: base.appendingPathComponent(endpoint), resolvingAgainstBaseURL: false)
         else { throw HostSyncError.invalidHostURL }
         if method == "DELETE" && !fields.isEmpty {
             parts.queryItems = fields.map { URLQueryItem(name: $0.key, value: $0.value) }
@@ -110,6 +109,18 @@ struct LearningCenterAPI {
             throw HostSyncError.httpError(http.statusCode, http.statusCode == 404 ? "请更新主机或刷新记录" : "请检查主机及访问令牌")
         }
         return data
+    }
+
+    func deleteAndBlock(_ entry: SyncedLexiconEntry) async throws {
+        guard !LocalPrivacyRedactor.shouldDropEvent(fields: [entry.term, entry.pinyin]) else { throw LLMError.sensitiveInput }
+        guard !entry.id.isEmpty, !entry.id.contains("/"), ![".", ".."].contains(entry.id) else { throw URLError(.badURL) }
+        do {
+            _ = try await request("v1/lexicon/entries/" + entry.id, method: "DELETE")
+        } catch HostSyncError.httpError(404, _) {
+            // A different device may already have removed the entry.
+        }
+        let code = entry.pinyin.filter { $0 != " " && $0 != "'" }
+        _ = try await request("v1/learning/item", method: "DELETE", fields: ["text": entry.term, "code": code])
     }
 
     func change(_ row: LearningCenterRow, pin: Bool) async throws {

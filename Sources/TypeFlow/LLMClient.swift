@@ -134,12 +134,8 @@ public final class LLMClient {
         transport: URLSession? = nil,
         onPartial: @escaping @Sendable ([String]) -> Void
     ) async throws -> LLMStreamResult {
-        let base = config.hostServerURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ \t\r\n"))
-        let endpoint = "\(base)/v1/transform"
-        guard let url = URL(string: endpoint) else {
-            throw LLMError.invalidURL(endpoint)
-        }
-
+        guard let base = HostEndpoint.base(config.hostServerURL) else { throw HostSyncError.invalidHostURL }
+        let url = base.appendingPathComponent("v1/transform")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -174,7 +170,7 @@ public final class LLMClient {
         var requestID: String?
         var finalCandidates: [String] = []
 
-        let (bytes, response) = try await (transport ?? session).bytes(for: req)
+        let (bytes, response) = try await (transport ?? session).bytes(for: req, delegate: HostRedirectPolicy())
         guard let http = response as? HTTPURLResponse else {
             throw LLMError.emptyResponse
         }

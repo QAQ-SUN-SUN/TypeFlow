@@ -30,6 +30,9 @@ private struct ActiveReplacementSession {
 
 @objc(TypeFlowInputController)
 public final class TypeFlowInputController: IMKInputController {
+    private var automaticTask: Task<Void, Never>?
+    private var capsTask: Task<Void, Never>?
+    private var lastCapsTap: TimeInterval?
     private var shadowBuffer: String = ""
     private var activeSession: ActiveReplacementSession?
     private var preview: (code: String, config: TypeFlowConfig, task: Task<LLMStreamResult, Error>)?
@@ -96,6 +99,9 @@ public final class TypeFlowInputController: IMKInputController {
 
     public override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        if (sender as? IMKTextInput)?.bundleIdentifier() != Bundle.main.bundleIdentifier {
+            Task { @MainActor in CompatibilityDiagnostics.shared.observe() }
+        }
         lastClient = sender as AnyObject
         resetTransientState()
 
@@ -201,6 +207,7 @@ public final class TypeFlowInputController: IMKInputController {
     }
 
     private func resetTransientState() {
+        cancelPendingTriggers()
         preview?.task.cancel()
         preview = nil
         inFlightTask?.cancel()
@@ -258,6 +265,8 @@ public final class TypeFlowInputController: IMKInputController {
         }
 
         if event.type == .flagsChanged {
+            automaticTask?.cancel()
+            automaticTask = nil
             return handleFlagsChanged(event, client: client)
         }
 
@@ -265,6 +274,7 @@ public final class TypeFlowInputController: IMKInputController {
             return false
         }
 
+        cancelPendingTriggers()
         // Any normal key cancels pending single Shift taps
         rightShiftDownAlone = false
         leftShiftDownAlone = false
@@ -442,7 +452,7 @@ public final class TypeFlowInputController: IMKInputController {
                 // Preserve the app's shortcuts and Return when there is no active composition.
                 if flags.contains(.command) || (!wasComposingInRime && (hasShortcutModifier || returnKey || shiftSpace)) {
                     numericPunctuation.observe(nil)
-                    updateShadowBuffer(with: event)
+                    observePassthrough(event, client: client)
                     return false
                 }
                 if returnKey && TypingKeyPolicy.commitsRawOnReturn(isChinese: isChinese, isComposing: wasComposingInRime, flags: flags) {
@@ -580,6 +590,10 @@ public final class TypeFlowInputController: IMKInputController {
                     }
                 }
 
+                if !isChinese && !wasComposingInRime && (config.enableAutoPauseTrigger || config.enableAutoBoundaryTrigger) {
+                    observePassthrough(event, client: client)
+                    return false
+                }
                 pendingSelectedRank = nil
                 let result = RimeEngine.shared.processEvent(event, sessionID: rimeSessionID, unshiftSpace: shiftSpace)
                 if !result.snapshot.isComposing, let draft = deletingCompositionDraft {
@@ -600,8 +614,8 @@ public final class TypeFlowInputController: IMKInputController {
             capitalizedWord.reset()
         }
 
-        // 5. Normal passthrough typing: update ShadowBuffer and return false for zero interference
-        updateShadowBuffer(with: event)
+        // 5. Only verified pass-through ranges can be replaced automatically.
+        observePassthrough(event, client: client)
         return false
     }
 
@@ -844,6 +858,9 @@ public final class TypeFlowInputController: IMKInputController {
                 return true
             }
             client.insertText(committed, replacementRange: NSRange(location: NSNotFound, length: 0))
+            if client.bundleIdentifier() != Bundle.main.bundleIdentifier {
+                Task { @MainActor in CompatibilityDiagnostics.shared.observe(commit: true) }
+            }
             numericPunctuation.observe(committed)
             shadowBuffer = ""
 
@@ -972,13 +989,14 @@ public final class TypeFlowInputController: IMKInputController {
             refreshComposingHUD(client: client)
             let code = snap.preedit.replacingOccurrences(of: " ", with: "")
             let cfg = ConfigStore.shared.config
-            if UserDefaults.standard.bool(forKey: "typeflow.aiPreview"), cfg.useHostServer, !cfg.hostServerURL.isEmpty,
+            if UserDefaults.standard.bool(forKey: "typeflow.aiPreview"), cfg.allowsAutomaticInput(in: client.bundleIdentifier()), cfg.useHostServer, !cfg.hostServerURL.isEmpty,
                (12...128).contains(code.count), code.allSatisfy({ $0.isASCII && $0.isLetter }),
                !LocalPrivacyRedactor.shouldDropEvent(fields: [code], bundleID: client.bundleIdentifier()) {
                 preview?.task.cancel()
                 let task = Task { @MainActor in
                     try await Task.sleep(nanoseconds: 600_000_000)
-                    guard !LocalPrivacyRedactor.shouldDropEvent(fields: [code], bundleID: client.bundleIdentifier()) else {
+                    guard UserDefaults.standard.bool(forKey: "typeflow.aiPreview"), cfg == ConfigStore.shared.config,
+                          !LocalPrivacyRedactor.shouldDropEvent(fields: [code], bundleID: client.bundleIdentifier()) else {
                         throw LLMError.sensitiveInput
                     }
                     return try await LLMClient.shared.streamTransform(input: code, action: .convert, config: cfg, bundleID: client.bundleIdentifier()) { _ in }
@@ -1055,6 +1073,9 @@ public final class TypeFlowInputController: IMKInputController {
         let highlighted = min(max(0, currentHighlightedDisplayIndex), max(0, displayItems.count - 1))
         Task { @MainActor [weak self, weak client] in
             let hud = FloatingCandidatePanel.shared
+            if client?.bundleIdentifier() != Bundle.main.bundleIdentifier {
+                CompatibilityDiagnostics.shared.observe(panel: true, caret: rect != .zero)
+            }
             hud.model.onSelectCandidate = { displayIdx in
                 guard let self, let client, self.rimeSessionID != 0, self.wasComposingInRime,
                       self.lastRimeSnapshot == snap, self.currentRerankedIndexMap == idxMap,
@@ -1094,6 +1115,35 @@ public final class TypeFlowInputController: IMKInputController {
     private func handleFlagsChanged(_ event: NSEvent, client: IMKTextInput & NSObjectProtocol) -> Bool {
         let config = ConfigStore.shared.config
         let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+        if event.keyCode == 57 && flags.isEmpty && (config.enableCapsLockTrigger || config.enableCapsLockDoubleTap) {
+            rightShiftDownAlone = false
+            leftShiftDownAlone = false
+            lastRightShiftTapTime = 0
+            let now = ProcessInfo.processInfo.systemUptime
+            let second = lastCapsTap.map { now - $0 <= doubleTapThreshold } ?? false
+            cancelPendingTriggers()
+            if second && config.enableCapsLockDoubleTap {
+                triggerTransform(action: .polish, client: client)
+            } else if config.enableCapsLockDoubleTap {
+                lastCapsTap = now
+                if config.enableCapsLockTrigger {
+                    let selection = client.selectedRange()
+                    let delay = doubleTapThreshold
+                    capsTask = Task { @MainActor [weak self, weak client] in
+                        do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                        guard let self, let client, self.lastClient === client, client.selectedRange() == selection,
+                              ConfigStore.shared.config == config else { return }
+                        self.lastCapsTap = nil
+                        self.triggerTransform(action: .convert, client: client)
+                    }
+                }
+            } else {
+                triggerTransform(action: .convert, client: client)
+            }
+            return false
+        }
+        cancelPendingTriggers()
 
         // KeyCode 56 is Left Shift -> single tap toggles CN/En mode in local Rime (or commits raw code if composing)
         if event.keyCode == 56 && config.enableLocalRime && RimeEngine.shared.isAvailable {
@@ -1200,6 +1250,52 @@ public final class TypeFlowInputController: IMKInputController {
         return false
     }
 
+    private func cancelPendingTriggers() {
+        automaticTask?.cancel()
+        automaticTask = nil
+        capsTask?.cancel()
+        capsTask = nil
+        lastCapsTap = nil
+    }
+
+    private func observePassthrough(_ event: NSEvent, client: IMKTextInput & NSObjectProtocol) {
+        let prior = shadowBuffer
+        updateShadowBuffer(with: event)
+        let config = ConfigStore.shared.config
+        guard config.enableAutoPauseTrigger || config.enableAutoBoundaryTrigger,
+              !wasComposingInRime, !literalAddress, calculatorInput == nil,
+              config.allowsAutomaticInput(in: client.bundleIdentifier()),
+              event.modifierFlags.intersection([.control, .command, .option]).isEmpty,
+              let chars = event.characters, chars.count == 1 else { return }
+        let enter = [36, 76].contains(event.keyCode) && !event.modifierFlags.contains(.shift)
+        let boundary = enter || ".,!?;，。！？；".contains(chars)
+        if boundary { shadowBuffer = "" }
+        guard boundary ? config.enableAutoBoundaryTrigger : config.enableAutoPauseTrigger && chars.first?.isLetter == true else { return }
+        let input = boundary ? prior : shadowBuffer
+        let suffix = boundary ? (enter ? "\n" : chars) : ""
+        let original = input + suffix
+        guard AutomaticConversion.recognizes(input, protectedTerms: config.protectedTerms),
+              !LocalPrivacyRedactor.shouldDropEvent(fields: [input], bundleID: client.bundleIdentifier()) else { return }
+        guard let range = AutomaticConversion.replacementRange(selection: client.selectedRange(), prior: prior,
+                                                                original: original) else { return }
+        let bundle = client.bundleIdentifier()
+        automaticTask = Task { @MainActor [weak self, weak client] in
+            do { try await Task.sleep(for: .milliseconds(boundary ? 40 : config.autoPauseDelayMs)) } catch { return }
+            guard let self, let client, self.lastClient === client, bundle == client.bundleIdentifier(),
+                  !self.wasComposingInRime, self.inFlightTask == nil, ConfigStore.shared.config == config,
+                  Self.matches(client, range: range, original: original) else { return }
+            let segment = GrabbedSegment(text: original, startLocation: range.location,
+                                         originalUTF16Length: range.length, originalCharCount: original.count)
+            self.triggerTransform(action: .convert, client: client, automatic: (segment, input, suffix))
+        }
+    }
+
+    private static func matches(_ client: IMKTextInput & NSObjectProtocol, range: NSRange, original: String) -> Bool {
+        !LocalPrivacyRedactor.isSecureInputActive()
+            && client.selectedRange() == NSRange(location: NSMaxRange(range), length: 0)
+            && client.attributedSubstring(from: range)?.string == original
+    }
+
     private func updateShadowBuffer(with event: NSEvent) {
         let flags = event.modifierFlags.intersection([.command, .option, .control])
 
@@ -1238,7 +1334,8 @@ public final class TypeFlowInputController: IMKInputController {
 
     // MARK: - Grabbing & Transforming
 
-    private func triggerTransform(action: TransformAction, client: IMKTextInput & NSObjectProtocol) {
+    private func triggerTransform(action: TransformAction, client: IMKTextInput & NSObjectProtocol,
+                                  automatic: (segment: GrabbedSegment, input: String, suffix: String)? = nil) {
         let trigger = ProcessInfo.processInfo.systemUptime
         let bundleID = client.bundleIdentifier()
         inFlightTask?.cancel()
@@ -1260,7 +1357,7 @@ public final class TypeFlowInputController: IMKInputController {
             }
         }
 
-        guard let segment = grabSegment(for: action, client: client) else {
+        guard let segment = automatic?.segment ?? grabSegment(for: action, client: client) else {
             let rect = caretRect(for: client)
             Task { @MainActor in
                 FloatingCandidatePanel.shared.show(
@@ -1283,7 +1380,7 @@ public final class TypeFlowInputController: IMKInputController {
             )
         }
 
-        let reusable = action == .convert && preview?.code == segment.text && preview?.config == config ? preview?.task : nil
+        let reusable = automatic == nil && action == .convert && preview?.code == segment.text && preview?.config == config ? preview?.task : nil
         if reusable == nil { preview?.task.cancel() }
         preview = nil
         inFlightTask = Task { [weak self] in
@@ -1294,7 +1391,7 @@ public final class TypeFlowInputController: IMKInputController {
                     result = try await reusable.value
                 } else {
                     result = try await LLMClient.shared.streamTransform(
-                        input: segment.text,
+                        input: automatic?.input ?? segment.text,
                         action: action,
                         config: config, bundleID: bundleID, trigger: trigger
                     ) { partials in
@@ -1312,8 +1409,19 @@ public final class TypeFlowInputController: IMKInputController {
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     guard !Task.isCancelled, self.lastClient === client else { return }
+                    var displayResult = result
+                    if let automatic, let start = segment.startLocation {
+                        let range = NSRange(location: start, length: segment.originalUTF16Length)
+                        guard ConfigStore.shared.config == config, client.bundleIdentifier() == bundleID,
+                              Self.matches(client, range: range, original: segment.text) else {
+                            self.cancelInFlight()
+                            return
+                        }
+                        displayResult = LLMStreamResult(candidates: result.candidates.map { $0 + automatic.suffix },
+                            ttftMs: result.ttftMs, totalMs: result.totalMs, requestID: result.requestID, timing: result.timing)
+                    }
                     self.applyTransformResult(
-                        result,
+                        displayResult,
                         action: action,
                         segment: segment, config: config, bundleID: bundleID,
                         cursorRect: rect,

@@ -121,6 +121,7 @@ public struct HostProfile: Codable, Identifiable, Equatable {
     public let name: String
     public let model: String
     public let configured: Bool
+    public var provider: String?
 }
 
 struct HostProfileList: Decodable {
@@ -148,6 +149,12 @@ public struct TypeFlowConfig: Codable, Equatable {
     public var hostServerURL: String
     public var hostAccessToken: String
     public var cachedHostProfiles: [HostProfile] = []
+    public var enableCapsLockTrigger = false
+    public var enableCapsLockDoubleTap = false
+    public var enableAutoPauseTrigger = false
+    public var enableAutoBoundaryTrigger = false
+    public var autoPauseDelayMs = 500.0
+    public var disableAutoForDevApps = true
     public var preserveColloquial = true
     public var hostProfileID: String
     public var enableAutoLexiconSync: Bool
@@ -180,7 +187,21 @@ public struct TypeFlowConfig: Codable, Equatable {
     }
 
     public func shouldAutoAscii(bundleID: String?) -> Bool {
-        guard enableAutoAsciiForDevApps, let bid = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines), !bid.isEmpty else {
+        enableAutoAsciiForDevApps && isDeveloperApp(bundleID: bundleID)
+    }
+
+    static func parseList(_ text: String) -> [String] {
+        text.components(separatedBy: CharacterSet(charactersIn: ",，\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+
+    var modelLabel: String {
+        if !useHostServer { return "本机直连 · " + activeProfile.name }
+        return "主机 · " + (cachedHostProfiles.first { $0.id == hostProfileID }?.name ?? "跟随主机默认")
+    }
+
+    func isDeveloperApp(bundleID: String?) -> Bool {
+        guard let bid = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines), !bid.isEmpty else {
             return false
         }
         return asciiAppBundleIDs.contains { pattern in
@@ -284,6 +305,12 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.hostServerURL = try c.decodeIfPresent(String.self, forKey: .hostServerURL) ?? def.hostServerURL
         self.hostAccessToken = try c.decodeIfPresent(String.self, forKey: .hostAccessToken) ?? def.hostAccessToken
         self.cachedHostProfiles = try c.decodeIfPresent([HostProfile].self, forKey: .cachedHostProfiles) ?? []
+        enableCapsLockTrigger = try c.decodeIfPresent(Bool.self, forKey: .enableCapsLockTrigger) ?? false
+        enableCapsLockDoubleTap = try c.decodeIfPresent(Bool.self, forKey: .enableCapsLockDoubleTap) ?? false
+        enableAutoPauseTrigger = try c.decodeIfPresent(Bool.self, forKey: .enableAutoPauseTrigger) ?? false
+        enableAutoBoundaryTrigger = try c.decodeIfPresent(Bool.self, forKey: .enableAutoBoundaryTrigger) ?? false
+        autoPauseDelayMs = min(1500, max(250, try c.decodeIfPresent(Double.self, forKey: .autoPauseDelayMs) ?? 500))
+        disableAutoForDevApps = try c.decodeIfPresent(Bool.self, forKey: .disableAutoForDevApps) ?? true
         self.preserveColloquial = try c.decodeIfPresent(Bool.self, forKey: .preserveColloquial) ?? true
         self.hostProfileID = try c.decodeIfPresent(String.self, forKey: .hostProfileID) ?? def.hostProfileID
         self.enableAutoLexiconSync = try c.decodeIfPresent(Bool.self, forKey: .enableAutoLexiconSync) ?? def.enableAutoLexiconSync

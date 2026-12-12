@@ -1,22 +1,13 @@
 import Foundation
 import SwiftUI
 
-private final class DiagnosticRedirectPolicy: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-                    completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-}
-
 enum HostLatencyDiagnostics {
     static func allowsDefaultRoute(url: URL, token: String) -> Bool {
         url.scheme?.lowercased() == "https" || token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     @MainActor static func run(config: TypeFlowConfig, report: (String) -> Void) async {
-        guard let base = URL(string: config.hostServerURL.trimmingCharacters(in: .whitespacesAndNewlines)),
-              ["http", "https"].contains(base.scheme?.lowercased() ?? ""), base.host != nil
+        guard let base = HostEndpoint.base(config.hostServerURL)
         else { report("请先填写有效的主机地址。"); return }
 
         var measurements: [Int] = []
@@ -35,7 +26,7 @@ enum HostLatencyDiagnostics {
                 settings.connectionProxyDictionary = ["HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0,
                     "ProxyAutoConfigEnable": 0, "ProxyAutoDiscoveryEnable": 0]
             }
-            let session = URLSession(configuration: settings, delegate: DiagnosticRedirectPolicy(), delegateQueue: nil)
+            let session = URLSession(configuration: settings, delegate: HostRedirectPolicy(), delegateQueue: nil)
             defer { session.invalidateAndCancel() }
             do {
                 func probe(_ path: String, authorized: Bool) async throws -> (Data, Int) {
@@ -84,18 +75,17 @@ struct HostLatencyDiagnosticsView: View {
     @State private var task: Task<Void, Never>?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("使用固定拼音短句比较直连与系统默认路径。每条可用路径会发起一次模型转换。")
-            Button(task == nil ? "运行延迟诊断" : "诊断中…") {
+        SettingsCard {
+            Text("每条可用路径会发起一次模型转换。HTTP 携带令牌时只测直连。")
+            Button(task == nil ? "一键延迟诊断" : "诊断中…") {
                 lines = []
                 task = Task { @MainActor in
                     await HostLatencyDiagnostics.run(config: store.config) { lines.append($0) }
                     task = nil
                 }
-            }.disabled(task != nil)
-            ScrollView {
-                Text(lines.joined(separator: "\n")).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-            }
-        }.padding().onDisappear { task?.cancel() }
+            }.buttonStyle(DesktopButton(primary: true)).disabled(task != nil)
+            Text(lines.isEmpty ? "诊断报告将在此显示。" : lines.joined(separator: "\n")).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                .lineSpacing(7).padding(.vertical, 10)
+        }.onDisappear { task?.cancel() }
     }
 }
