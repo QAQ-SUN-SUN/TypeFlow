@@ -45,6 +45,37 @@ final class OfflineTests: XCTestCase {
         XCTAssertEqual(OfflineProtocol.requests, Array(repeating: "/v1/learning/events", count: 2))
     }
 
+    @MainActor
+    func testPartialAcknowledgementAndHostVersionAreIndependent() async throws {
+        let transport = URLSessionConfiguration.ephemeral
+        transport.protocolClasses = [PartialAckProtocol.self]
+        let session = URLSession(configuration: transport)
+        defer { session.invalidateAndCancel() }
+        var config = TypeFlowConfig.default
+        config.enableLearningUpload = true
+        config.enableLocalLearning = false
+        config.hostServerURL = "https://\(UUID().uuidString).invalid"
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let storage = LearningQueueStorage(file: file, key: SymmetricKey(size: .bits256))
+        let scope = config.learningScope + config.learningQueueID.uuidString
+        let client = HostSyncClient(session: session, config: config, storage: storage)
+        for text in ["打", "达"] {
+            client.recordCommit(code: "da", text: text, rank: 2, top1: "大", prevText: "", bundleID: "com.test")
+        }
+        let before = try storage.load(scope: scope).compactMap { $0["event_id"] as? String }
+        XCTAssertEqual(before.count, 2)
+        PartialAckProtocol.ack = Array(before.prefix(1))
+        PartialAckProtocol.since = nil
+        await client.syncNow(config: config)
+        XCTAssertEqual(PartialAckProtocol.since, "since=0")
+        let remaining = try storage.load(scope: scope).compactMap { $0["event_id"] as? String }
+        XCTAssertEqual(remaining, Array(before.suffix(1)))
+        PartialAckProtocol.ack = remaining
+        await client.flushLearningEvents(config: config)
+        XCTAssertTrue(try storage.load(scope: scope).isEmpty)
+    }
+
     func testShortInitialRankingAndLocalLatency() {
         let page = ["我", "我们", "无名", "无", "五"].enumerated().map {
             RimeCandidateItem(id: $0.offset, text: $0.element, comment: "")
@@ -76,6 +107,34 @@ final class OfflineTests: XCTestCase {
         XCTAssertNil(OfflineTools.calculate("1/0"))
         XCTAssertNil(OfflineTools.calculate("1+"))
     }
+}
+
+private final class PartialAckProtocol: URLProtocol {
+    static var ack: [String] = []
+    static var since: String?
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let url = request.url!
+        var status = 200
+        var json: [String: Any] = [:]
+        switch url.path {
+        case "/v1/learning/events": json = ["acked_ids": Self.ack, "bundle_version": 52]
+        case "/v1/learning/bundle":
+            Self.since = url.query
+            status = 304
+        case "/v1/lexicon/entries": json = ["entries": [], "version": 0, "count": 0]
+        default: status = 404
+        }
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status,
+            httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        if status == 200, let data = try? JSONSerialization.data(withJSONObject: json) {
+            client?.urlProtocol(self, didLoad: data)
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
 }
 
 private final class OfflineProtocol: URLProtocol {

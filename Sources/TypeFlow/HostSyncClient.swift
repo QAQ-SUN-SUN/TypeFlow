@@ -476,11 +476,13 @@ public final class HostSyncClient: ObservableObject {
         let candidates = result.candidates
         guard isCurrent(config), config.enableAIFeedback, let id = result.requestID, !id.isEmpty, let clock = result.timing,
               candidates.indices.contains(index), let first = candidates.first,
+              (ShortLearning.code(original) != nil || ShortLearning.word(original)),
+              ShortLearning.word(first), ShortLearning.word(candidates[index]),
               config.permitsLearning([original] + candidates, context: original, bundleID: bundleID),
               let base = normalizedBaseURL(from: config.hostServerURL) else { return }
         let accepted = reverted ? original : candidates[index]
         if !reverted, index > 0, first != accepted, let code = ShortLearning.code(original),
-           ShortLearning.word(first), ShortLearning.word(accepted), accepted.count >= 2,
+           accepted.count >= 2,
            !reranker.isBlocked(code: code, text: accepted) {
             enqueue(["type": "ai_fix", "raw_code": code, "accepted": accepted, "rejected": first,
                      "outcome": "accepted_other"], bundleID: bundleID)

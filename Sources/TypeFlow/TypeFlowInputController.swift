@@ -168,9 +168,19 @@ public final class TypeFlowInputController: IMKInputController {
         resetTransientState()
     }
 
+    private func updateRimePrivacy(_ client: IMKTextInput & NSObjectProtocol) {
+        let settings = ConfigStore.shared.config
+        // Rime learns at commit time, before the IMK controller receives the final
+        // text. Keep its own user dictionary private whenever a term list is active.
+        let privateMode = !settings.enableLocalLearning || !settings.excludedLearningTerms.isEmpty
+            || !settings.permitsLearning([], bundleID: client.bundleIdentifier())
+        RimeEngine.shared.setPrivateMode(privateMode, sessionID: rimeSessionID)
+    }
+
     private func flushRimeCompositionIfNeeded(client: IMKTextInput & NSObjectProtocol, commit: Bool) {
         guard wasComposingInRime, rimeSessionID != 0 else { return }
         let text: String
+        if commit { updateRimePrivacy(client) }
         if commit, let rawText = RimeEngine.shared.commitComposition(sessionID: rimeSessionID) {
             text = removingBlockedCandidate(from: rawText)
         } else {
@@ -335,6 +345,7 @@ public final class TypeFlowInputController: IMKInputController {
 
             let previousSession = rimeSessionID
             rimeSessionID = RimeEngine.shared.ensureSession(previousSession)
+            updateRimePrivacy(client)
             if previousSession != rimeSessionID && wasComposingInRime {
                 clearCompositionUI(client: client, clearMarkedText: true)
                 resetTypingContext()
@@ -758,7 +769,7 @@ public final class TypeFlowInputController: IMKInputController {
                 if committedDraftRemaining == 0 {
                     retypeDrafts.append(draft, at: now)
                     committedDraft = nil
-                    lastCommittedWord = ShortLearning.word(committed, limit: 6) ? committed : ""DraftPrevText
+                    lastCommittedWord = committedDraftPrevText
                 }
                 return
             }
@@ -807,9 +818,11 @@ public final class TypeFlowInputController: IMKInputController {
                 return
             }
             guard generation == ConfigStore.shared.config.learningGeneration else { return }
-            HostSyncClient.shared.recordRetype(abandonedCode: correction.wrong, finalCode: correction.right,
-                                              finalText: correction.text, prevText: "", bundleID: bundleID)
-            HostSyncClient.shared.recordCommit(code: correction.right, text: correction.text, rank: 1,
+            if correction.wrong != correction.right {
+                HostSyncClient.shared.recordRetype(abandonedCode: correction.wrong, finalCode: correction.right,
+                                                  finalText: correction.text, prevText: "", bundleID: bundleID)
+            }
+            HostSyncClient.shared.recordCommit(code: correction.right, text: correction.text, rank: 2,
                                               top1: "", prevText: "", bundleID: bundleID)
         }
         return true
@@ -1034,6 +1047,7 @@ public final class TypeFlowInputController: IMKInputController {
                     hud.hide()
                     return
                 }
+                self.updateRimePrivacy(client)
                 self.pendingSelectedRank = self.displayedRank(displayIdx)
                 let selRes = RimeEngine.shared.selectCandidate(index: origIdx, sessionID: self.rimeSessionID)
                 _ = self.applyRimeKeyResult(selRes, client: client)

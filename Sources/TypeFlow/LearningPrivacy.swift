@@ -101,7 +101,8 @@ struct RetypeCorrection: Equatable {
         let span = start...end
         let wrong = old[span].joined(), right = new[span].joined()
         let text = String(after[span])
-        guard ShortLearning.word(text), ShortLearning.typo(wrong, right) else { return nil }
+        guard ShortLearning.word(text), ShortLearning.code(right) != nil,
+              wrong == right || ShortLearning.typo(wrong, right) else { return nil }
         return Self(wrong: wrong, right: right, text: text)
     }
 }

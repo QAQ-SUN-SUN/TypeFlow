@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 @testable import TypeFlow
 
 final class HostParityTests: XCTestCase {
@@ -48,15 +49,25 @@ final class HostParityTests: XCTestCase {
         config.hostServerURL = "https://example.invalid"
         config.enableAutoLexiconSync = false
         config.enableAIFeedback = true
-        let storage = LearningQueueStorage(file: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        config.enableLearningUpload = true
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let storage = LearningQueueStorage(file: url, key: SymmetricKey(size: .bits256))
         let sync = HostSyncClient(session: session, config: config, storage: storage)
         FeedbackFixture.clear()
-        for (index, reverted, input) in [(0, false, "nihao"), (1, false, "nihao"), (1, true, "nihao"), (0, false, "123456")] {
+        for (index, reverted, input) in [(0, false, "nihao"), (1, false, "nihao"), (1, true, "nihao"), (0, false, "123456"), (1, false, "这是一整句话不得上传")] {
             let result = LLMStreamResult(candidates: ["你好", "您好"], ttftMs: 250, totalMs: 300,
                 requestID: "tf_fixture", timing: HostTransformTiming(trigger: 1, sent: 1.125, first: 1.375))
             await sync.sendFeedback(result: result, original: input, index: index, reverted: reverted,
                                     committedAt: 1.5, bundleID: "com.apple.TextEdit", config: config)
         }
+        let queued = try? storage.load(scope: config.learningScope + config.learningQueueID.uuidString)
+        XCTAssertEqual(queued?.count, 1)
+        XCTAssertEqual(queued?.first?["type"] as? String, "ai_fix")
+        XCTAssertEqual(queued?.first?["outcome"] as? String, "accepted_other")
+        config.enableAIFeedback = false
+        sync.configure(config)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
         let events = FeedbackFixture.events()
         XCTAssertEqual(events.compactMap { $0["outcome"] as? String }, ["accepted_first", "accepted_other", "reverted"])
         XCTAssertEqual(events.compactMap { $0["accepted"] as? String }, ["你好", "您好", "nihao"])

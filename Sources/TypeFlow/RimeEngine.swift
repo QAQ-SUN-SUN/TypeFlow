@@ -300,6 +300,17 @@ public final class RimeEngine {
         return String(cString: raw)
     }
 
+    func setPrivateMode(_ enabled: Bool, sessionID: TFRimeSessionId) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isAvailable, sessionID != 0 else { return }
+        "private_mode".withCString { option in
+            if tf_rime_get_option(sessionID, option) != enabled {
+                tf_rime_set_option(sessionID, option, enabled)
+            }
+        }
+    }
+
     func setFullShape(_ enabled: Bool, sessionID: TFRimeSessionId) {
         lock.lock()
         defer { lock.unlock() }
