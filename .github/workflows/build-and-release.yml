@@ -114,31 +114,21 @@ jobs:
 
   build-windows-tsf:
     if: inputs.target == 'windows' || inputs.target == 'full'
-    name: Build Windows TSF System IME (x64 COM DLL)
+    name: Build Windows TSF System IME (x64 + Win32)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Configure CMake (MSVC x64)
+      - name: Build and package both TSF DLLs
         shell: pwsh
-        run: cmake -S windows/tsf -B windows/tsf/build -A x64
-      - name: Build TypeFlowTSF.dll (Release)
-        shell: pwsh
-        run: cmake --build windows/tsf/build --config Release
-      - name: Package TSF DLL and install/uninstall scripts
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Path windows/tsf/dist -Force | Out-Null
-          Copy-Item windows/tsf/build/Release/TypeFlowTSF.dll windows/tsf/dist/ -Force
-          Copy-Item windows/tsf/scripts/install_tsf.ps1 windows/tsf/dist/ -Force
-          Copy-Item windows/tsf/scripts/uninstall_tsf.ps1 windows/tsf/dist/ -Force
-          Compress-Archive -Path windows/tsf/dist/* -DestinationPath windows/tsf/TypeFlow-Windows-TSF-x64.zip -Force
+        run: ./windows/scripts/build_tsf.ps1
+      - name: Verify TSF install and rollback without system registration
+        shell: powershell
+        run: ./Tests/WindowsTsf/Package.ps1
       - name: Upload Windows TSF artifact
         uses: actions/upload-artifact@v4
         with:
           name: TypeFlow-Windows-TSF-x64
-          path: |
-            windows/tsf/TypeFlow-Windows-TSF-x64.zip
-            windows/tsf/dist/TypeFlowTSF.dll
+          path: windows/tsf/dist/TypeFlow-Windows-TSF-x64.zip
 
   build-ios-unsigned:
     if: inputs.target == 'ios' || inputs.target == 'full'
@@ -205,16 +195,11 @@ jobs:
           cp release-artifacts/TypeFlow-iOS-Unsigned-IPA/TypeFlow-iOS-unsigned.ipa release-upload/TypeFlow-iOS-unsigned.ipa
           cp 使用说明.md release-upload/TypeFlow-User-Guide-zh.md
 
-          TSF_DLL_PATH="release-artifacts/TypeFlow-Windows-TSF-x64/dist/TypeFlowTSF.dll"
-          if [ ! -f "$TSF_DLL_PATH" ]; then
-            TSF_DLL_PATH="release-artifacts/TypeFlow-Windows-TSF-x64/TypeFlowTSF.dll"
-          fi
-
-          python3 - <<'PY' "$RELEASE_TAG" "$GITHUB_REPO" "$TSF_DLL_PATH"
+          python3 - <<'PY' "$RELEASE_TAG" "$GITHUB_REPO"
           import hashlib, json, os, sys
           from datetime import datetime, timezone
 
-          tag, repo, tsf_dll_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          tag, repo = sys.argv[1:]
           version = tag.lstrip("vV")
           base = f"https://github.com/{repo}/releases/download/{tag}"
 
@@ -227,7 +212,6 @@ jobs:
 
           exe_sha = sha256_file("release-upload/TypeFlow.exe")
           tsf_zip_sha = sha256_file("release-upload/TypeFlow-Windows-TSF-x64.zip")
-          tsf_dll_sha = sha256_file(tsf_dll_path) if os.path.exists(tsf_dll_path) else ""
           ipa_sha = sha256_file("release-upload/TypeFlow-iOS-unsigned.ipa")
           import zipfile
           with zipfile.ZipFile("release-upload/TypeFlow-Windows-x64.zip", "w", zipfile.ZIP_DEFLATED) as bundle:
@@ -240,7 +224,12 @@ jobs:
                       source = os.path.join(directory, file)
                       bundle.write(source, "rime/" + os.path.relpath(source, runtime))
               with zipfile.ZipFile("release-upload/TypeFlow-Windows-TSF-x64.zip") as tsf:
-                  for name in ("TypeFlowTSF.dll", "install_tsf.ps1", "uninstall_tsf.ps1"):
+                  hashes = json.loads(tsf.read("tsf-hashes.json"))
+                  for arch, name in (("x64", "TypeFlowTSF.dll"), ("x86", "x86/TypeFlowTSF.dll")):
+                      if hashlib.sha256(tsf.read(name)).hexdigest() != hashes[arch]:
+                          raise RuntimeError(f"Invalid {arch} TSF hash")
+                  for name in ("TypeFlowTSF.dll", "x86/TypeFlowTSF.dll", "tsf-hashes.json",
+                               "install_tsf.ps1", "uninstall_tsf.ps1", "tsf_common.ps1"):
                       bundle.writestr(name, tsf.read(name))
 
           manifest = {
@@ -265,7 +254,8 @@ jobs:
                               "name": "TypeFlow-Windows-TSF-x64.zip",
                               "url": f"{base}/TypeFlow-Windows-TSF-x64.zip",
                               "sha256": tsf_zip_sha,
-                              "tsf_dll_sha256": tsf_dll_sha,
+                              "tsf_dll_sha256": hashes["x64"],
+                              "tsf_x86_dll_sha256": hashes["x86"],
                               "size": os.path.getsize("release-upload/TypeFlow-Windows-TSF-x64.zip"),
                           },
                       },

@@ -48,17 +48,17 @@ TSF 与 `TypeFlow.exe` 之间通过 `\\.\pipe\TypeFlow_TSF_IPC` 使用单行 UTF
 
 在仓库的 GitHub Actions 页面下载 `TypeFlow-Windows-TSF-x64` 产物压缩包，内含编译好的 `TypeFlowTSF.dll` 与安装/卸载脚本。
 
-### 方式二：本地 CMake + Visual Studio (MSVC x64) 编译
+### 方式二：本地 CMake + Visual Studio (MSVC x64 和 x86) 编译
 
 环境要求：
 - Visual Studio 2022 / VS 2022 Build Tools（安装「使用 C++ 的桌面开发」工作负载）
 - CMake 3.20+
 
 ```powershell
-cd windows/tsf
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Release
-# 编译产物位于 windows\tsf\build\Release\TypeFlowTSF.dll
+# 从仓库根目录构建并在临时目录模拟安装，无需管理员权限
+.\windows\scripts\build_tsf.ps1
+.\Tests\WindowsTsf\Package.ps1
+# 产物为 windows\tsf\dist\TypeFlow-Windows-TSF-x64.zip
 ```
 
 ## 安装与卸载
@@ -67,21 +67,17 @@ cmake --build build --config Release
 
 ### 安装与热替换升级
 
-以**管理员身份**打开 PowerShell，运行：
+完整解压 ZIP，以**管理员身份**打开 64 位 PowerShell，进入解压目录运行：
 
 ```powershell
-# 如果 TypeFlowTSF.dll 与脚本在同一目录，或位于 windows\tsf\build\Release\
 .\install_tsf.ps1
-
-# 或显式指定 DLL 路径
-.\install_tsf.ps1 -DllPath .\build\Release\TypeFlowTSF.dll
 ```
 
 安装脚本会自动完成：
-1. 清理历史可删除的 `TypeFlowTSF.dll.old.*` 备份文件；
-2. 将 `TypeFlowTSF.dll` 复制到 `C:\Program Files\TypeFlow\TypeFlowTSF.dll`（若旧版 DLL 正被活跃进程占用，自动重命名为 `TypeFlowTSF.dll.old.<timestamp>` 完成热替换）；
+1. 按 `tsf-hashes.json` 校验 PE 架构和 SHA-256。开发时也可用 `-DllPath` 指向旧版独立 x64 DLL，已有 x86 文件保留；
+2. 将 x64 和 x86 DLL 分别安装到 `%ProgramFiles%\TypeFlow` 和其 `x86` 子目录。替换前将旧文件改名备份；
 3. 使用 `icacls` 赋予 `ALL APPLICATION PACKAGES` (`*S-1-15-2-1`) 读取与执行 `(RX)` 权限（确保 UWP / Edge / 新版记事本可加载）；
-4. 调用 `regsvr32 /s` 注册 COM CLSID、TSF Profile 与系统能力类别。
+4. 先用 SysWOW64 的 `regsvr32` 注册 32 位 COM 视图，再用 System32 的版本注册 64 位 COM 视图和共享的 TSF 配置、能力类别及用户输入源。失败时尝试回滚，成功后清理可删除的备份。
 
 ### 启用与使用
 
@@ -97,4 +93,4 @@ cmake --build build --config Release
 .\uninstall_tsf.ps1
 ```
 
-如果个别已打开的应用仍持有 DLL 句柄导致无法立即删除文件，注销或重启 Windows 后再手动删除 `C:\Program Files\TypeFlow\TypeFlowTSF.dll` 即可。
+若文件仍被占用，关闭相应应用或注销 Windows 后重新运行新版卸载脚本，清理两处的 `TypeFlowTSF.dll.old.*` 备份。

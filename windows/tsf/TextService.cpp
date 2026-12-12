@@ -18,9 +18,30 @@ namespace typeflow::tsf {
 namespace {
 
 constexpr UINT_PTR kTailTimer = 0x5446;
+constexpr UINT_PTR kCommandTimer = 0x5447;
+
+bool EditNow(ITfContext* context, TfClientId id, std::function<HRESULT(TfEditCookie)> edit,
+             DWORD access = TF_ES_READWRITE);
 
 bool IsKeyDown(int vk) noexcept {
     return (GetKeyState(vk) & 0x8000) != 0;
+}
+
+bool InputDisabled(ITfContext* context) {
+    if (!context) return true;
+    TF_STATUS status{};
+    if (SUCCEEDED(context->GetStatus(&status)) && (status.dwDynamicFlags & TS_SD_READONLY)) return true;
+    Microsoft::WRL::ComPtr<ITfCompartmentMgr> compartments;
+    if (FAILED(context->QueryInterface(IID_PPV_ARGS(&compartments)))) return false;
+    for (const auto* guid : { &GUID_COMPARTMENT_KEYBOARD_DISABLED, &GUID_COMPARTMENT_EMPTYCONTEXT }) {
+        Microsoft::WRL::ComPtr<ITfCompartment> compartment;
+        VARIANT value{};
+        bool disabled = SUCCEEDED(compartments->GetCompartment(*guid, &compartment)) && compartment &&
+            SUCCEEDED(compartment->GetValue(&value)) && value.vt == VT_I4 && value.lVal != 0;
+        VariantClear(&value);
+        if (disabled) return true;
+    }
+    return false;
 }
 
 bool IsModifierKey(WPARAM vk) noexcept {
@@ -159,7 +180,7 @@ STDMETHODIMP TextService::Activate(ITfThreadMgr* ptim, TfClientId tid) {
     return ActivateEx(ptim, tid, 0);
 }
 
-STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD /*dwFlags*/) {
+STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD dwFlags) {
     if (ptim == nullptr) {
         return E_INVALIDARG;
     }
@@ -171,6 +192,8 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD /
     m_pThreadMgr = ptim;
     m_pThreadMgr->AddRef();
     m_tfClientId = tid;
+    uiLess = (dwFlags & TF_TMAE_UIELEMENTENABLEDONLY) != 0;
+    localMode = {};
     ResetState();
 
     if (!CreateMessageWindow() || !InitThreadMgrEventSink() || !InitKeyEventSink()) {
@@ -216,18 +239,27 @@ STDMETHODIMP TextService::OnUninitDocumentMgr(ITfDocumentMgr* /*pdim*/) {
 }
 
 STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* /*pdimPrevFocus*/) {
+    localMode = {};
     ResetState();
     const bool active = (pdimFocus != nullptr);
     NotifyFocusAsync(active, active ? GetCurrentFocusHwnd() : nullptr, m_msgHwnd);
     return S_OK;
 }
 
-STDMETHODIMP TextService::OnPushContext(ITfContext* /*pic*/) {
+STDMETHODIMP TextService::OnPushContext(ITfContext* pic) {
+    localMode = {};
     ResetState();
+    // Games can open a chat document without changing the foreground HWND.
+    Microsoft::WRL::ComPtr<ITfDocumentMgr> active, pushed;
+    if (pic && m_pThreadMgr && LocalFocusWindow() &&
+        SUCCEEDED(m_pThreadMgr->GetFocus(&active)) && active &&
+        SUCCEEDED(pic->GetDocumentMgr(&pushed)) && pushed.Get() == active.Get())
+        NotifyFocusAsync(true, LocalFocusWindow(), m_msgHwnd);
     return S_OK;
 }
 
 STDMETHODIMP TextService::OnPopContext(ITfContext* /*pic*/) {
+    localMode = {};
     ResetState();
     return S_OK;
 }
@@ -237,6 +269,7 @@ STDMETHODIMP TextService::OnPopContext(ITfContext* /*pic*/) {
 // ---------------------------------------------------------------------------
 
 STDMETHODIMP TextService::OnSetFocus(BOOL fForeground) {
+    localMode = {};
     if (!fForeground) {
         ResetState();
     }
@@ -254,6 +287,11 @@ STDMETHODIMP TextService::OnTestKeyDown(
         return E_INVALIDARG;
     }
 
+    if (InputDisabled(pic)) {
+        if (composition || m_canUndo) ResetState();
+        *pfEaten = FALSE;
+        return S_OK;
+    }
     // Built-in fuse: degrade immediately to 100% pass-through when daemon is offline.
     if (!PipeBridge::IsDaemonAlive()) {
         *pfEaten = FALSE;
@@ -307,7 +345,7 @@ STDMETHODIMP TextService::OnKeyDown(
     *pfEaten = FALSE;
 
     // Built-in fuse: degrade immediately to 100% pass-through when daemon is offline.
-    if (!PipeBridge::IsDaemonAlive()) {
+    if (!PipeBridge::IsDaemonAlive() || InputDisabled(pic)) {
         return S_OK;
     }
 
@@ -381,6 +419,18 @@ LRESULT CALLBACK TextService::MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam,
     }
 
     auto* self = reinterpret_cast<TextService*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (self && msg == WM_TYPEFLOW_PAGE_ACTION) {
+        // A sink can pump messages inside Begin/UpdateUIElement or an edit.
+        if (self->localBusy) {
+            self->deferredAction = true;
+            return 0;
+        }
+        Microsoft::WRL::ComPtr<TextService> keepAlive = self;
+        const int key = self->candidateUI.TakeAction({hwnd, self->localEpoch, self->localSeq});
+        if (key && self->composition && self->localContext)
+            self->HandleLocalKey(self->localContext.Get(), key);
+        return 0;
+    }
     if (msg == WM_TYPEFLOW_APPLY_RESULT) {
         auto* payload = reinterpret_cast<TransformResultPayload*>(lParam);
         if (self != nullptr) {
@@ -395,17 +445,34 @@ LRESULT CALLBACK TextService::MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         self->CheckTail();
         return 0;
     }
+    if (self && msg == WM_TIMER && wParam == kCommandTimer) {
+        if (self->commandSignal && WaitForSingleObject(self->commandSignal, 0) == WAIT_OBJECT_0)
+            self->TakeCommand();
+        return 0;
+    }
+    if (self && msg == WM_TYPEFLOW_TAKE_COMMAND) {
+        self->TakeCommand();
+        return 0;
+    }
     if (self && msg == WM_APP + 0x105) {
-        self->localEnabled = wParam && reinterpret_cast<HWND>(lParam) == GetFocus();
-        if (!self->localEnabled && self->localEpoch) self->ResetState();
+        if (reinterpret_cast<HWND>(lParam) != self->LocalFocusWindow()) return 0;
+        self->localMode.Notify(reinterpret_cast<HWND>(lParam), wParam != 0);
+        if (!wParam && self->localEpoch) self->ResetState();
         return 0;
     }
     if (self && msg == WM_APP + 0x106) {
-        if (self->composition && self->localSeq == lParam && wParam < 9 && self->localFocus == GetFocus())
+        if (self->composition && self->localSeq == lParam && wParam < 9 && self->localFocus == self->LocalFocusWindow())
             self->HandleLocalKey(self->localContext.Get(), 0x10000 + static_cast<int>(wParam));
         return 0;
     }
-    if (self && msg == WM_APP + 0x107) { if (self->localSeq <= lParam) self->ResetState(); return 0; }
+    if (self && msg == WM_APP + 0x107) {
+        int64_t stamp = lParam;
+#ifndef _WIN64
+        stamp = static_cast<int64_t>((static_cast<uint64_t>(wParam) << 32) | static_cast<uint32_t>(lParam));
+#endif
+        if (self->localSeq <= stamp) self->ResetState();
+        return 0;
+    }
     if (msg == WM_TYPEFLOW_CANDIDATE) {
         if (!self || !self->m_canUndo || !self->m_pThreadMgr || !GetFocus()) return 0;
         ITfDocumentMgr* document = nullptr;
@@ -427,7 +494,8 @@ LRESULT CALLBACK TextService::MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam,
 
     if (msg == WM_TYPEFLOW_TRIGGER) {
         if (self != nullptr) {
-            self->OnTriggerTransform(wParam, lParam);
+            // An old tray's QPC in LPARAM is truncated on 32-bit receivers.
+            self->OnTriggerTransform(wParam, sizeof(LPARAM) == 8 ? lParam : 0);
         }
         return 0;
     }
@@ -754,23 +822,13 @@ bool TextService::TryGetCaretRect(RECT& outRect) noexcept {
 
     RECT rc{};
     bool succeeded = false;
-    auto* session = new (std::nothrow) GetCaretRectEditSession(pContext, &rc, &succeeded);
-    if (session == nullptr) {
-        pContext->Release();
-        return false;
-    }
-
-    HRESULT hrSession = E_FAIL;
-    hr = pContext->RequestEditSession(
-        m_tfClientId,
-        session,
-        TF_ES_SYNC | TF_ES_READ,
-        &hrSession
-    );
-    session->Release();
+    const bool edited = EditNow(pContext, m_tfClientId, [&](TfEditCookie ec) {
+        GetCaretRectEditSession session(pContext, &rc, &succeeded);
+        return session.DoEditSession(ec);
+    }, TF_ES_READ);
     pContext->Release();
 
-    if (FAILED(hr) || FAILED(hrSession) || !succeeded) {
+    if (!edited || !succeeded) {
         return false;
     }
 
@@ -789,16 +847,26 @@ using Microsoft::WRL::ComPtr;
 class CompositionEdit final : public Microsoft::WRL::RuntimeClass<
     Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, ITfEditSession> {
 public:
+    CompositionEdit() { DllAddRef(); }
+    ~CompositionEdit() override { DllRelease(); }
     std::function<HRESULT(TfEditCookie)> edit;
-    STDMETHODIMP DoEditSession(TfEditCookie ec) override { return edit(ec); }
+    HRESULT outcome = E_FAIL;
+    STDMETHODIMP DoEditSession(TfEditCookie ec) override {
+        auto once = std::exchange(edit, {});
+        if (!once) return E_UNEXPECTED;
+        return outcome = once(ec);
+    }
 };
 
-bool EditNow(ITfContext* context, TfClientId id, std::function<HRESULT(TfEditCookie)> edit, DWORD access = TF_ES_READWRITE) {
+bool EditNow(ITfContext* context, TfClientId id, std::function<HRESULT(TfEditCookie)> edit, DWORD access) {
     auto session = Microsoft::WRL::Make<CompositionEdit>();
     if (!session || !context) return false;
     session->edit = std::move(edit);
     HRESULT result = E_FAIL;
-    return SUCCEEDED(context->RequestEditSession(id, session.Get(), TF_ES_SYNC | access, &result)) && result == S_OK;
+    const HRESULT request = context->RequestEditSession(id, session.Get(), TF_ES_SYNC | access, &result);
+    // Never leave a retained TSF object with references into the caller's stack.
+    session->edit = {};
+    return request == S_OK && result == S_OK && session->outcome == S_OK;
 }
 }
 
@@ -817,9 +885,18 @@ bool TextService::CaptureAiCaret() {
     }, TF_ES_READ);
 }
 
-int TextService::LocalKeyCode(WPARAM vk, LPARAM flags) const {
-    if (!localEnabled || !GetFocus() || IsKeyDown(VK_CONTROL) || IsKeyDown(VK_MENU) ||
+HWND TextService::LocalFocusWindow() const noexcept {
+    if (HWND focused = GetFocus()) return focused;
+    // A game or embedded browser can have TSF focus without a child HWND.
+    HWND foreground = GetForegroundWindow();
+    return foreground && GetWindowThreadProcessId(foreground, nullptr) == GetCurrentThreadId()
+        ? foreground : nullptr;
+}
+
+int TextService::LocalKeyCode(WPARAM vk, LPARAM flags) {
+    if (IsKeyDown(VK_CONTROL) || IsKeyDown(VK_MENU) ||
         IsKeyDown(VK_LWIN) || IsKeyDown(VK_RWIN)) return 0;
+    if (!localMode.Enabled(LocalFocusWindow(), m_msgHwnd, vk, GetTickCount64(), PipeBridge::QueryLocalMode)) return 0;
     if (composition) {
         switch (vk) {
             case VK_BACK: return 0xff08;
@@ -845,52 +922,88 @@ int TextService::LocalKeyCode(WPARAM vk, LPARAM flags) const {
     return ch;
 }
 
-bool TextService::WriteLocal(ITfContext* context, const std::wstring& text, bool finish, bool watchTail) {
-    if (!context || GetFocus() != localFocus || (localContext && context != localContext.Get())) return false;
-    return EditNow(context, m_tfClientId, [&](TfEditCookie ec) -> HRESULT {
+bool TextService::HasLocalFocus(ITfContext* context) const {
+    ComPtr<ITfThreadMgr> thread = m_pThreadMgr;
+    ComPtr<ITfDocumentMgr> document;
+    ComPtr<ITfContext> top;
+    return context && thread && thread->GetFocus(&document) == S_OK && document &&
+           document->GetTop(&top) == S_OK && top.Get() == context &&
+           localFocus && localFocus == LocalFocusWindow() && (!localContext || localContext.Get() == context);
+}
+
+TextService::LocalWrite TextService::WriteLocal(ITfContext* context, const std::wstring& commit,
+                                                const std::wstring& preedit, bool watchTail) {
+    ComPtr<ITfContext> owner = context;
+    const auto epoch = localEpoch, seq = localSeq;
+    const bool finish = preedit.empty();
+    const std::wstring text = commit + preedit;
+    const auto valid = [&] {
+        return localEpoch == epoch && localSeq == seq && localFocus && LocalFocusWindow() == localFocus;
+    };
+    if (!owner || !valid()) return LocalWrite::Rejected;
+    bool attempted = false;
+    const bool success = EditNow(context, m_tfClientId, [&](TfEditCookie ec) -> HRESULT {
+        if (!valid()) return E_FAIL;
         TF_SELECTION sel{};
         ULONG fetched = 0;
-        if (FAILED(context->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) || !fetched) return E_FAIL;
+        if (context->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched) != S_OK || !fetched || !sel.range) return E_FAIL;
         ComPtr<ITfRange> cursor, range;
         cursor.Attach(sel.range);
-        if (composition) {
+        auto current = composition;
+        if (current) {
             LONG start = -1, end = -1;
-            if (FAILED(composition->GetRange(&range)) ||
-                FAILED(cursor->CompareStart(ec, range.Get(), TF_ANCHOR_END, &start)) ||
-                FAILED(cursor->CompareEnd(ec, range.Get(), TF_ANCHOR_END, &end)) || start || end) return E_FAIL;
+            if (current->GetRange(&range) != S_OK || !range ||
+                cursor->CompareStart(ec, range.Get(), TF_ANCHOR_END, &start) != S_OK ||
+                cursor->CompareEnd(ec, range.Get(), TF_ANCHOR_END, &end) != S_OK || start || end) return E_FAIL;
         } else {
             range = cursor;
             if (!finish) {
                 ComPtr<ITfContextComposition> manager;
-                if (FAILED(context->QueryInterface(IID_PPV_ARGS(&manager))) ||
-                    FAILED(manager->StartComposition(ec, range.Get(), this, &composition)) || !composition) return E_FAIL;
+                if (context->QueryInterface(IID_PPV_ARGS(&manager)) != S_OK || !manager || !valid() ||
+                    manager->StartComposition(ec, range.Get(), this, &current) != S_OK || !current) return E_FAIL;
+                if (!valid()) { current->EndComposition(ec); return E_FAIL; }
+                composition = current;
                 localContext = context;
                 range.Reset();
-                if (FAILED(composition->GetRange(&range))) return E_FAIL;
+                if (current->GetRange(&range) != S_OK || !range) return E_FAIL;
             }
         }
-        if (FAILED(range->SetText(ec, 0, text.data(), static_cast<LONG>(text.size())))) return E_FAIL;
-        if (watchTail && finish && text.size() > 1 && text.size() <= 8 &&
-            SUCCEEDED(range->Clone(&tailRange))) {
+        if (!HasLocalFocus(context) || !valid() || composition.Get() != current.Get()) return E_FAIL;
+        // One write also covers Rime's committed prefix + continuing preedit.
+        // From this point a failed session is unsafe to replay as a raw key.
+        attempted = true;
+        if (range->SetText(ec, 0, text.data(), static_cast<LONG>(text.size())) != S_OK || !valid()) return E_FAIL;
+        if (!finish && !commit.empty()) {
+            LONG moved = 0;
+            const auto prefix = static_cast<LONG>(commit.size());
+            if (range->ShiftStart(ec, prefix, &moved, nullptr) != S_OK || moved != prefix ||
+                current->ShiftStart(ec, range.Get()) != S_OK || !valid()) return E_FAIL;
+        }
+        ComPtr<ITfRange> tail;
+        if (watchTail && finish && text.size() > 1 && text.size() <= 8) range->Clone(&tail);
+        if (range->Collapse(ec, TF_ANCHOR_END) != S_OK || !valid()) return E_FAIL;
+        sel.range = range.Get();
+        sel.style = {TF_AE_NONE, FALSE};
+        if (context->SetSelection(ec, 1, &sel) != S_OK || !valid()) return E_FAIL;
+        if (finish && current) {
+            ending = true;
+            const HRESULT hr = current->EndComposition(ec);
+            ending = false;
+            if (hr != S_OK || !valid()) return E_FAIL;
+            composition.Reset();
+            localContext.Reset();
+        }
+        if (tail && valid()) {
+            tailRange = tail;
             tailWord = text;
             tailContext = context;
             tailDeadline = GetTickCount64() + 2200;
             if (!SetTimer(m_msgHwnd, kTailTimer, 2200, nullptr)) ClearTail();
         }
-        range->Collapse(ec, TF_ANCHOR_END);
-        sel.range = range.Get();
-        sel.style = {TF_AE_NONE, FALSE};
-        context->SetSelection(ec, 1, &sel);
-        if (finish && composition) {
-            ending = true;
-            auto current = composition;
-            current->EndComposition(ec);
-            ending = false;
-            composition.Reset();
-            localContext.Reset();
-        }
         return S_OK;
     });
+    if (success && valid()) return LocalWrite::Applied;
+    return attempted ? LocalWrite::Uncertain : LocalWrite::Rejected;
 }
 
 void TextService::ClearTail() {
@@ -909,7 +1022,7 @@ void TextService::CheckTail() {
     const int removed = backspaces;
     ClearTail();
     if (!removed || removed >= static_cast<int>(word.size()) || GetTickCount64() > tailDeadline ||
-        !localEpoch || localFocus != GetFocus() || !AllowsLocalInput(owner.Get())) return;
+        !localEpoch || localFocus != LocalFocusWindow() || !AllowsLocalInput(owner.Get())) return;
     // The editor owns Backspace. Only accept an exact retained prefix of our
     // own live range, with a collapsed selection still at its end.
     bool verified = EditNow(owner.Get(), m_tfClientId, [&](TfEditCookie ec) -> HRESULT {
@@ -926,25 +1039,53 @@ void TextService::CheckTail() {
             word.compare(0, count, kept, count) != 0) return E_FAIL;
         return S_OK;
     }, TF_ES_READ);
-    if (verified && localEpoch && localFocus == GetFocus())
+    if (verified && localEpoch && localFocus == LocalFocusWindow())
         PipeBridge::LocalKey(localFocus, m_msgHwnd, localEpoch, localSeq, -2 - removed, false, {});
 }
 
-void TextService::ReleaseLocal() {
-    ClearTail();
-    if (localEpoch && m_msgHwnd)
-        PipeBridge::LocalKey(localFocus, m_msgHwnd, localEpoch, MonotonicTimestamp(), -1, false, {});
-    localEpoch = localSeq = 0;
-    if (composition) {
-        auto current = composition;
-        auto owner = localContext;
-        ending = true;
-        EditNow(owner.Get(), m_tfClientId, [&](TfEditCookie ec) { return current->EndComposition(ec); });
-        ending = false;
-        composition.Reset();
-        localContext.Reset();
+void TextService::WatchCommands(const std::string& id) {
+    if (signalId == id) return;
+    if (commandSignal) {
+        if (m_msgHwnd) KillTimer(m_msgHwnd, kCommandTimer);
+        CloseHandle(commandSignal);
+        commandSignal = nullptr;
+        signalId.clear();
     }
-    localFocus = nullptr;
+    if (!m_msgHwnd || id.size() != 32 || id.find_first_not_of("0123456789abcdef") != std::string::npos) return;
+    const auto name = L"Local\\TypeFlow.Cmd." + std::wstring(id.begin(), id.end());
+    commandSignal = OpenEventW(SYNCHRONIZE, FALSE, name.c_str());
+    if (!commandSignal) return;
+    // Only while composing in a host that rejected the tray's notification.
+    // The timer checks a local handle; no idle pipe traffic or worker thread.
+    if (SetTimer(m_msgHwnd, kCommandTimer, 40, nullptr)) signalId = id;
+    else { CloseHandle(commandSignal); commandSignal = nullptr; }
+}
+
+void TextService::TakeCommand() {
+    if (localBusy) { deferredCommand = true; return; }
+    if (!composition || !localContext || !localEpoch || !localFocus || localFocus != LocalFocusWindow()) return;
+    ComPtr<TextService> keepAlive = this;
+    const int action = PipeBridge::TakeCommand(localFocus, m_msgHwnd, localEpoch, localSeq);
+    if (action == -1) ResetState();
+    else if (action >= 0 && action < 9)
+        HandleLocalKey(localContext.Get(), kPickCandidate + action);
+}
+
+void TextService::ReleaseLocal() {
+    WatchCommands({});
+    // Invalidate before calling a host that can synchronously change focus.
+    const auto epoch = std::exchange(localEpoch, 0);
+    localSeq = 0;
+    const auto focus = std::exchange(localFocus, nullptr);
+    auto current = std::move(composition);
+    auto owner = std::move(localContext);
+    candidateUI.End();
+    ClearTail();
+    if (epoch && m_msgHwnd)
+        PipeBridge::LocalKey(focus, m_msgHwnd, epoch, MonotonicTimestamp(), -1, false, {});
+    if (current && !ending) {
+        EditNow(owner.Get(), m_tfClientId, [&](TfEditCookie ec) { return current->EndComposition(ec); });
+    }
 }
 
 STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie, ITfComposition* terminated) {
@@ -986,16 +1127,36 @@ bool TextService::AllowsLocalInput(ITfContext* context) {
 }
 
 bool TextService::HandleLocalKey(ITfContext* context, int key) {
+    if (localBusy) return true;
+    localBusy = true;
+    const bool handled = ProcessLocalKey(context, key);
+    localBusy = false;
+    if (std::exchange(deferredAction, false) && m_msgHwnd)
+        PostMessageW(m_msgHwnd, WM_TYPEFLOW_PAGE_ACTION, 0, 0);
+    if (std::exchange(deferredCommand, false) && m_msgHwnd)
+        PostMessageW(m_msgHwnd, WM_TYPEFLOW_TAKE_COMMAND, 0, 0);
+    return handled;
+}
+
+bool TextService::ProcessLocalKey(ITfContext* context, int key) {
     ComPtr<ITfContext> owner = context;
-    if (!owner || (localEpoch && (localFocus != GetFocus() || (localContext && context != localContext.Get()))))
+    const bool candidate = key >= kPickCandidate || key == 0xff1b;
+    if (!owner || (localEpoch && (localFocus != LocalFocusWindow() || (localContext && context != localContext.Get())))) {
         ResetState();
-    if (!owner || !GetFocus()) return false;
-    if (!AllowsLocalInput(context)) { ResetState(); return false; }
+        if (candidate) return false;
+    }
+    const auto focus = LocalFocusWindow();
+    const auto previousEpoch = localEpoch, previousSeq = localSeq;
+    if (!owner || !focus) return false;
+    if ((candidate && (!composition || InputDisabled(context) || !HasLocalFocus(context))) ||
+        !AllowsLocalInput(context)) { ResetState(); return false; }
     if (tailContext.Get() == context) CheckTail();
     else ClearTail();
     FinalizePendingCandidateSession(true);
-    localFocus = GetFocus();
+    if (focus != LocalFocusWindow() || previousEpoch != localEpoch || previousSeq != localSeq) return false;
+    localFocus = focus;
     if (!localEpoch) localEpoch = MonotonicTimestamp();
+    const auto epoch = localEpoch;
     RECT caret{};
     TryGetCaretRect(caret);
     if (!composition && (key == '.' || key == ':' || key == ',')) {
@@ -1014,19 +1175,45 @@ bool TextService::HandleLocalKey(ITfContext* context, int key) {
             return S_OK;
         }, TF_ES_READ);
     }
-    localSeq = MonotonicTimestamp();
+    if (candidate && (!composition || !HasLocalFocus(context))) { ResetState(); return false; }
+    if (epoch != localEpoch || focus != LocalFocusWindow() || previousSeq != localSeq) return false;
+    const auto seq = localSeq = MonotonicTimestamp();
     auto reply = PipeBridge::LocalKey(localFocus, m_msgHwnd, localEpoch, localSeq, key, afterDigit, caret);
-    bool partialCommit = !reply.commit.empty() && !reply.preedit.empty();
-    if (partialCommit && !WriteLocal(context, reply.commit, true)) { ResetState(); return false; }
-    if (!reply.handled || !WriteLocal(context, reply.preedit.empty() ? reply.commit : reply.preedit, reply.preedit.empty(), reply.watchTail)) {
+    if (epoch != localEpoch || seq != localSeq || focus != LocalFocusWindow()) return false;
+    if (!reply.handled) { localMode = {}; ResetState(); return false; }
+    if (key >= kHighlightCandidate) {
+        if (!reply.candidateUI || !reply.commit.empty() || reply.preedit != m_buffer ||
+            reply.selection != key - kHighlightCandidate) { ResetState(); return false; }
+    } else {
+        const auto write = WriteLocal(context, reply.commit, reply.preedit, reply.watchTail);
+        if (write != LocalWrite::Applied) {
+            ResetState();
+            return write == LocalWrite::Uncertain;
+        }
+    }
+    if (!HasLocalFocus(context) || epoch != localEpoch || seq != localSeq) {
         ResetState();
-        return partialCommit;
+        return true;
     }
     AdvanceRequestSequence();
     m_buffer = reply.preedit;
+    WatchCommands(composition ? reply.signal : std::string{});
     afterDigit = !reply.commit.empty() && reply.commit.back() >= L'0' && reply.commit.back() <= L'9';
     if (!reply.commit.empty())
         PipeBridge::LocalKey(localFocus, m_msgHwnd, localEpoch, localSeq, -2, false, {});
+    if (reply.candidateUI && !reply.preedit.empty() && composition && localContext.Get() == context) {
+        ComPtr<ITfUIElementMgr> manager;
+        ComPtr<ITfDocumentMgr> document;
+        if (SUCCEEDED(context->GetDocumentMgr(&document)) && document && m_pThreadMgr)
+            m_pThreadMgr->QueryInterface(IID_PPV_ARGS(&manager));
+        if (epoch != localEpoch || seq != localSeq || focus != LocalFocusWindow()) return true;
+        candidateUI.Update(manager.Get(), document.Get(), std::move(reply.candidates), reply.selection, !uiLess,
+            [focus = localFocus, service = m_msgHwnd, epoch = localEpoch, seq = localSeq](bool show) {
+                PipeBridge::LocalKey(focus, service, epoch, seq, show ? -10 : -11, false, {});
+            }, {m_msgHwnd, epoch, seq});
+    } else {
+        candidateUI.End();
+    }
     return true;
 }
 
@@ -1042,7 +1229,7 @@ void TextService::ObservePassthrough(WPARAM vk, LPARAM flags, bool testing) {
     observedFlags = flags;
     if (tailRange && !IsModifierKey(vk)) {
         if (vk == VK_BACK && !IsKeyDown(VK_CONTROL) && !IsKeyDown(VK_MENU) && !IsKeyDown(VK_SHIFT) &&
-            localFocus == GetFocus() && GetTickCount64() < tailDeadline) {
+            localFocus == LocalFocusWindow() && GetTickCount64() < tailDeadline) {
             ++backspaces;
             if (!SetTimer(m_msgHwnd, kTailTimer, 250, nullptr)) ClearTail();
         } else ClearTail();
@@ -1123,10 +1310,15 @@ void TextService::OnTriggerTransform(WPARAM actionCode, LPARAM triggerTimestamp)
     if (m_buffer.empty() || !PipeBridge::IsDaemonAlive()) {
         return;
     }
+    if (localBusy) return;
     if (composition) {
         if (actionCode == 3) return;
-        if (!WriteLocal(localContext.Get(), m_buffer, true)) { ResetState(); return; }
-        ReleaseLocal();
+        localBusy = true;
+        const bool applied = WriteLocal(localContext.Get(), m_buffer, {}) == LocalWrite::Applied;
+        if (applied) ReleaseLocal();
+        else ResetState();
+        deferredAction = localBusy = false;
+        if (!applied) return;
     }
     if (actionCode == 3) {
         if (m_buffer.size() < 6) return;
@@ -1350,26 +1542,13 @@ bool TextService::RequestReplaceTextAsync(
     if (!aiCaret) return false;
     const auto& expected = m_canUndo ? m_candidates[m_selectedIndex] : m_buffer;
     if (expected.size() != static_cast<size_t>(charsToReplace)) return false;
-    auto* session = new (std::nothrow) ReplaceTextEditSession(
+    ReplaceTextEditSession session(
         pic,
         aiCaret.Get(), expected,
         replacement,
         std::move(timingRequest)
     );
-    if (session == nullptr) {
-        return false;
-    }
-
-    HRESULT hrSession = E_FAIL;
-    const HRESULT hr = pic->RequestEditSession(
-        m_tfClientId,
-        session,
-        TF_ES_SYNC | TF_ES_READWRITE,
-        &hrSession
-    );
-    session->Release();
-
-    if (FAILED(hr) || hrSession != S_OK) return false;
+    if (!EditNow(pic, m_tfClientId, [&](TfEditCookie ec) { return session.DoEditSession(ec); })) return false;
     CaptureAiCaret();
     return true;
 }

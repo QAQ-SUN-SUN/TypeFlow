@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.20)
+project(TypeFlowCommandTest LANGUAGES CXX)
+set(tsf "${CMAKE_CURRENT_LIST_DIR}/../../../windows/tsf")
+add_executable(TypeFlowCommandTest main.cpp "${tsf}/PipeBridge.cpp")
+target_include_directories(TypeFlowCommandTest PRIVATE "${tsf}")
+target_compile_features(TypeFlowCommandTest PRIVATE cxx_std_20)
+target_compile_definitions(TypeFlowCommandTest PRIVATE TYPEFLOW_TEST_PIPE UNICODE _UNICODE NOMINMAX)
+target_compile_options(TypeFlowCommandTest PRIVATE /utf-8 /EHsc)

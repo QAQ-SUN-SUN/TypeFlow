@@ -810,7 +810,8 @@ class TypeFlowServerTests(unittest.TestCase):
                 "windows": {
                     "assets": {
                         "app_exe": {"sha256": "aaa111"},
-                        "tsf_package": {"sha256": "bbb222", "tsf_dll_sha256": "ccc333"},
+                        "tsf_package": {"sha256": "bbb222", "tsf_dll_sha256": "ccc333",
+                                        "tsf_x86_dll_sha256": "ddd444"},
                     }
                 },
                 "macos": {"sparkle_appcast_url": "https://example.com/appcast.xml"},
@@ -834,6 +835,7 @@ class TypeFlowServerTests(unittest.TestCase):
         self.assertEqual(win["download_url"], "https://example.com/TypeFlow.exe")
         self.assertEqual(win["sha256"], "aaa111")
         self.assertEqual(win["assets"]["tsf_package"]["tsf_dll_sha256"], "ccc333")
+        self.assertEqual(win["assets"]["tsf_package"]["tsf_x86_dll_sha256"], "ddd444")
 
         # Below min_supported_version => mandatory=True
         win_old = mgr.check_update("windows", current_version="0.1.0", arch="x64")
