@@ -1,4 +1,55 @@
+import CoreText
 import UIKit
+
+/// Computes a cached optical centering offset for full-width CJK punctuation glyphs
+/// (e.g. "。", "，", "、", "：", "（", "）", "“", "”", "【", "】") whose PingFang SC em-boxes
+/// push ink strongly off-center compared to native iOS keycap rendering.
+private enum OpticalGlyphCenterer {
+    private static var cache: [String: CGPoint] = [:]
+    private static let baselinePuncts: Set<String> = ["。", "，", "、"]
+    private static let topPuncts: Set<String> = ["“", "”", "‘", "’"]
+
+    static func offset(for text: String, font: UIFont) -> CGPoint {
+        guard text.count == 1, let scalar = text.unicodeScalars.first, scalar.value > 0x7F else {
+            return .zero
+        }
+        let key = "\(text)|\(Int(round(font.pointSize * 10)))"
+        if let cached = cache[key] { return cached }
+
+        let attr = NSAttributedString(string: text, attributes: [.font: font])
+        let line = CTLineCreateWithAttributedString(attr)
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        var leading: CGFloat = 0
+        let advance = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+        guard advance > 0, ink.width > 0.5, ink.height > 0.5 else {
+            cache[key] = .zero
+            return .zero
+        }
+
+        // Horizontal: shift glyph ink midpoint to the typographic midpoint
+        let dx = (advance * 0.5) - ink.midX
+
+        // Vertical (CoreText y points up from baseline; UIKit y points down):
+        // Typographic box center in CT coords is (ascent - descent) / 2.
+        let typoMidY = (ascent - descent) * 0.5
+        let fullDy = ink.midY - typoMidY
+        let dy: CGFloat
+        if baselinePuncts.contains(text) {
+            // Keep "。 , 、" slightly below dead-center like native Apple iOS keycaps, not slammed to bottom edge
+            dy = fullDy * 0.45
+        } else if topPuncts.contains(text) {
+            dy = fullDy * 0.45
+        } else {
+            dy = fullDy * 0.85
+        }
+
+        let result = CGPoint(x: dx, y: dy)
+        cache[key] = result
+        return result
+    }
+}
 
 // MARK: - Keyboard UI State
 
@@ -128,23 +179,35 @@ private final class CandidateChipCell: UICollectionViewCell {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    private var currentText: String = ""
+    private var currentIsPunctuation: Bool = false
+
     override func layoutSubviews() {
         super.layoutSubviews()
-        titleLabel.frame = contentView.bounds
+        var frame = contentView.bounds
+        if currentIsPunctuation, let font = titleLabel.font {
+            let off = OpticalGlyphCenterer.offset(for: currentText, font: font)
+            frame.origin.x += off.x
+            frame.origin.y += off.y
+        }
+        titleLabel.frame = frame
         divider.frame = CGRect(x: 0, y: (contentView.bounds.height - 16) / 2, width: 0.5, height: 16)
     }
 
     func configure(text: String, highlighted: Bool, showLeftDivider: Bool, isPunctuation: Bool, palette: NativePalette) {
+        currentText = text
+        currentIsPunctuation = isPunctuation
         titleLabel.text = text
         if isPunctuation {
-            titleLabel.font = .systemFont(ofSize: 16, weight: .regular)
-            titleLabel.textColor = palette.labelColor.withAlphaComponent(0.88)
+            titleLabel.font = .systemFont(ofSize: 17, weight: .regular)
+            titleLabel.textColor = palette.labelColor.withAlphaComponent(0.90)
         } else {
             titleLabel.font = .systemFont(ofSize: 17.5, weight: highlighted ? .medium : .regular)
             titleLabel.textColor = highlighted ? .systemBlue : palette.labelColor
         }
         divider.backgroundColor = palette.separator
         divider.isHidden = !showLeftDivider
+        setNeedsLayout()
     }
 }
 
@@ -440,15 +503,15 @@ private final class NativeKeyboardCanvasView: UIView {
         let isSymbolPage = page != .letters
 
         if showUpperRows {
-            let charFont: UIFont = .systemFont(ofSize: isSymbolPage ? 20.0 : ((isShifted || isCapsLocked) ? 22.0 : 23.0), weight: .regular)
+            let charFont: UIFont = .systemFont(ofSize: isSymbolPage ? 22.0 : ((isShifted || isCapsLocked) ? 22.0 : 23.0), weight: .regular)
             for ch in row1 { addTextCell(.character(ch), row: 0, text: ch, font: charFont, fill: palette.letterFill, textColor: palette.labelColor) }
             for ch in row2 { addTextCell(.character(ch), row: 1, text: ch, font: charFont, fill: palette.letterFill, textColor: palette.labelColor) }
 
             let shiftActive = (isShifted || isCapsLocked) && !isSymbolPage
             if page == .numbers {
-                addTextCell(.shift, row: 2, text: "#+=", font: .systemFont(ofSize: 15.5), fill: palette.modifierFill, textColor: palette.labelColor)
+                addTextCell(.shift, row: 2, text: "#+=", font: .systemFont(ofSize: 15.0, weight: .regular), fill: palette.modifierFill, textColor: palette.labelColor)
             } else if page == .symbols {
-                addTextCell(.shift, row: 2, text: "123", font: .systemFont(ofSize: 15.5), fill: palette.modifierFill, textColor: palette.labelColor)
+                addTextCell(.shift, row: 2, text: "123", font: .systemFont(ofSize: 15.0, weight: .regular), fill: palette.modifierFill, textColor: palette.labelColor)
             } else {
                 let symName = isCapsLocked ? "capslock.fill" : (isShifted ? "shift.fill" : "shift")
                 addIconCell(.shift, row: 2, symbolName: symName, pointSize: 18, fill: shiftActive ? .white : palette.modifierFill, tint: shiftActive ? .black : palette.labelColor)
@@ -485,7 +548,7 @@ private final class NativeKeyboardCanvasView: UIView {
 
     private func updateVisualsInPlace() {
         let isSymbolPage = page != .letters
-        let charFont: UIFont = .systemFont(ofSize: isSymbolPage ? 20.0 : ((isShifted || isCapsLocked) ? 22.0 : 23.0), weight: .regular)
+        let charFont: UIFont = .systemFont(ofSize: isSymbolPage ? 22.0 : ((isShifted || isCapsLocked) ? 22.0 : 23.0), weight: .regular)
         let row3Font: UIFont = .systemFont(ofSize: isSymbolPage ? 22.0 : ((isShifted || isCapsLocked) ? 22.0 : 23.0), weight: .regular)
 
         var r0 = 0
@@ -506,14 +569,13 @@ private final class NativeKeyboardCanvasView: UIView {
                 } else {
                     continue
                 }
+                let activeFont = (cells[i].row == 2) ? row3Font : charFont
                 cells[i].kind = .character(ch)
                 cells[i].label?.text = ch
-                cells[i].label?.font = (cells[i].row == 2) ? row3Font : charFont
+                cells[i].label?.font = activeFont
                 cells[i].label?.textColor = palette.labelColor
                 if let lbl = cells[i].label {
-                    var f = CGRect(origin: .zero, size: cells[i].frame.size)
-                    if page == .letters, ch.count == 1, ch >= "a" && ch <= "z" { f.origin.y = -1.5 }
-                    lbl.frame = f
+                    lbl.frame = labelFrame(for: cells[i].frame.size, text: ch, font: activeFont)
                 }
                 cells[i].cap.setColors(fill: isPressed ? palette.letterPressed : palette.letterFill, rim: palette.keyBottomRim)
 
@@ -622,10 +684,10 @@ private final class NativeKeyboardCanvasView: UIView {
                 }
             }
 
-            // Row 2
+            // Row 2 (Native iOS geometry: Shift/#+= and Backspace share identical width & edge alignment across all pages)
             let r2Y = topInset + (keyH + rowSpacing) * 2
             let sevenSpan = unitW * 7 + hGap * 6
-            let modGap: CGFloat = 12
+            let modGap: CGFloat = 14
             let modW = max(40, (w - sidePad * 2 - sevenSpan - modGap * 2) * 0.5)
 
             applyFrame(CGRect(x: sidePad, y: r2Y, width: modW, height: keyH), at: idx)
@@ -648,13 +710,22 @@ private final class NativeKeyboardCanvasView: UIView {
             idx += 1
         }
 
-        // Row 3 (Bottom Row)
+        // Row 3 (Bottom Row — proportional left/right symmetry matching native iOS so Spacebar stays dead-center)
         let r3Y = topInset + (keyH + rowSpacing) * 3
         let bGap: CGFloat = 6
-        let symW: CGFloat = 48
-        let langW: CGFloat = 40
-        let globeW: CGFloat = needsGlobeKey ? 40 : 0
-        let retW: CGFloat = 86
+        let retW = round(w * 0.238)
+        let symW: CGFloat
+        let langW: CGFloat
+        let globeW: CGFloat
+        if needsGlobeKey {
+            symW = round(w * 0.125)
+            langW = round(w * 0.095)
+            globeW = round(w * 0.095)
+        } else {
+            symW = round((retW - bGap) * 0.58)
+            langW = retW - bGap - symW
+            globeW = 0
+        }
 
         var x: CGFloat = sidePad
         applyFrame(CGRect(x: x, y: r3Y, width: symW, height: keyH), at: idx); idx += 1
@@ -675,16 +746,28 @@ private final class NativeKeyboardCanvasView: UIView {
         applyFrame(CGRect(x: x, y: r3Y, width: retW, height: keyH), at: idx)
     }
 
+    private func labelFrame(for size: CGSize, text: String, font: UIFont?) -> CGRect {
+        var f = CGRect(origin: .zero, size: size)
+        if page == .letters, text.count == 1, text >= "a" && text <= "z" {
+            f.origin.y = -1.5
+        } else if let font {
+            let off = OpticalGlyphCenterer.offset(for: text, font: font)
+            f.origin.x += off.x
+            f.origin.y += off.y
+        }
+        return f
+    }
+
     private func applyFrame(_ rect: CGRect, at index: Int) {
         guard cells.indices.contains(index) else { return }
         cells[index].frame = rect
         cells[index].cap.frame = rect
         if let lbl = cells[index].label {
-            var f = CGRect(origin: .zero, size: rect.size)
-            if case .character(let ch) = cells[index].kind, page == .letters, ch.count == 1, ch >= "a" && ch <= "z" {
-                f.origin.y = -1.5
+            if case .character(let ch) = cells[index].kind {
+                lbl.frame = labelFrame(for: rect.size, text: ch, font: lbl.font)
+            } else {
+                lbl.frame = CGRect(origin: .zero, size: rect.size)
             }
-            lbl.frame = f
         }
         if let iv = cells[index].imageView {
             iv.frame = CGRect(origin: .zero, size: rect.size)
@@ -1121,7 +1204,11 @@ private final class NativeKeyboardCanvasView: UIView {
         let cx = min(max(rect.midX - cw / 2, 2), bounds.width - cw - 2)
         let cy = rect.minY - ch - 4
         calloutContainer.frame = CGRect(x: cx, y: cy, width: cw, height: ch)
-        calloutLabel.frame = calloutContainer.bounds
+        var cf = calloutContainer.bounds
+        let off = OpticalGlyphCenterer.offset(for: text, font: calloutLabel.font)
+        cf.origin.x += off.x
+        cf.origin.y += off.y
+        calloutLabel.frame = cf
         calloutLabel.text = text
         calloutContainer.isHidden = false
         bringSubviewToFront(calloutContainer)
@@ -1405,6 +1492,249 @@ private final class NativeT9GridView: UIView, UITableViewDataSource, UITableView
     }
 }
 
+// MARK: - Pure-UIKit Cross-Device Clipboard Panel
+
+private final class ClipboardItemCell: UITableViewCell {
+    static let reuseID = "ClipboardItemCell"
+
+    private let cardView = UIView()
+    private let deviceBadge = UILabel()
+    private let timeLabel = UILabel()
+    private let previewLabel = UILabel()
+    private var palette = NativePalette(isDark: false)
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        backgroundColor = .clear
+        contentView.backgroundColor = .clear
+        selectionStyle = .none
+
+        cardView.layer.cornerRadius = 8
+        cardView.layer.cornerCurve = .continuous
+        contentView.addSubview(cardView)
+
+        deviceBadge.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        deviceBadge.textAlignment = .center
+        deviceBadge.layer.cornerRadius = 5
+        deviceBadge.layer.masksToBounds = true
+        cardView.addSubview(deviceBadge)
+
+        timeLabel.font = .systemFont(ofSize: 10.5, weight: .regular)
+        timeLabel.textAlignment = .right
+        cardView.addSubview(timeLabel)
+
+        previewLabel.font = .systemFont(ofSize: 13.5, weight: .regular)
+        previewLabel.numberOfLines = 2
+        previewLabel.lineBreakMode = .byTruncatingTail
+        cardView.addSubview(previewLabel)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(item: SyncedClipboardItem, palette: NativePalette) {
+        self.palette = palette
+        cardView.backgroundColor = palette.letterFill
+        deviceBadge.text = item.displayDeviceName
+        deviceBadge.textColor = .systemBlue
+        deviceBadge.backgroundColor = UIColor.systemBlue.withAlphaComponent(palette.isDark ? 0.22 : 0.12)
+        timeLabel.text = item.relativeTimeText
+        timeLabel.textColor = palette.secondaryLabel
+        previewLabel.text = item.displayPreview
+        previewLabel.textColor = palette.labelColor
+        setNeedsLayout()
+    }
+
+    override func setHighlighted(_ highlighted: Bool, animated: Bool) {
+        super.setHighlighted(highlighted, animated: animated)
+        cardView.backgroundColor = highlighted ? palette.letterPressed : palette.letterFill
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        cardView.frame = contentView.bounds.insetBy(dx: 8, dy: 3)
+        let cw = cardView.bounds.width
+        let ch = cardView.bounds.height
+        let padX: CGFloat = 8
+
+        let timeW: CGFloat = 64
+        timeLabel.frame = CGRect(x: cw - padX - timeW, y: 5, width: timeW, height: 15)
+
+        let badgeText = deviceBadge.text ?? ""
+        let badgeMeasured = ceil((badgeText as NSString).size(withAttributes: [.font: deviceBadge.font!]).width) + 10
+        let maxBadgeW = max(40, cw - padX * 2 - timeW - 6)
+        deviceBadge.frame = CGRect(x: padX, y: 5, width: min(badgeMeasured, maxBadgeW), height: 15)
+
+        previewLabel.frame = CGRect(x: padX, y: 22, width: max(20, cw - padX * 2), height: max(18, ch - 26))
+    }
+}
+
+private final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelegate {
+    var onSelectItem: ((SyncedClipboardItem) -> Void)?
+    var onPushLocal: (() -> Void)?
+    var onRefresh: (() -> Void)?
+    var onClose: (() -> Void)?
+
+    private let topBar = UIView()
+    private let titleLabel = UILabel()
+    private let pushBtn = UIButton(type: .system)
+    private let refreshBtn = UIButton(type: .system)
+    private let closeBtn = UIButton(type: .system)
+    private let divider = UIView()
+    private let statusLabel = UILabel()
+    private let tableView = UITableView(frame: .zero, style: .plain)
+
+    private var items: [SyncedClipboardItem] = []
+    private var statusText: String = ""
+    private var palette = NativePalette(isDark: false)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+
+        titleLabel.text = "跨端剪贴板"
+        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        topBar.addSubview(titleLabel)
+
+        pushBtn.setTitle("推送本机", for: .normal)
+        pushBtn.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        pushBtn.setTitleColor(.systemBlue, for: .normal)
+        pushBtn.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.16)
+        pushBtn.layer.cornerRadius = 11
+        pushBtn.addTarget(self, action: #selector(tapPush), for: .touchUpInside)
+        topBar.addSubview(pushBtn)
+
+        refreshBtn.setImage(
+            UIImage(systemName: "arrow.clockwise", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .medium)),
+            for: .normal
+        )
+        refreshBtn.layer.cornerRadius = 11
+        refreshBtn.addTarget(self, action: #selector(tapRefresh), for: .touchUpInside)
+        topBar.addSubview(refreshBtn)
+
+        closeBtn.setTitle("关闭", for: .normal)
+        closeBtn.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+        closeBtn.layer.cornerRadius = 11
+        closeBtn.addTarget(self, action: #selector(tapClose), for: .touchUpInside)
+        topBar.addSubview(closeBtn)
+
+        addSubview(topBar)
+        addSubview(divider)
+
+        statusLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
+        statusLabel.numberOfLines = 2
+        statusLabel.textAlignment = .center
+        addSubview(statusLabel)
+
+        tableView.backgroundColor = .clear
+        tableView.separatorStyle = .none
+        tableView.rowHeight = 64
+        tableView.delaysContentTouches = false
+        tableView.showsVerticalScrollIndicator = true
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.register(ClipboardItemCell.self, forCellReuseIdentifier: ClipboardItemCell.reuseID)
+        disableScrollEdgeEffects(tableView)
+        addSubview(tableView)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(items: [SyncedClipboardItem], statusText: String, palette: NativePalette) {
+        self.items = items
+        self.statusText = statusText
+        self.palette = palette
+
+        backgroundColor = palette.isDark
+            ? UIColor(white: 0.14, alpha: 0.96)
+            : UIColor(red: 0.82, green: 0.84, blue: 0.86, alpha: 0.96)
+        titleLabel.textColor = palette.labelColor
+        refreshBtn.tintColor = palette.secondaryLabel
+        refreshBtn.backgroundColor = palette.pillFill
+        closeBtn.setTitleColor(palette.secondaryLabel, for: .normal)
+        closeBtn.backgroundColor = palette.pillFill
+        divider.backgroundColor = palette.separator
+
+        let trimmedStatus = statusText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if items.isEmpty {
+            statusLabel.text = trimmedStatus.isEmpty ? "暂无跨端剪贴板内容" : trimmedStatus
+            statusLabel.isHidden = false
+            statusLabel.textColor = trimmedStatus.contains("需要") || trimmedStatus.contains("拦截") || trimmedStatus.contains("失败")
+                ? .systemOrange
+                : palette.secondaryLabel
+        } else if !trimmedStatus.isEmpty {
+            statusLabel.text = trimmedStatus
+            statusLabel.isHidden = false
+            if trimmedStatus.contains("已推送") || trimmedStatus.contains("已同步") {
+                statusLabel.textColor = .systemBlue
+            } else if trimmedStatus.contains("需要") || trimmedStatus.contains("拦截") || trimmedStatus.contains("失败") || trimmedStatus.contains("为空") {
+                statusLabel.textColor = .systemOrange
+            } else {
+                statusLabel.textColor = palette.secondaryLabel
+            }
+        } else {
+            statusLabel.text = nil
+            statusLabel.isHidden = true
+        }
+
+        tableView.isHidden = items.isEmpty
+        tableView.reloadData()
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 40 else { return }
+
+        let topH: CGFloat = 34
+        topBar.frame = CGRect(x: 0, y: 0, width: w, height: topH)
+        let btnH: CGFloat = 22
+        let btnY: CGFloat = (topH - btnH) / 2
+        let closeW: CGFloat = 42
+        let refreshW: CGFloat = 28
+        let pushW: CGFloat = 64
+
+        closeBtn.frame = CGRect(x: w - 8 - closeW, y: btnY, width: closeW, height: btnH)
+        refreshBtn.frame = CGRect(x: closeBtn.frame.minX - 6 - refreshW, y: btnY, width: refreshW, height: btnH)
+        pushBtn.frame = CGRect(x: refreshBtn.frame.minX - 6 - pushW, y: btnY, width: pushW, height: btnH)
+        titleLabel.frame = CGRect(x: 10, y: 0, width: max(40, pushBtn.frame.minX - 16), height: topH)
+
+        divider.frame = CGRect(x: 0, y: topH, width: w, height: 0.5)
+
+        let bodyY = topH + 1
+        let bodyH = max(0, h - bodyY)
+        if items.isEmpty {
+            statusLabel.frame = CGRect(x: 16, y: bodyY, width: w - 32, height: bodyH)
+            tableView.frame = CGRect(x: 0, y: bodyY, width: w, height: bodyH)
+        } else if !statusLabel.isHidden {
+            let statusH: CGFloat = 20
+            statusLabel.frame = CGRect(x: 10, y: bodyY + 2, width: w - 20, height: statusH)
+            tableView.frame = CGRect(x: 0, y: bodyY + statusH + 2, width: w, height: max(0, bodyH - statusH - 2))
+        } else {
+            tableView.frame = CGRect(x: 0, y: bodyY + 2, width: w, height: max(0, bodyH - 2))
+        }
+    }
+
+    @objc private func tapPush() { onPushLocal?() }
+    @objc private func tapRefresh() { onRefresh?() }
+    @objc private func tapClose() { onClose?() }
+
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        items.count
+    }
+
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = tableView.dequeueReusableCell(withIdentifier: ClipboardItemCell.reuseID, for: indexPath) as! ClipboardItemCell
+        cell.configure(item: items[indexPath.row], palette: palette)
+        return cell
+    }
+
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        guard items.indices.contains(indexPath.row) else { return }
+        onSelectItem?(items[indexPath.row])
+    }
+}
+
 // MARK: - Complete Pure-UIKit 120Hz Keyboard Root View
 
 final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
@@ -1426,6 +1756,11 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
     var onSpaceStartTrackpad: (() -> Void)?
     var onReturnTap: (() -> Void)?
     var onTriggerAction: ((TransformAction) -> Void)?
+    var onToggleClipboard: (() -> Void)?
+    var onSelectClipboardItem: ((SyncedClipboardItem) -> Void)?
+    var onPushLocalClipboard: (() -> Void)?
+    var onRefreshClipboard: (() -> Void)?
+    var onCloseClipboard: (() -> Void)?
     var onTogglePreview: (() -> Void)?
     var onToggleLayout: (() -> Void)?
     var onCycleScheme: (() -> Void)?
@@ -1490,6 +1825,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
     private let convertBtn = UIButton(type: .system)
     private let polishBtn = UIButton(type: .system)
     private let translateBtn = UIButton(type: .system)
+    private let clipboardBtn = UIButton(type: .system)
     private let previewBtn = UIButton(type: .system)
     private let layoutBtn = UIButton(type: .system)
     private let schemeBtn = UIButton(type: .system)
@@ -1514,6 +1850,12 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
     private let expandedPanel = UIView()
     private let expandedGridCollection: UICollectionView
     private var isCandidatesExpanded = false
+
+    // Pure-UIKit cross-device clipboard overlay (same frame as expandedPanel)
+    private let clipboardPanel = ClipboardPanelView()
+    private var isClipboardVisible = false
+    private var clipboardItems: [SyncedClipboardItem] = []
+    private var clipboardStatus = ""
 
     private let statusBanner = UIView()
     private let statusSpinner = UIActivityIndicatorView(style: .medium)
@@ -1571,6 +1913,11 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         let spacer = UIView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
+        clipboardBtn.addTarget(self, action: #selector(tapClipboard), for: .touchUpInside)
+        clipboardBtn.layer.cornerRadius = 11
+        clipboardBtn.translatesAutoresizingMaskIntoConstraints = false
+        clipboardBtn.widthAnchor.constraint(equalToConstant: 24).isActive = true
+
         previewBtn.addTarget(self, action: #selector(tapPreview), for: .touchUpInside)
         previewBtn.layer.cornerRadius = 11
         previewBtn.translatesAutoresizingMaskIntoConstraints = false
@@ -1604,7 +1951,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         importBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         importBtn.addTarget(self, action: #selector(tapImport), for: .touchUpInside)
 
-        for v in [convertBtn, polishBtn, translateBtn, spacer, previewBtn, layoutBtn, schemeBtn, modelBtn, importBtn] {
+        for v in [convertBtn, polishBtn, translateBtn, spacer, clipboardBtn, previewBtn, layoutBtn, schemeBtn, modelBtn, importBtn] {
             idleToolsRow.addArrangedSubview(v)
         }
         headerContainer.addSubview(idleToolsRow)
@@ -1710,6 +2057,14 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         disableScrollEdgeEffects(expandedGridCollection)
         expandedPanel.addSubview(expandedGridCollection)
         addSubview(expandedPanel)
+
+        // Cross-device clipboard panel overlay (covers keyboard when toggled open)
+        clipboardPanel.isHidden = true
+        clipboardPanel.onSelectItem = { [weak self] item in self?.onSelectClipboardItem?(item) }
+        clipboardPanel.onPushLocal = { [weak self] in self?.onPushLocalClipboard?() }
+        clipboardPanel.onRefresh = { [weak self] in self?.onRefreshClipboard?() }
+        clipboardPanel.onClose = { [weak self] in self?.onCloseClipboard?() }
+        addSubview(clipboardPanel)
     }
 
     private func configurePillButton(_ btn: UIButton, title: String, tint: UIColor, action: Selector) {
@@ -1726,6 +2081,8 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
     func updateComposingDisplayImmediately(_ rawText: String) {
         hasActiveComposing = !rawText.isEmpty
         if !rawText.isEmpty {
+            isClipboardVisible = false
+            clipboardPanel.isHidden = true
             idleToolsRow.isHidden = true
             aiReadyMetaRow.isHidden = true
             statusBanner.isHidden = true
@@ -1754,7 +2111,10 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         returnKeyProminent: Bool,
         t9Syllables: [String],
         selectedT9Syllable: String?,
-        nextWordPredictions: [String]
+        nextWordPredictions: [String],
+        clipboardPanelVisible: Bool = false,
+        clipboardItems: [SyncedClipboardItem] = [],
+        clipboardStatus: String = ""
     ) {
         self.barState = barState
         self.keyboardPage = keyboardPage
@@ -1774,6 +2134,9 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         self.t9Syllables = t9Syllables
         self.selectedT9Syllable = selectedT9Syllable
         self.nextWordPredictions = nextWordPredictions
+        self.isClipboardVisible = clipboardPanelVisible
+        self.clipboardItems = clipboardItems
+        self.clipboardStatus = clipboardStatus
 
         refreshAppearanceAndData()
     }
@@ -1789,6 +2152,11 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         let p = palette
 
         // Header toolbar styling
+        let clipName = isClipboardVisible ? "doc.on.clipboard.fill" : "doc.on.clipboard"
+        clipboardBtn.setImage(UIImage(systemName: clipName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 11)), for: .normal)
+        clipboardBtn.tintColor = isClipboardVisible ? .systemBlue : p.secondaryLabel
+        clipboardBtn.backgroundColor = isClipboardVisible ? UIColor.systemBlue.withAlphaComponent(0.16) : p.pillFill
+
         let boltName = previewEnabled ? "bolt.fill" : "bolt"
         previewBtn.setImage(UIImage(systemName: boltName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 11)), for: .normal)
         previewBtn.tintColor = previewEnabled ? .systemBlue : p.secondaryLabel
@@ -1913,10 +2281,16 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
             ? UIColor(white: 0.14, alpha: 0.96)
             : UIColor(red: 0.82, green: 0.84, blue: 0.86, alpha: 0.96)
 
+        let showClipboard = isClipboardVisible && !isCandidatesExpanded
+        clipboardPanel.isHidden = !showClipboard
+        if showClipboard {
+            clipboardPanel.update(items: clipboardItems, statusText: clipboardStatus, palette: p)
+        }
+
         // Update unified 4-row keyboard canvas & T9 overlay
         let showT9 = layoutMode == .t9 && isChineseMode && keyboardPage == .letters
-        t9Grid.isHidden = !showT9 || isCandidatesExpanded
-        keyboardCanvas.isHidden = isCandidatesExpanded
+        t9Grid.isHidden = !showT9 || isCandidatesExpanded || showClipboard
+        keyboardCanvas.isHidden = isCandidatesExpanded || showClipboard
 
         if showT9 {
             t9Grid.update(
@@ -2007,7 +2381,12 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         aiTitleLabel.frame = CGRect(x: 4, y: 0, width: 100, height: 20)
 
         let expandW: CGFloat = expandBtn.isHidden ? 0 : 34
-        candidateCollection.frame = CGRect(x: 0, y: 22, width: hw - expandW, height: 32)
+        let newCandW = hw - expandW
+        let candWidthChanged = abs(candidateCollection.frame.width - newCandW) > 0.5
+        candidateCollection.frame = CGRect(x: 0, y: 22, width: newCandW, height: 32)
+        if candWidthChanged {
+            candidateCollection.collectionViewLayout.invalidateLayout()
+        }
         expandDivider.frame = CGRect(x: hw - expandW, y: 28, width: 0.5, height: 20)
         expandBtn.frame = CGRect(x: hw - expandW, y: 22, width: expandW, height: 32)
 
@@ -2026,6 +2405,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         t9Grid.frame = CGRect(x: 0, y: canvasTop + 8, width: w, height: gridH)
         expandedPanel.frame = lowerFrame
         expandedGridCollection.frame = expandedPanel.bounds
+        clipboardPanel.frame = lowerFrame
     }
 
     // MARK: - Actions
@@ -2043,6 +2423,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
     @objc private func tapConvert() { keyboardCanvas.flushPendingTouches(); onTriggerAction?(.convert) }
     @objc private func tapPolish() { keyboardCanvas.flushPendingTouches(); onTriggerAction?(.polish) }
     @objc private func tapTranslate() { keyboardCanvas.flushPendingTouches(); onTriggerAction?(.translate) }
+    @objc private func tapClipboard() { keyboardCanvas.flushPendingTouches(); onToggleClipboard?() }
     @objc private func tapPreview() { onTogglePreview?() }
     @objc private func tapLayout() { onToggleLayout?() }
     @objc private func tapScheme() { onCycleScheme?() }
@@ -2132,8 +2513,12 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
                 text = preds[indexPath.item]
                 minW = 42; pad = 22; font = .systemFont(ofSize: 17.5, weight: .regular)
             } else {
+                if preds.isEmpty && !puncts.isEmpty && collectionView.bounds.width > 120 {
+                    let equalW = floor(collectionView.bounds.width / CGFloat(puncts.count))
+                    return CGSize(width: max(36, equalW), height: 32)
+                }
                 text = puncts[indexPath.item - preds.count]
-                minW = 38; pad = 16; font = .systemFont(ofSize: 16)
+                minW = 40; pad = 16; font = .systemFont(ofSize: 17)
             }
         case .localCandidates(let list):
             text = list[indexPath.item].text

@@ -68,6 +68,7 @@ public partial class App : System.Windows.Application
 
         TsfIpcServer.Shared.ShowComposing += view => RunOnUi(() => _hud?.ShowComposing(view));
         LearningSyncManager.Shared.Start();
+        ClipboardSyncManager.Shared.Start();
         RimeEngine.Shared.Changed += TsfIpcServer.Shared.UpdateLocalMode;
         TsfIpcServer.Shared.ConfigureLocal();
         SetupTrayIcon();
@@ -398,6 +399,7 @@ public partial class App : System.Windows.Application
     protected override void OnExit(ExitEventArgs e)
     {
         LearningSyncManager.Shared.Stop();
+        ClipboardSyncManager.Shared.Stop();
         _updateChecks?.Cancel();
         if (_pendingUpdate is { } pending)
         {

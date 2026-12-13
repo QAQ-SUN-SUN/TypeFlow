@@ -120,7 +120,7 @@ typeflow_user:
   enable_sentence: false
   enable_completion: true
   enable_user_dict: false
-  initial_quality: 2.0
+  initial_quality: 5.0
 
 shortcodes:
   dictionary: typeflow_shortcodes

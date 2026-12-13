@@ -153,6 +153,7 @@ public final class TypeFlowInputController: IMKInputController {
             }
             InputModeStatusBar.shared.show(isAsciiMode: activeAsciiMode)
             HostSyncClient.shared.startBackgroundSyncLoop()
+            ClipboardSyncClient.shared.start()
         }
     }
 

@@ -61,6 +61,9 @@ final class KeyboardViewController: UIInputViewController {
     private var returnKeyTitle = "换行"
     private var returnKeyProminent = false
     private var cachedIsPrivateField = false
+    private var isClipboardPanelOpen = false
+    private var clipboardStatusHint = ""
+    private var clipboardTask: Task<Void, Never>?
 
     private var privateField: Bool { cachedIsPrivateField }
 
@@ -120,19 +123,29 @@ final class KeyboardViewController: UIInputViewController {
         syncConfigFromStore()
         refreshPrivateFieldCache()
         LocalLearningStore.shared.reloadIfChanged()
-        if ConfigStore.shared.config.enableHaptics {
+        let cfg = ConfigStore.shared.config
+        let hasHost = !cfg.hostURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if cfg.enableHaptics {
             lightFeedback.prepare()
             mediumFeedback.prepare()
         }
         updateReturnKeyMetadata()
-        if ConfigStore.shared.config.enablePausePreview && hasFullAccess && !privateField && !previewEnabled {
+        if cfg.enablePausePreview && hasFullAccess && !privateField && !previewEnabled {
             previewDocument = textDocumentProxy.documentIdentifier
             previewEnabled = true
         }
-        if hasFullAccess && ConfigStore.shared.config.enableAutoLexiconSync {
-            let cfg = ConfigStore.shared.config
+        if hasFullAccess && hasHost && (cfg.enableAutoLexiconSync || !ConfigStore.shared.isUsingAppGroup) {
             Task { @MainActor in
                 await LearningSyncManager.shared.syncNow(config: cfg, silent: true)
+            }
+        }
+        ClipboardSyncManager.shared.refreshScopeIfNeeded(config: cfg)
+        if hasFullAccess && cfg.enableClipboardSync && hasHost {
+            Task { @MainActor [weak self] in
+                await ClipboardSyncManager.shared.syncNow(config: cfg, silent: true, client: "ios-keyboard")
+                if let self, self.isClipboardPanelOpen {
+                    self.render()
+                }
             }
         }
         render()
@@ -161,6 +174,9 @@ final class KeyboardViewController: UIInputViewController {
         stopPreview()
         autoPauseTask?.cancel()
         autoPauseTask = nil
+        clipboardTask?.cancel()
+        clipboardTask = nil
+        isClipboardPanelOpen = false
         cancelActiveAI()
         if !composingRaw.isEmpty {
             commitRawComposing()
@@ -284,6 +300,21 @@ final class KeyboardViewController: UIInputViewController {
             self?.hapticMedium()
             self?.triggerTransform(action: action)
         }
+        rootView.onToggleClipboard = { [weak self] in
+            self?.toggleClipboardPanel()
+        }
+        rootView.onSelectClipboardItem = { [weak self] item in
+            self?.insertClipboardItem(item)
+        }
+        rootView.onPushLocalClipboard = { [weak self] in
+            self?.pushLocalClipboard()
+        }
+        rootView.onRefreshClipboard = { [weak self] in
+            self?.refreshClipboard(force: true, silent: false)
+        }
+        rootView.onCloseClipboard = { [weak self] in
+            self?.closeClipboardPanel()
+        }
         rootView.onTogglePreview = { [weak self] in
             self?.playKeySound(.modifier)
             self?.togglePreview()
@@ -405,7 +436,10 @@ final class KeyboardViewController: UIInputViewController {
             returnKeyProminent: returnKeyProminent,
             t9Syllables: t9Syllables,
             selectedT9Syllable: selectedT9Syllable,
-            nextWordPredictions: nextWordPredictions
+            nextWordPredictions: nextWordPredictions,
+            clipboardPanelVisible: isClipboardPanelOpen,
+            clipboardItems: ClipboardSyncManager.shared.items,
+            clipboardStatus: clipboardStatusHint
         )
     }
 
@@ -512,6 +546,116 @@ final class KeyboardViewController: UIInputViewController {
         } else {
             barState = .error(message: "剪贴板不是有效的 TypeFlow 配置 JSON")
             render()
+        }
+    }
+
+    // MARK: - Cross-Device Clipboard Panel
+
+    private func toggleClipboardPanel() {
+        playKeySound(.modifier)
+        hapticLight()
+        if isClipboardPanelOpen {
+            isClipboardPanelOpen = false
+            clipboardStatusHint = ""
+            render()
+            return
+        }
+        let cfg = ConfigStore.shared.config
+        ClipboardSyncManager.shared.refreshScopeIfNeeded(config: cfg)
+        isClipboardPanelOpen = true
+        if !hasFullAccess {
+            clipboardStatusHint = "需要完全访问"
+            render()
+            return
+        }
+        let hasHost = !cfg.hostURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !hasHost {
+            clipboardStatusHint = "请先配置主机地址"
+            render()
+            return
+        }
+        if !cfg.enableClipboardSync {
+            clipboardStatusHint = "跨端剪贴板同步已关闭"
+            render()
+            return
+        }
+        clipboardStatusHint = ClipboardSyncManager.shared.items.isEmpty ? "正在同步…" : ""
+        render()
+        refreshClipboard(force: false, silent: true)
+    }
+
+    private func closeClipboardPanel() {
+        guard isClipboardPanelOpen else { return }
+        playKeySound(.modifier)
+        isClipboardPanelOpen = false
+        clipboardStatusHint = ""
+        render()
+    }
+
+    private func insertClipboardItem(_ item: SyncedClipboardItem) {
+        playKeySound(.letter)
+        hapticLight()
+        finalizeActiveAIFeedbackIfNeeded()
+        if !composingRaw.isEmpty { commitBestOrRawBeforePunctuation() }
+        clearInlineDocumentCandidates()
+        isClipboardPanelOpen = false
+        clipboardStatusHint = ""
+        textDocumentProxy.insertText(item.text)
+        render()
+        didEditText()
+    }
+
+    private func pushLocalClipboard() {
+        playKeySound(.modifier)
+        hapticLight()
+        guard hasFullAccess else {
+            clipboardStatusHint = "需要完全访问"
+            render()
+            return
+        }
+        guard let raw = UIPasteboard.general.string,
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            clipboardStatusHint = "本机剪贴板为空"
+            render()
+            return
+        }
+        let cfg = ConfigStore.shared.config
+        clipboardStatusHint = "正在推送…"
+        render()
+        clipboardTask?.cancel()
+        clipboardTask = Task { @MainActor [weak self] in
+            let res = await ClipboardSyncManager.shared.pushText(raw, config: cfg, client: "ios-keyboard")
+            guard !Task.isCancelled, let self else { return }
+            self.clipboardStatusHint = res.message
+            self.render()
+        }
+    }
+
+    private func refreshClipboard(force: Bool, silent: Bool) {
+        if !silent {
+            playKeySound(.modifier)
+            hapticLight()
+        }
+        guard hasFullAccess else {
+            clipboardStatusHint = "需要完全访问"
+            render()
+            return
+        }
+        let cfg = ConfigStore.shared.config
+        if !silent {
+            clipboardStatusHint = "正在刷新…"
+            render()
+        }
+        clipboardTask?.cancel()
+        clipboardTask = Task { @MainActor [weak self] in
+            await ClipboardSyncManager.shared.syncNow(config: cfg, force: force, silent: silent, client: "ios-keyboard")
+            guard !Task.isCancelled, let self else { return }
+            if ClipboardSyncManager.shared.items.isEmpty {
+                self.clipboardStatusHint = ClipboardSyncManager.shared.lastStatus
+            } else {
+                self.clipboardStatusHint = silent ? "" : ClipboardSyncManager.shared.lastStatus
+            }
+            self.render()
         }
     }
 
@@ -1137,6 +1281,7 @@ final class KeyboardViewController: UIInputViewController {
 
     @MainActor
     private func triggerTransform(action: TransformAction) {
+        isClipboardPanelOpen = false
         finalizeActiveAIFeedbackIfNeeded()
         autoPauseTask?.cancel()
         autoPauseTask = nil

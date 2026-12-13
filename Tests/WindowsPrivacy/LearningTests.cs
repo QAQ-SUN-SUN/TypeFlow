@@ -153,16 +153,22 @@ internal static class LearningTests
         Check(ranker.Rank(["次", "词"], "ci", "")[0] == 1, "Omitted preference lost");
         ranker = new LocalCandidateReranker(path);
         var snapshot = JsonSerializer.SerializeToElement(new { version = 6,
-            unigram_boost = new { ci = new object[][] { ["词", 3.0] } },
-            context_bigrams = new Dictionary<string, object[][]> { ["新"] = [["词", 2.0]] } });
+            unigram_boost = new { ci = new object[][] { ["词", 3.0] }, xi = new object[][] { ["习", 1.5], ["弱", 0.5] } },
+            context_bigrams = new Dictionary<string, object[][]> { ["新"] = [["词", 2.0]], ["学"] = [["习", 1.0]] } });
         ranker.ApplyBundle(snapshot);
-        Check(ranker.Rank(["次", "此", "词"], "ci", "")[0] == 0 &&
-            ranker.Rank(["次", "此", "词"], "", "新")[0] == 0, "Snapshot double counted");
+        Check(ranker.Rank(["洗", "习"], "xi", "")[0] == 1 &&
+            ranker.Rank(["洗", "系", "习"], "xi", "")[0] == 2 &&
+            ranker.Rank(["若", "弱"], "xi", "")[0] == 0 &&
+            ranker.Rank(["洗", "习"], "", "学")[0] == 1, "Gradient rerank boost curve");
+        string[] uniCandidates = ["次", "此", "刺", "赐", "瓷", "辞", "词"];
+        string[] biCandidates = ["次", "此", "刺", "词"];
+        Check(ranker.Rank(uniCandidates, "ci", "")[0] == 0 &&
+            ranker.Rank(biCandidates, "", "新")[0] == 0, "Snapshot double counted");
         ranker.Record("ci", "词", 2, "新");
         ranker.Record("ci", "词", 2, "新", "offline");
         ranker.ApplyBundle(snapshot);
         ranker.ApplyBundle(JsonSerializer.SerializeToElement(new { version = 4 }));
-        Check(ranker.Version == 6 && ranker.Rank(["次", "此", "词"], "ci", "")[0] == 2 &&
-              ranker.Rank(["次", "此", "词"], "", "新")[0] == 2, "Local and offline weights were discarded");
+        Check(ranker.Version == 6 && ranker.Rank(uniCandidates, "ci", "")[0] == 6 &&
+              ranker.Rank(biCandidates, "", "新")[0] == 3, "Local and offline weights were discarded");
     }
 }

@@ -174,6 +174,7 @@ private struct HostSettings: View {
                 }.frame(height: min(177, CGFloat(store.config.cachedHostProfiles.count * 53 + 42)))
             }
         }
+        ClipboardSyncSettings(store: store)
         UpdateSettings()
         if !store.config.useHostServer {
             SettingsCard("模型与接口 · 本机直连") {
@@ -228,6 +229,78 @@ private struct HostSettings: View {
                 status = "已同步 \(store.config.cachedHostProfiles.count) 个可用模型"
             } catch { status = "已保存。\(error.localizedDescription)" }
         }
+    }
+}
+
+private struct ClipboardSyncSettings: View {
+    @ObservedObject var store: ConfigStore
+    @ObservedObject private var clipboard = ClipboardSyncClient.shared
+
+    var body: some View {
+        SettingsCard("跨端剪贴板同步") {
+            Toggle("启用跨端剪贴板同步（自动过滤密码、验证码与敏感词）", isOn: $store.config.enableClipboardSync)
+            if !store.config.useHostServer {
+                Text("请先开启「走自建主机中转服务」以在多台设备间同步剪贴板。")
+                    .font(.caption).foregroundStyle(DesktopStyle.muted)
+            } else if store.config.enableClipboardSync {
+                HStack(spacing: 8) {
+                    Button(clipboard.isSyncing ? "同步中…" : "刷新") {
+                        Task { await clipboard.syncNow(force: true) }
+                    }.disabled(clipboard.isSyncing)
+                    Button("立即推送") {
+                        Task { await clipboard.pushCurrentClipboard() }
+                    }.disabled(clipboard.isSyncing)
+                    Button("清空云端") {
+                        Task { await clipboard.clearAll() }
+                    }.disabled(clipboard.isSyncing || clipboard.items.isEmpty)
+                    Spacer()
+                    Text(clipboard.lastStatus)
+                        .font(.caption).foregroundStyle(DesktopStyle.muted).lineLimit(2)
+                }
+                if clipboard.items.isEmpty {
+                    Text("暂无云端剪贴板记录。复制普通文本后将自动加密过滤并同步。")
+                        .font(.caption).foregroundStyle(DesktopStyle.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 6) {
+                            ForEach(clipboard.items) { item in
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.singleLineSummary)
+                                            .font(.system(size: 13))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        Text(metaLine(for: item))
+                                            .font(.caption)
+                                            .foregroundStyle(DesktopStyle.muted)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 8)
+                                    Button("复制") {
+                                        clipboard.copyItemToLocal(item)
+                                    }
+                                    Button("删除") {
+                                        Task { await clipboard.deleteItem(item.id) }
+                                    }
+                                }
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .background(Color(rgb: 0xFAFBFE), in: RoundedRectangle(cornerRadius: 7))
+                                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(DesktopStyle.line))
+                            }
+                        }
+                    }.frame(height: min(190, CGFloat(clipboard.items.count * 52)))
+                }
+            }
+        }
+    }
+
+    private func metaLine(for item: SyncedClipboardItem) -> String {
+        let source = item.device_name.isEmpty ? "未知设备" : item.device_name
+        guard item.ts > 0 else { return source }
+        let date = Date(timeIntervalSince1970: TimeInterval(item.ts))
+        let timeText = DateFormatter.localizedString(from: date, dateStyle: .none, timeStyle: .short)
+        return "\(source) · \(timeText)"
     }
 }
 

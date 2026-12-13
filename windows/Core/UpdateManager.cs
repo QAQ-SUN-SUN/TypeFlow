@@ -111,7 +111,7 @@ public sealed class UpdateManager
                 return (plusIdx > 0 ? info[..plusIdx] : info).TrimStart('v', 'V');
             }
             var v = asm.GetName().Version;
-            return v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "0.9.0";
+            return v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "0.9.1";
         }
     }
 

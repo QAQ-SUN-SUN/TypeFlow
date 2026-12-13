@@ -610,10 +610,15 @@ class ServerState:
         self.data_dir: Path = self.config_path.parent
         self.memory: Optional[user_memory.UserMemoryStore] = None
         self.lexicon: Optional[lexicon_sync.LexiconSyncStore] = None
+        self.clipboard: Optional[lexicon_sync.ClipboardSyncStore] = None
         self.learning: Optional[learning_engine.ContinuousLearningStore] = None
         self.logger: Optional[transform_log.TransformLogger] = None
         self.reload()
         self.lexicon = lexicon_sync.LexiconSyncStore(data_dir=self.data_dir)
+        self.clipboard = lexicon_sync.ClipboardSyncStore(
+            data_dir=self.data_dir,
+            config_getter=lambda: self.config,
+        )
         self.learning = learning_engine.ContinuousLearningStore(
             data_dir=self.data_dir,
             config_getter=lambda: self.config,
@@ -709,6 +714,8 @@ class ServerState:
             self.memory.update_data_dir(self.data_dir)
         if self.lexicon is not None:
             self.lexicon.update_data_dir(self.data_dir)
+        if self.clipboard is not None:
+            self.clipboard.update_data_dir(self.data_dir)
         if self.learning is not None:
             self.learning.update_data_dir(self.data_dir)
         if self.logger is not None:
@@ -943,6 +950,21 @@ def make_handler(
                 self._send_json(200, bundle)
                 return
 
+            if path == "/v1/clipboard":
+                if state.clipboard is None:
+                    self._send_json(500, {"error": "跨端剪贴板同步未初始化"})
+                    return
+                raw_since = (query.get("since") or ["0"])[0]
+                raw_limit = (query.get("limit") or ["20"])[0]
+                try:
+                    since = int(raw_since)
+                    limit = int(raw_limit)
+                except ValueError:
+                    self._send_json(400, {"error": "since 与 limit 必须为整数"})
+                    return
+                self._send_json(200, state.clipboard.list_items(since=since, limit=limit))
+                return
+
             if path == "/v1/updates/check":
                 platform = (query.get("platform") or ["server"])[0]
                 current_version = (query.get("current_version") or [""])[0]
@@ -1065,6 +1087,28 @@ def make_handler(
                 self._send_json(200, {"ok": True, "blocked": text})
                 return
 
+            if path == "/v1/clipboard":
+                if state.clipboard is None:
+                    self._send_json(500, {"error": "跨端剪贴板同步未初始化"})
+                    return
+                self._send_json(200, state.clipboard.clear_all())
+                return
+
+            if path.startswith("/v1/clipboard/"):
+                if state.clipboard is None:
+                    self._send_json(500, {"error": "跨端剪贴板同步未初始化"})
+                    return
+                item_id = urllib.parse.unquote(path[len("/v1/clipboard/"):]).strip()
+                if not item_id:
+                    self._send_json(400, {"error": "缺少剪贴板记录 id"})
+                    return
+                res = state.clipboard.delete_item(item_id)
+                if res is None:
+                    self._send_json(404, {"error": f"未找到剪贴板记录: {item_id}"})
+                    return
+                self._send_json(200, res)
+                return
+
             self._send_json(404, {"error": f"未知路径: {path}"})
 
         def do_POST(self) -> None:
@@ -1121,6 +1165,24 @@ def make_handler(
 
             if path == "/v1/learning/events":
                 self._handle_learning_events_post(req_json)
+                return
+
+            if path == "/v1/clipboard":
+                if state.clipboard is None:
+                    self._send_json(500, {"error": "跨端剪贴板同步未初始化"})
+                    return
+                raw_device = req_json.get("device_id") or self.headers.get("X-TypeFlow-Client", "")
+                raw_name = req_json.get("device_name") or raw_device
+                try:
+                    res = state.clipboard.push_text(
+                        text=req_json.get("text", ""),
+                        device_id=str(raw_device or ""),
+                        device_name=str(raw_name or ""),
+                    )
+                except ValueError as e:
+                    self._send_json(400, {"error": str(e)})
+                    return
+                self._send_json(200, res)
                 return
 
             if path == "/v1/learning/unblock":

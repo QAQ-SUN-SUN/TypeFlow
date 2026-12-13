@@ -86,6 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Task { @MainActor in
             HostSyncClient.shared.startBackgroundSyncLoop()
+            ClipboardSyncClient.shared.start()
             DesktopUpdater.shared.configure()
         }
     }

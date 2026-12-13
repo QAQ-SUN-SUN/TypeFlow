@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using TypeFlow.Core;
 
 namespace TypeFlow.UI;
@@ -26,6 +27,8 @@ public partial class PreferencesWindow : Window
         LoadFromStore();
         LearningSyncManager.Shared.EntriesChanged += RefreshTerms;
         ShowCachedTerms();
+        ClipboardSyncManager.Shared.ItemsChanged += RefreshClipboard;
+        ShowClipboardItems();
     }
 
     protected override void OnClosed(EventArgs e)
@@ -35,6 +38,7 @@ public partial class PreferencesWindow : Window
         _playRequest?.Cancel();
         RimeEngine.Shared.Changed -= RefreshRime;
         LearningSyncManager.Shared.EntriesChanged -= RefreshTerms;
+        ClipboardSyncManager.Shared.ItemsChanged -= RefreshClipboard;
         base.OnClosed(e);
     }
 
@@ -126,6 +130,7 @@ public partial class PreferencesWindow : Window
 
             int autoPauseMs = Math.Clamp(cfg.AutoPauseDelayMs, 250, 1500);
             SyncEnabled.IsChecked = cfg.EnableAutoLexiconSync;
+            ClipboardSyncCheck.IsChecked = cfg.EnableClipboardSync;
             LocalRime.IsChecked = cfg.EnableLocalRime;
             string scheme = PinyinSchemes.Normalize(cfg.PinyinScheme);
             PinyinSchemeComboBox.SelectedValue = scheme;
@@ -285,6 +290,7 @@ public partial class PreferencesWindow : Window
             cfg.EnableCapsLockTrigger = capsEnabled;
             cfg.EnableCapsLockDoubleTapAction = CapsLockDoubleTapCheck.IsChecked == true;
             cfg.EnableAutoLexiconSync = SyncEnabled.IsChecked == true;
+            cfg.EnableClipboardSync = ClipboardSyncCheck.IsChecked == true;
             cfg.EnableLocalRime = LocalRime.IsChecked == true;
             cfg.PinyinScheme = scheme;
             cfg.StrictPinyin = strict;
@@ -315,6 +321,114 @@ public partial class PreferencesWindow : Window
     }
 
     private void RefreshTerms() => Dispatcher.InvokeAsync(ShowCachedTerms);
+
+    private void RefreshClipboard() => Dispatcher.InvokeAsync(ShowClipboardItems);
+
+    private void ShowClipboardItems()
+    {
+        var selectedId = (ClipboardList.SelectedItem as SyncedClipboardItem)?.Id;
+        var items = ClipboardSyncManager.Shared.Items.ToList();
+        ClipboardList.ItemsSource = items;
+        if (!string.IsNullOrEmpty(selectedId))
+        {
+            var match = items.FirstOrDefault(i => i.Id == selectedId);
+            if (match != null) ClipboardList.SelectedItem = match;
+        }
+        ClipboardStatusText.Text = ClipboardSyncManager.Shared.LastStatus;
+    }
+
+    private void SetClipboardButtonsEnabled(bool enabled)
+    {
+        ClipboardActionsPanel.IsEnabled = enabled;
+        ClipboardList.IsEnabled = enabled;
+    }
+
+    private async void ClipboardSyncNowBtn_Click(object sender, RoutedEventArgs e)
+    {
+        SetClipboardButtonsEnabled(false);
+        ClipboardStatusText.Text = "正在同步云端剪贴板…";
+        try
+        {
+            await ClipboardSyncManager.Shared.SyncNowAsync(force: true);
+        }
+        finally
+        {
+            SetClipboardButtonsEnabled(true);
+            ShowClipboardItems();
+        }
+    }
+
+    private async void ClipboardPushBtn_Click(object sender, RoutedEventArgs e)
+    {
+        SetClipboardButtonsEnabled(false);
+        ClipboardStatusText.Text = "正在推送本机剪贴板…";
+        try
+        {
+            await ClipboardSyncManager.Shared.PushCurrentClipboardAsync();
+        }
+        finally
+        {
+            SetClipboardButtonsEnabled(true);
+            ShowClipboardItems();
+        }
+    }
+
+    private void ClipboardCopyBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (ClipboardList.SelectedItem is SyncedClipboardItem item)
+        {
+            ClipboardSyncManager.Shared.CopyToLocalClipboard(item.Text);
+            ClipboardStatusText.Text = ClipboardSyncManager.Shared.LastStatus;
+        }
+    }
+
+    private void ClipboardList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (ClipboardList.SelectedItem is SyncedClipboardItem item)
+        {
+            ClipboardSyncManager.Shared.CopyToLocalClipboard(item.Text);
+            ClipboardStatusText.Text = ClipboardSyncManager.Shared.LastStatus;
+        }
+    }
+
+    private async void ClipboardDeleteBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (ClipboardList.SelectedItem is not SyncedClipboardItem item) return;
+        SetClipboardButtonsEnabled(false);
+        ClipboardStatusText.Text = "正在删除选中记录…";
+        try
+        {
+            await ClipboardSyncManager.Shared.DeleteItemAsync(item.Id);
+        }
+        finally
+        {
+            SetClipboardButtonsEnabled(true);
+            ShowClipboardItems();
+        }
+    }
+
+    private async void ClipboardClearBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var answer = System.Windows.MessageBox.Show(
+            "确定要清空云端所有已同步的剪贴板记录吗？",
+            "清空云端剪贴板",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question,
+            MessageBoxResult.No);
+        if (answer != MessageBoxResult.Yes) return;
+
+        SetClipboardButtonsEnabled(false);
+        ClipboardStatusText.Text = "正在清空云端剪贴板…";
+        try
+        {
+            await ClipboardSyncManager.Shared.ClearAllAsync();
+        }
+        finally
+        {
+            SetClipboardButtonsEnabled(true);
+            ShowClipboardItems();
+        }
+    }
 
     private void ShowCachedTerms()
     {

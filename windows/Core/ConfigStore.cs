@@ -144,6 +144,7 @@ public sealed class TypeFlowConfig
     internal (string, string, bool, bool, bool, string, string) LearningSettings =>
         (HostUrl, AccessToken, EnableLearning, EnableLearningUpload, EnableAiFeedback, NoLearningApps, NoLearningTerms);
     public bool EnableAutoLexiconSync { get; set; }
+    public bool EnableClipboardSync { get; set; } = true;
     public bool DisableAutoTriggerInDevApps { get; set; } = true;
     public bool EnableAutoAsciiForDevApps { get; set; } = true;
     public string DevProcesses { get; set; } = TypeFlow.Native.WindowsAppCategory.DefaultDevProcesses;
@@ -192,6 +193,7 @@ public sealed class TypeFlowConfig
         FuzzyRL = false,
         FuzzyIangUang = false,
         EnableEmojiSuggestions = true,
+        EnableClipboardSync = true,
         EnableAutoPauseTrigger = false,
         AutoPauseDelayMs = 500,
         EnableAutoBoundaryTrigger = false,
@@ -242,6 +244,7 @@ public sealed class TypeFlowConfig
         NoLearningTerms = NoLearningTerms,
         LearningRevision = LearningRevision,
         EnableAutoLexiconSync = EnableAutoLexiconSync,
+        EnableClipboardSync = EnableClipboardSync,
         DisableAutoTriggerInDevApps = DisableAutoTriggerInDevApps,
         EnableAutoAsciiForDevApps = EnableAutoAsciiForDevApps,
         DevProcesses = DevProcesses,

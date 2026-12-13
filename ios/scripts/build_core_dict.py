@@ -485,13 +485,100 @@ def parse_rime_dict(path: Path) -> list[tuple[str, str, int]]:
     return entries
 
 
+# High-frequency everyday spoken Chinese phrases boosted above news/encyclopedia outliers
+# so abbreviated initials (e.g. nh->你好, zd->知道, ws->我是, wzmzd->我怎么知道) rank #1.
+CONVERSATIONAL_BOOST: list[tuple[str, str, int]] = [
+    ("你好", "ni hao", 960000),
+    ("知道", "zhi dao", 960000),
+    ("真的", "zhen de", 950000),
+    ("怎么", "zen me", 960000),
+    ("这么", "zhe me", 940000),
+    ("什么", "shen me", 960000),
+    ("我是", "wo shi", 960000),
+    ("晚上", "wan shang", 950000),
+    ("网上", "wang shang", 930000),
+    ("我们", "wo men", 960000),
+    ("你们", "ni men", 950000),
+    ("他们", "ta men", 950000),
+    ("中国", "zhong guo", 960000),
+    ("这个", "zhe ge", 955000),
+    ("那个", "na ge", 950000),
+    ("今天", "jin tian", 960000),
+    ("明天", "ming tian", 960000),
+    ("昨天", "zuo tian", 955000),
+    ("现在", "xian zai", 960000),
+    ("已经", "yi jing", 960000),
+    ("可以", "ke yi", 960000),
+    ("没有", "mei you", 960000),
+    ("不是", "bu shi", 960000),
+    ("不要", "bu yao", 955000),
+    ("好的", "hao de", 960000),
+    ("谢谢", "xie xie", 960000),
+    ("再见", "zai jian", 950000),
+    ("拜拜", "bai bai", 950000),
+    ("哈哈", "ha ha", 955000),
+    ("喜欢", "xi huan", 960000),
+    ("觉得", "jue de", 960000),
+    ("应该", "ying gai", 955000),
+    ("可能", "ke neng", 955000),
+    ("一定", "yi ding", 950000),
+    ("就是", "jiu shi", 960000),
+    ("其实", "qi shi", 955000),
+    ("但是", "dan shi", 955000),
+    ("因为", "yin wei", 955000),
+    ("所以", "suo yi", 955000),
+    ("如果", "ru guo", 955000),
+    ("还是", "hai shi", 955000),
+    ("然后", "ran hou", 955000),
+    ("一起", "yi qi", 955000),
+    ("一下", "yi xia", 955000),
+    ("非常", "fei chang", 955000),
+    ("特别", "te bie", 950000),
+    ("有点", "you dian", 950000),
+    ("马上", "ma shang", 950000),
+    ("刚才", "gang cai", 950000),
+    ("吃饭", "chi fan", 950000),
+    ("睡觉", "shui jiao", 950000),
+    ("回家", "hui jia", 950000),
+    ("开心", "kai xin", 950000),
+    ("无语", "wu yu", 945000),
+    ("厉害", "li hai", 950000),
+    ("不错", "bu cuo", 950000),
+    ("早安", "zao an", 945000),
+    ("晚安", "wan an", 950000),
+    ("加油", "jia you", 950000),
+    ("听见", "ting jian", 940000),
+    ("为什么", "wei shen me", 960000),
+    ("不知道", "bu zhi dao", 960000),
+    ("我怎么", "wo zen me", 955000),
+    ("我知道", "wo zhi dao", 955000),
+    ("怎么办", "zen me ban", 955000),
+    ("怎么样", "zen me yang", 955000),
+    ("没问题", "mei wen ti", 955000),
+    ("没关系", "mei guan xi", 955000),
+    ("对不起", "dui bu qi", 955000),
+    ("等一下", "deng yi xia", 950000),
+    ("在干嘛", "zai gan ma", 945000),
+    ("干嘛呢", "gan ma ne", 945000),
+    ("太好了", "tai hao le", 945000),
+    ("差不多", "cha bu duo", 945000),
+    ("不好意思", "bu hao yi si", 960000),
+    ("我不知道", "wo bu zhi dao", 960000),
+    ("什么时候", "shen me shi hou", 960000),
+    ("没有问题", "mei you wen ti", 945000),
+    ("我怎么知道", "wo zen me zhi dao", 960000),
+    ("你什么时候", "ni shen me shi hou", 950000),
+    ("不好意思啊", "bu hao yi si a", 945000),
+]
+
+
 def build_core_dict(
     char_dict: Path,
     base_dict: Path,
     ext_dict: Path | None,
     output: Path,
-    max_words: int = 55000,
-    max_per_pinyin: int = 24,
+    max_words: int = 75000,
+    max_per_pinyin: int = 30,
 ) -> tuple[int, int]:
     # 1. Keep all standard single characters from 8105 (grouped by syllable)
     grouped: dict[str, dict[str, int]] = defaultdict(dict)
@@ -503,7 +590,7 @@ def build_core_dict(
         if weight > prev:
             grouped[pinyin][term] = weight
 
-    # 2. Pick top frequent 2..4-char words from base.dict.yaml + ext.dict.yaml
+    # 2. Pick top frequent 2..5-char words from base.dict.yaml + ext.dict.yaml
     multi: list[tuple[str, str, int]] = []
     source_dicts = [base_dict]
     if ext_dict is not None and ext_dict.exists():
@@ -511,7 +598,7 @@ def build_core_dict(
 
     for src in source_dicts:
         for term, pinyin, weight in parse_rime_dict(src):
-            if 2 <= len(term) <= 4 and weight > 0 and len(pinyin.split(" ")) == len(term):
+            if 2 <= len(term) <= 5 and weight > 0 and len(pinyin.split(" ")) == len(term):
                 multi.append((term, pinyin, weight))
 
     multi.sort(key=lambda item: (-item[2], len(item[0]), item[1], item[0]))
@@ -531,11 +618,23 @@ def build_core_dict(
         bucket[term] = max(bucket.get(term, 0), weight)
         added_words += 1
 
-    # 3. Emit sorted lines: single syllables first, then multi-syllable words
+    # 2.5 Apply everyday spoken Chinese boost so daily chat phrases outrank legacy news outliers
+    for term, pinyin, boost_weight in CONVERSATIONAL_BOOST:
+        bucket = grouped[pinyin]
+        bucket[term] = max(bucket.get(term, 0), boost_weight + 25_000_000)
+
+    # 3. Emit single syllables first (by highest char weight), then multi-syllable words
+    #    sorted by highest word frequency descending so iOS initials/T9/continuation indexes
+    #    always prioritize the most common conversational phrases (e.g. 怎么/知道/你好/我怎么).
     output.parent.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
     total_terms = 0
-    for pinyin in sorted(grouped.keys(), key=lambda p: (p.count(" "), p)):
+    single_keys = [p for p in grouped.keys() if " " not in p]
+    multi_keys = [p for p in grouped.keys() if " " in p]
+    single_keys.sort(key=lambda p: (-max(grouped[p].values(), default=0), p))
+    multi_keys.sort(key=lambda p: (-max(grouped[p].values(), default=0), p.count(" "), p))
+
+    for pinyin in single_keys + multi_keys:
         items = sorted(grouped[pinyin].items(), key=lambda kv: (-kv[1], kv[0]))
         limit = 120 if " " not in pinyin else max_per_pinyin
         words = [term for term, _ in items[:limit]]
@@ -751,7 +850,7 @@ def main() -> int:
         type=Path,
         default=repo / "ios/Shared/Resources/pinyin_core.tsv",
     )
-    parser.add_argument("--max-words", type=int, default=55000)
+    parser.add_argument("--max-words", type=int, default=75000)
     parser.add_argument(
         "--en-dict",
         type=Path,
