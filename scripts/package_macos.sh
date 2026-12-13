@@ -17,7 +17,8 @@ done
 app=build/TypeFlow.app
 lipo -create build/TypeFlow-arm64 build/TypeFlow-x86_64 -output "$app/Contents/MacOS/TypeFlow"
 for binary in "$app/Contents/MacOS/TypeFlow" "$app/Contents/Frameworks/librime.1.dylib"; do
-  lipo "$binary" -verify_arch arm64 x86_64
+  lipo "$binary" -verify_arch arm64
+  lipo "$binary" -verify_arch x86_64
 done
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${tag#v}" "$app/Contents/Info.plist"
 ice=build/vendor/rime-ice

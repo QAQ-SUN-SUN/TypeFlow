@@ -71,20 +71,22 @@ public final class LocalCandidateReranker {
     ) {
         var parsedU: [String: [String: Double]] = [:]
         for (code, entries) in rawUnigrams {
+            let cleanCode = Self.compactCode(code)
+            guard !cleanCode.isEmpty else { continue }
             var map: [String: Double] = [:]
             for pair in entries where pair.count >= 2 {
-                if let text = pair[0] as? String, let score = pair[1] as? Double {
+                if let text = pair[0] as? String, let score = Self.parseScore(pair[1]) {
                     map[text] = score
                 }
             }
-            if !map.isEmpty { parsedU[code] = map }
+            if !map.isEmpty { parsedU[cleanCode] = map }
         }
 
         var parsedB: [String: [String: Double]] = [:]
         for (prev, entries) in rawBigrams {
             var map: [String: Double] = [:]
             for pair in entries where pair.count >= 2 {
-                if let next = pair[0] as? String, let score = pair[1] as? Double {
+                if let next = pair[0] as? String, let score = Self.parseScore(pair[1]) {
                     map[next] = score
                 }
             }
@@ -167,6 +169,13 @@ public final class LocalCandidateReranker {
 
     private static var cutoff: Int { Int(Date().timeIntervalSince1970) - tombstoneLifetime }
 
+    private static func parseScore(_ raw: Any) -> Double? {
+        guard let num = raw as? NSNumber else { return nil }
+        if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+        let value = num.doubleValue
+        return value.isFinite ? value : nil
+    }
+
     private static func compactCode(_ code: String) -> String {
         code.lowercased().filter { $0 >= "a" && $0 <= "z" }
     }
@@ -230,9 +239,9 @@ public final class LocalCandidateReranker {
             let base = Double(candidates.count - idx)
             let uBoost = (uMap?[item.text] ?? 0.0)
             let bBoost = (bMap?[item.text] ?? 0.0)
-            // Require meaningful learned signal before overtaking base Rime rank
-            let effectiveU = uBoost >= 2.0 ? min(6.0, uBoost * 0.45) : 0.0
-            let effectiveB = bBoost >= 1.5 ? min(6.0, bBoost * 0.55) : 0.0
+            // Stronger gradient boost curve so synced habits from other devices reliably take effect on page 1
+            let effectiveU: Double = uBoost >= 1.2 ? min(12.0, uBoost * 1.45 + 0.8) : (uBoost >= 0.4 ? uBoost * 0.8 : 0.0)
+            let effectiveB: Double = bBoost >= 0.8 ? min(8.0, bBoost * 1.2) : 0.0
             let scene = sceneBoost?(item.text) ?? 0
             return (idx, item, base + effectiveU + effectiveB + scene + (initials && item.text.count == cleanCode.count ? 2.5 : 0))
         }

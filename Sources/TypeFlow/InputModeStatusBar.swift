@@ -12,6 +12,7 @@ public final class InputModeStatusBar {
     private var hideTask: Task<Void, Never>?
     private var currentIsAscii: Bool = false
     private var configObservation: AnyCancellable?
+    private var clipboardObservation: AnyCancellable?
 
     public var onToggleMode: (() -> Void)?
     public var onOpenPreferences: (() -> Void)?
@@ -20,6 +21,13 @@ public final class InputModeStatusBar {
 
     private init() {
         configObservation = ConfigStore.shared.$config
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, let item = self.statusItem else { return }
+                self.rebuildMenu(for: item, isAsciiMode: self.currentIsAscii)
+            }
+        clipboardObservation = ClipboardSyncClient.shared.$items
             .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
@@ -94,7 +102,10 @@ public final class InputModeStatusBar {
         redeployItem.target = self
         menu.addItem(redeployItem)
 
-        if ConfigStore.shared.config.useHostServer { menu.addItem(HostProfileMenu.shared.item()) }
+        if ConfigStore.shared.config.useHostServer {
+            menu.addItem(ClipboardStatusMenu.shared.item())
+            menu.addItem(HostProfileMenu.shared.item())
+        }
         item.menu = menu
     }
 
@@ -186,5 +197,72 @@ final class HostProfileMenu: NSObject {
 
     @objc private func selectProfile(_ sender: NSMenuItem) {
         if let id = sender.representedObject as? String { ConfigStore.shared.config.hostProfileID = id }
+    }
+}
+
+@MainActor
+final class ClipboardStatusMenu: NSObject {
+    static let shared = ClipboardStatusMenu()
+
+    func item() -> NSMenuItem {
+        let root = NSMenuItem(title: "跨端剪贴板", action: nil, keyEquivalent: "")
+        let menu = NSMenu(title: "跨端剪贴板")
+        let enabled = ConfigStore.shared.config.enableClipboardSync
+        let recent = Array(ClipboardSyncClient.shared.items.prefix(5))
+
+        if !enabled {
+            let off = NSMenuItem(title: "同步已暂停（可在设置中开启）", action: nil, keyEquivalent: "")
+            off.isEnabled = false
+            menu.addItem(off)
+        } else if recent.isEmpty {
+            let empty = NSMenuItem(title: "暂无云端剪贴板记录", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+        } else {
+            for entry in recent {
+                let entryItem = NSMenuItem(
+                    title: entry.truncatedSummary(limit: 28),
+                    action: #selector(copyEntry(_:)),
+                    keyEquivalent: ""
+                )
+                entryItem.target = self
+                entryItem.representedObject = entry
+                if !entry.device_name.isEmpty {
+                    entryItem.toolTip = "\(entry.device_name)：\(entry.singleLineSummary)"
+                }
+                menu.addItem(entryItem)
+            }
+        }
+
+        menu.addItem(.separator())
+
+        let syncNow = NSMenuItem(title: "立即同步", action: #selector(syncClipboard(_:)), keyEquivalent: "")
+        syncNow.target = self
+        menu.addItem(syncNow)
+
+        let clearAll = NSMenuItem(title: "清空云端剪贴板", action: #selector(clearClipboard(_:)), keyEquivalent: "")
+        clearAll.target = self
+        clearAll.isEnabled = !ClipboardSyncClient.shared.items.isEmpty
+        menu.addItem(clearAll)
+
+        root.submenu = menu
+        return root
+    }
+
+    @objc private func copyEntry(_ sender: NSMenuItem) {
+        guard let entry = sender.representedObject as? SyncedClipboardItem else { return }
+        ClipboardSyncClient.shared.copyItemToLocal(entry)
+    }
+
+    @objc private func syncClipboard(_ sender: Any?) {
+        Task { @MainActor in
+            await ClipboardSyncClient.shared.syncNow(force: true)
+        }
+    }
+
+    @objc private func clearClipboard(_ sender: Any?) {
+        Task { @MainActor in
+            await ClipboardSyncClient.shared.clearAll()
+        }
     }
 }

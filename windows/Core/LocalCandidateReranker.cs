@@ -147,8 +147,9 @@ internal sealed class LocalCandidateReranker
                 double b = scores.GetValueOrDefault(("context_bigrams", previous, words[i]));
                 double scene = hints == null || IsDeleted("unigram_boost", code, words[i])
                     ? 0 : hints.Boost(category, code, words[i]);
-                return words.Count - i + scene + (u >= 2 ? Math.Min(6, .45 * u) : 0) +
-                    (b >= 1.5 ? Math.Min(6, .55 * b) : 0) + (initials && Length(words[i]) == code.Length ? 2.5 : 0);
+                double uBoost = u >= 1.2 ? Math.Min(12.0, u * 1.45 + 0.8) : (u >= 0.4 ? u * 0.8 : 0.0);
+                double bBoost = b >= 0.8 ? Math.Min(8.0, b * 1.2) : 0.0;
+                return words.Count - i + scene + uBoost + bBoost + (initials && Length(words[i]) == code.Length ? 2.5 : 0);
             }).ToArray();
         }
     }

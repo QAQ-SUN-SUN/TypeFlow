@@ -158,6 +158,7 @@ public struct TypeFlowConfig: Codable, Equatable {
     public var enableAutoPauseTrigger: Bool
     public var autoPauseDelayMs: Double
     public var enableAutoLexiconSync: Bool
+    public var enableClipboardSync: Bool
     public var enableLocalLearning: Bool
     public var enableLearningUpload: Bool
     public var enableAIFeedback: Bool
@@ -256,7 +257,8 @@ public struct TypeFlowConfig: Codable, Equatable {
             enablePausePreview: false,
             enableAutoPauseTrigger: false,
             autoPauseDelayMs: 700,
-            enableAutoLexiconSync: false,
+            enableAutoLexiconSync: true,
+            enableClipboardSync: true,
             enableLocalLearning: true,
             enableLearningUpload: false,
             enableAIFeedback: false,
@@ -291,7 +293,8 @@ public struct TypeFlowConfig: Codable, Equatable {
         enablePausePreview: Bool = false,
         enableAutoPauseTrigger: Bool = false,
         autoPauseDelayMs: Double = 700,
-        enableAutoLexiconSync: Bool = false,
+        enableAutoLexiconSync: Bool = true,
+        enableClipboardSync: Bool = true,
         enableLocalLearning: Bool = true,
         enableLearningUpload: Bool = false,
         enableAIFeedback: Bool = false,
@@ -324,6 +327,7 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.enableAutoPauseTrigger = enableAutoPauseTrigger
         self.autoPauseDelayMs = autoPauseDelayMs
         self.enableAutoLexiconSync = enableAutoLexiconSync
+        self.enableClipboardSync = enableClipboardSync
         self.enableLocalLearning = enableLocalLearning
         self.enableLearningUpload = enableLearningUpload
         self.enableAIFeedback = enableAIFeedback
@@ -337,7 +341,7 @@ public struct TypeFlowConfig: Codable, Equatable {
         case enableProgrammerPunctuation, enableHaptics, enableKeyClicks, enableEmojiSuggestions, enableLocalPinyin, keyboardLayout, pinyinScheme, enableFuzzyPinyin
         case fuzzyZhChSh, fuzzyNasal, fuzzyLN, fuzzyFH, fuzzyRL, fuzzyIangUang
         case enablePausePreview, enableAutoPauseTrigger, autoPauseDelayMs
-        case enableAutoLexiconSync, enableLocalLearning, enableLearningUpload, enableAIFeedback
+        case enableAutoLexiconSync, enableClipboardSync, enableLocalLearning, enableLearningUpload, enableAIFeedback
         case excludedLearningTerms, protectedTerms
     }
 
@@ -370,6 +374,7 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.enableAutoPauseTrigger = try c.decodeIfPresent(Bool.self, forKey: .enableAutoPauseTrigger) ?? def.enableAutoPauseTrigger
         self.autoPauseDelayMs = try c.decodeIfPresent(Double.self, forKey: .autoPauseDelayMs) ?? def.autoPauseDelayMs
         self.enableAutoLexiconSync = try c.decodeIfPresent(Bool.self, forKey: .enableAutoLexiconSync) ?? def.enableAutoLexiconSync
+        self.enableClipboardSync = try c.decodeIfPresent(Bool.self, forKey: .enableClipboardSync) ?? true
         self.enableLocalLearning = try c.decodeIfPresent(Bool.self, forKey: .enableLocalLearning) ?? def.enableLocalLearning
         self.enableLearningUpload = try c.decodeIfPresent(Bool.self, forKey: .enableLearningUpload) ?? def.enableLearningUpload
         self.enableAIFeedback = try c.decodeIfPresent(Bool.self, forKey: .enableAIFeedback) ?? def.enableAIFeedback

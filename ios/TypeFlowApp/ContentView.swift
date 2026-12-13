@@ -36,9 +36,12 @@ struct ContentView: View {
 
 private struct HostSettingsView: View {
     @ObservedObject var store: ConfigStore
+    @ObservedObject private var clipboardSync = ClipboardSyncManager.shared
     @State private var syncStatus = ""
     @State private var isSyncing = false
     @State private var copiedTip = false
+    @State private var clipboardToast = ""
+    @State private var clipboardBusy = false
 
     @State private var checkingUpdate = false
     @State private var updateResult: TypeFlowUpdateCheckResult?
@@ -99,6 +102,112 @@ private struct HostSettingsView: View {
                             )
                         }
                     }
+                }
+
+                Section {
+                    Toggle("跨端剪贴板同步", isOn: $store.config.enableClipboardSync)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            pushLocalClipboard()
+                        } label: {
+                            Label("推送本机剪贴板", systemImage: "square.and.arrow.up")
+                                .font(.footnote.weight(.medium))
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(clipboardBusy || clipboardSync.isSyncing)
+
+                        Spacer()
+
+                        Button {
+                            refreshClipboard()
+                        } label: {
+                            Label("刷新", systemImage: "arrow.clockwise")
+                                .font(.footnote.weight(.medium))
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(clipboardBusy || clipboardSync.isSyncing)
+
+                        Button(role: .destructive) {
+                            clearCloudClipboard()
+                        } label: {
+                            Label("清空云端", systemImage: "trash")
+                                .font(.footnote.weight(.medium))
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(clipboardBusy || clipboardSync.isSyncing)
+                    }
+
+                    HStack {
+                        Text(clipboardSync.lastStatus)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if clipboardBusy || clipboardSync.isSyncing {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                    }
+
+                    if clipboardSync.items.isEmpty {
+                        Text("暂无跨端剪贴板内容，可推送本机剪贴板或点「刷新」拉取。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(clipboardSync.items) { item in
+                            HStack(alignment: .top, spacing: 8) {
+                                Button {
+                                    UIPasteboard.general.string = item.text
+                                    showClipboardToast("已复制到本机剪贴板")
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 6) {
+                                            Text(item.displayDeviceName)
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.blue.opacity(0.14))
+                                                .foregroundStyle(.blue)
+                                                .clipShape(Capsule())
+                                            if !item.relativeTimeText.isEmpty {
+                                                Text(item.relativeTimeText)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                        }
+                                        Text(item.displayPreview)
+                                            .font(.subheadline)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button(role: .destructive) {
+                                    deleteClipboardItem(item.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.footnote)
+                                }
+                                .buttonStyle(.borderless)
+                                .padding(.top, 2)
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    deleteClipboardItem(item.id)
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("跨端剪贴板")
+                } footer: {
+                    Text("轻点条目可复制到本机剪贴板；上传前自动经过本地隐私脱敏网关拦截密码、验证码与密钥。")
                 }
 
                 Section {
@@ -184,6 +293,32 @@ private struct HostSettingsView: View {
                 }
             }
             .navigationTitle("TypeFlow")
+            .onAppear {
+                clipboardSync.refreshScopeIfNeeded(config: store.config)
+                if store.config.enableClipboardSync,
+                   !store.config.hostURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let cfg = store.config
+                    Task {
+                        await clipboardSync.syncNow(config: cfg, silent: true, client: "ios-app")
+                    }
+                }
+            }
+            .onChange(of: store.config.learningScope) { _ in
+                clipboardSync.refreshScopeIfNeeded(config: store.config)
+            }
+            .overlay(alignment: .bottom) {
+                if !clipboardToast.isEmpty {
+                    Text(clipboardToast)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.78))
+                        .clipShape(Capsule())
+                        .padding(.bottom, 14)
+                        .transition(.opacity)
+                }
+            }
         }
     }
 
@@ -264,6 +399,66 @@ private struct HostSettingsView: View {
                     updateMessage = "检查更新失败：\(error.localizedDescription)"
                     checkingUpdate = false
                 }
+            }
+        }
+    }
+
+    private func showClipboardToast(_ message: String) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            clipboardToast = message
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            if clipboardToast == message {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    clipboardToast = ""
+                }
+            }
+        }
+    }
+
+    private func pushLocalClipboard() {
+        guard let raw = UIPasteboard.general.string,
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            showClipboardToast("本机剪贴板为空")
+            return
+        }
+        clipboardBusy = true
+        let cfg = store.config
+        Task {
+            let res = await clipboardSync.pushText(raw, config: cfg, client: "ios-app")
+            await MainActor.run {
+                clipboardBusy = false
+                showClipboardToast(res.message)
+            }
+        }
+    }
+
+    private func refreshClipboard() {
+        clipboardBusy = true
+        let cfg = store.config
+        Task {
+            await clipboardSync.syncNow(config: cfg, force: true, silent: false, client: "ios-app")
+            await MainActor.run {
+                clipboardBusy = false
+            }
+        }
+    }
+
+    private func deleteClipboardItem(_ id: String) {
+        let cfg = store.config
+        Task {
+            await clipboardSync.deleteItem(id: id, config: cfg, client: "ios-app")
+        }
+    }
+
+    private func clearCloudClipboard() {
+        clipboardBusy = true
+        let cfg = store.config
+        Task {
+            await clipboardSync.clearAll(config: cfg, client: "ios-app")
+            await MainActor.run {
+                clipboardBusy = false
+                showClipboardToast("已清空云端剪贴板")
             }
         }
     }

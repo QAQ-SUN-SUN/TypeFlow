@@ -39,8 +39,12 @@ public final class LocalPinyinEngine {
     private var fuzzySyllableMap: [String: [FuzzyTarget]] = [:]
     // Valid syllable prefixes (e.g. "zh", "zho", "zhon") -> top matching syllables
     private var syllablePrefixMap: [String: [String]] = [:]
-    // Initials abbreviation (e.g. "nh", "zg") -> top frequent multi-char words
+    // Initials abbreviation (e.g. "nh", "zg", "wzmzd") -> top frequent multi-char words
     private var initialsMap: [String: [String]] = [:]
+    // Initials abbreviation -> top frequency-ranked spaced pinyin keys (for mixed full+initial matching)
+    private var initialsPinyinKeys: [String: [String]] = [:]
+    // Compact multi-syllable pinyin -> frequency rank (0 = most frequent)
+    private var exactRank: [String: Int] = [:]
     // T9 digit sequence -> valid syllables (e.g. "64" -> ["ni", "mi"])
     private var t9SyllableMap: [String: [String]] = [:]
     // T9 digit sequence -> exact compact pinyin words (e.g. "64426" -> ["nihao"])
@@ -92,16 +96,21 @@ public final class LocalPinyinEngine {
         }
 
         var exact: [String: [String]] = [:]
-        exact.reserveCapacity(50000)
+        exact.reserveCapacity(65000)
+        var rankMap: [String: Int] = [:]
+        rankMap.reserveCapacity(65000)
         var syllables = Set<String>()
         syllables.reserveCapacity(500)
         var initials: [String: [String]] = [:]
-        initials.reserveCapacity(12000)
+        initials.reserveCapacity(20000)
+        var initialsKeys: [String: [String]] = [:]
+        initialsKeys.reserveCapacity(20000)
         var t9Words: [String: [String]] = [:]
-        t9Words.reserveCapacity(24000)
+        t9Words.reserveCapacity(30000)
         var continuations: [String: [String]] = [:]
-        continuations.reserveCapacity(12000)
+        continuations.reserveCapacity(16000)
 
+        var multiRank = 0
         for line in raw.split(separator: "\n", omittingEmptySubsequences: true) {
             guard let tabIdx = line.firstIndex(of: "\t") else { continue }
             let spacedPinyin = String(line[..<tabIdx])
@@ -117,6 +126,8 @@ public final class LocalPinyinEngine {
             } else {
                 let compact = parts.joined()
                 exact[compact] = words
+                rankMap[compact] = multiRank
+                multiRank += 1
 
                 // Build lightweight next-word continuation index from top frequent 2..4-char CJK words
                 for w in words.prefix(2) {
@@ -140,12 +151,17 @@ public final class LocalPinyinEngine {
                     }
                 }
 
-                if parts.count >= 2 && parts.count <= 4 {
+                if parts.count >= 2 && parts.count <= 5 {
                     let abbr = String(parts.compactMap { $0.first })
                     if !abbr.isEmpty {
+                        var keyList = initialsKeys[abbr] ?? []
+                        if keyList.count < 24 {
+                            keyList.append(spacedPinyin)
+                            initialsKeys[abbr] = keyList
+                        }
                         var bucket = initials[abbr] ?? []
-                        if bucket.count < 12 {
-                            for w in words where bucket.count < 12 && !bucket.contains(w) {
+                        if bucket.count < 30 {
+                            for w in words.prefix(3) where bucket.count < 30 && !bucket.contains(w) {
                                 bucket.append(w)
                             }
                             initials[abbr] = bucket
@@ -156,7 +172,7 @@ public final class LocalPinyinEngine {
                 let digits = Self.toT9Digits(compact)
                 if !digits.isEmpty {
                     var codes = t9Words[digits] ?? []
-                    if codes.count < 6 && !codes.contains(compact) {
+                    if codes.count < 8 && !codes.contains(compact) {
                         codes.append(compact)
                         t9Words[digits] = codes
                     }
@@ -325,10 +341,12 @@ public final class LocalPinyinEngine {
 
         lock.lock()
         self.exactMap = exact
+        self.exactRank = rankMap
         self.validSyllables = syllables
         self.fuzzySyllableMap = fuzzyMap
         self.syllablePrefixMap = prefixMap
         self.initialsMap = initials
+        self.initialsPinyinKeys = initialsKeys
         self.t9SyllableMap = t9SylMap
         self.t9WordCodes = t9Words
         self.englishExactMap = enExact
@@ -442,7 +460,7 @@ public final class LocalPinyinEngine {
         scheme: PinyinScheme = .quanpin,
         allowFuzzy: Bool = true,
         fuzzyOptions: FuzzyPinyinOptions? = nil,
-        limit: Int = 100
+        limit: Int = 120
     ) -> PinyinQueryResult {
         ensureLoaded()
 
@@ -546,11 +564,20 @@ public final class LocalPinyinEngine {
             }
         }
 
-        // 3. Multi-syllable composition (sentence / greedy longest phrase)
+        // 3. Multi-syllable composition & mixed full+initial matching
         if segments.count >= 2 {
-            let composed = composeSentence(segments: segments)
-            if !composed.isEmpty {
-                appendCandidate(composed, consumed: compact.count, score: 110.0)
+            let hasIncompleteSegment = segments.contains { !validSyllables.contains($0) }
+            if segments.count <= 5 && (hasIncompleteSegment || !hasExactChinese) {
+                let mixed = mixedMatches(for: segments, maxWords: 24)
+                let baseScore: Double = hasExactChinese ? 98.0 : 114.0
+                for (idx, w) in mixed.enumerated() {
+                    appendCandidate(w, consumed: compact.count, score: baseScore - Double(idx) * 0.85)
+                }
+            }
+
+            let composedList = composeSentences(segments: segments, maxResults: 5)
+            for (idx, composed) in composedList.enumerated() {
+                appendCandidate(composed, consumed: compact.count, score: 112.0 - Double(idx) * 1.8)
             }
 
             // Also check fuzzy variants for 2..3-syllable words across all enabled fine-grained fuzzy pairs
@@ -567,8 +594,8 @@ public final class LocalPinyinEngine {
                         variantSegs[i] = alt
                         let variantCode = variantSegs.joined()
                         if let words = exactMap[variantCode] {
-                            for (idx, w) in words.prefix(6).enumerated() {
-                                appendCandidate(w, consumed: compact.count, score: 105.0 - Double(idx) * 1.2)
+                            for (idx, w) in words.prefix(10).enumerated() {
+                                appendCandidate(w, consumed: compact.count, score: 105.0 - Double(idx) * 1.0)
                             }
                         }
                     }
@@ -579,8 +606,8 @@ public final class LocalPinyinEngine {
                         for alt1 in perSegAlts[1].prefix(2) {
                             let variantCode = alt0 + alt1
                             if let words = exactMap[variantCode] {
-                                for (idx, w) in words.prefix(4).enumerated() {
-                                    appendCandidate(w, consumed: compact.count, score: 103.0 - Double(idx) * 1.2)
+                                for (idx, w) in words.prefix(6).enumerated() {
+                                    appendCandidate(w, consumed: compact.count, score: 103.0 - Double(idx) * 1.0)
                                 }
                             }
                         }
@@ -588,33 +615,41 @@ public final class LocalPinyinEngine {
                 }
             }
 
-            // Prefix phrase matches (longest down to 1 syllable) using raw segment character lengths for exact consume count!
+            // Prefix phrase matches (longest down to 1 syllable) using raw segment lengths for exact consume count
             var prefixCode = ""
             var rawConsumed = 0
-            var prefixChunks: [(String, Int)] = []
+            var prefixChunks: [(segCount: Int, code: String, rawLen: Int)] = []
             for idx in 0..<segments.count {
                 prefixCode += segments[idx]
                 rawConsumed += rawSegments[idx].count
-                prefixChunks.append((prefixCode, rawConsumed))
+                prefixChunks.append((idx + 1, prefixCode, rawConsumed))
             }
-            for (code, rawLen) in prefixChunks.reversed() where rawLen < compact.count {
-                for (idx, item) in LocalLearningStore.shared.personalTerms(forCompactCode: code).prefix(4).enumerated() {
-                    appendCandidate(item.term, consumed: rawLen, score: 94.0 + Double(rawLen) - Double(idx), personal: true)
+            for chunk in prefixChunks.reversed() where chunk.rawLen < compact.count {
+                for (idx, item) in LocalLearningStore.shared.personalTerms(forCompactCode: chunk.code).prefix(4).enumerated() {
+                    appendCandidate(item.term, consumed: chunk.rawLen, score: 94.0 + Double(chunk.rawLen) - Double(idx), personal: true)
                 }
-                if let words = exactMap[code] {
-                    let isFirstSyl = (rawLen == rawSegments[0].count)
-                    let cap = isFirstSyl ? 48 : 10
+                if let words = exactMap[chunk.code] {
+                    let isFirstSyl = (chunk.segCount == 1)
+                    let cap = isFirstSyl ? 60 : 16
                     for (idx, w) in words.prefix(cap).enumerated() {
-                        appendCandidate(w, consumed: rawLen, score: (isFirstSyl ? 76.0 : 84.0 + Double(rawLen)) - Double(idx) * 0.7)
+                        appendCandidate(w, consumed: chunk.rawLen, score: (isFirstSyl ? 76.0 : 86.0 + Double(chunk.rawLen)) - Double(idx) * 0.65)
+                    }
+                }
+                if chunk.segCount >= 2 && chunk.segCount <= 5 {
+                    let subSegs = Array(segments.prefix(chunk.segCount))
+                    let subMixed = mixedMatches(for: subSegs, maxWords: 16)
+                    for (idx, w) in subMixed.enumerated() {
+                        appendCandidate(w, consumed: chunk.rawLen, score: 83.0 + Double(chunk.segCount) * 2.0 - Double(idx) * 0.75)
                     }
                 }
             }
         }
 
-        // 4. Abbreviated initials match (e.g. "nh" -> "你好", "zg" -> "中国")
-        if compact.count >= 2 && compact.count <= 4, let abbrWords = initialsMap[compact] {
-            for (idx, w) in abbrWords.prefix(12).enumerated() {
-                appendCandidate(w, consumed: compact.count, score: 96.0 - Double(idx) * 1.1)
+        // 4. Abbreviated initials match (e.g. "nh" -> "你好", "zg" -> "中国", "wzmzd" -> "我怎么知道", "nsmsh" -> "你什么时候")
+        if compact.count >= 2 && compact.count <= 5, let abbrWords = initialsMap[compact] {
+            let abbrBase: Double = (hasExactChinese || allRawSegmentsValid) ? 92.0 : 115.0
+            for (idx, w) in abbrWords.prefix(24).enumerated() {
+                appendCandidate(w, consumed: compact.count, score: abbrBase - Double(idx) * 0.85)
             }
         }
 
@@ -623,36 +658,46 @@ public final class LocalPinyinEngine {
             var typoHits = 0
             for variant in Self.typoVariants(for: compact) {
                 if let words = exactMap[variant] {
-                    for (idx, w) in words.prefix(2).enumerated() {
-                        appendCandidate(w, consumed: compact.count, score: 102.0 - Double(idx) * 1.5)
+                    for (idx, w) in words.prefix(3).enumerated() {
+                        appendCandidate(w, consumed: compact.count, score: 102.0 - Double(idx) * 1.2)
                         typoHits += 1
                     }
-                    if typoHits >= 4 { break }
+                    if typoHits >= 6 { break }
                 }
             }
         }
 
-        // 5. Partial syllable prefix completion (e.g. "zhon" -> "zhong" -> "中", "中国")
+        // 5. Partial syllable prefix completion (e.g. "zhon" -> "zhong" -> "中", "w" -> "我/为/无...")
         if segments.count == 1, exactMap[canonicalCompact] == nil, let prefixSyls = syllablePrefixMap[compact] {
-            for (sIdx, syl) in prefixSyls.prefix(6).enumerated() {
+            for (sIdx, syl) in prefixSyls.prefix(8).enumerated() {
                 if let chars = exactMap[syl] {
-                    for (cIdx, ch) in chars.prefix(12).enumerated() {
-                        appendCandidate(ch, consumed: compact.count, score: 72.0 - Double(sIdx) * 3.0 - Double(cIdx) * 0.7)
+                    for (cIdx, ch) in chars.prefix(16).enumerated() {
+                        appendCandidate(ch, consumed: compact.count, score: 74.0 - Double(sIdx) * 2.5 - Double(cIdx) * 0.6)
                     }
                 }
             }
         }
 
-        // 6. First syllable single characters fallback (rich set for expanded candidate grid!)
+        // 6. First syllable / initial single characters fallback (rich set for candidate strip & expanded grid)
         if let firstCanon = segments.first, let firstRaw = rawSegments.first, firstRaw.count < compact.count {
             if let chars = exactMap[firstCanon] {
-                for (idx, ch) in chars.prefix(60).enumerated() {
-                    appendCandidate(ch, consumed: firstRaw.count, score: 62.0 - Double(idx) * 0.5)
+                for (idx, ch) in chars.prefix(64).enumerated() {
+                    appendCandidate(ch, consumed: firstRaw.count, score: 64.0 - Double(idx) * 0.45)
                 }
-            } else if let prefixSyls = syllablePrefixMap[firstRaw], let topSyl = prefixSyls.first,
-                      let chars = exactMap[topSyl] {
-                for (idx, ch) in chars.prefix(24).enumerated() {
-                    appendCandidate(ch, consumed: firstRaw.count, score: 54.0 - Double(idx) * 0.6)
+            } else {
+                if firstRaw.count == 1, let shortcode = Self.singleLetterShortcodes[firstRaw] {
+                    appendCandidate(shortcode, consumed: 1, score: 70.0)
+                }
+                if let prefixSyls = syllablePrefixMap[firstRaw] {
+                    let maxSyls = firstRaw.count == 1 ? 6 : 4
+                    let perSyl = firstRaw.count == 1 ? 10 : 12
+                    for (sIdx, syl) in prefixSyls.prefix(maxSyls).enumerated() {
+                        if let chars = exactMap[syl] {
+                            for (cIdx, ch) in chars.prefix(perSyl).enumerated() {
+                                appendCandidate(ch, consumed: firstRaw.count, score: 58.0 - Double(sIdx) * 2.2 - Double(cIdx) * 0.55)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1318,55 +1363,121 @@ public final class LocalPinyinEngine {
         return parts.reversed()
     }
 
-    private func composeSentence(segments: [String]) -> String {
-        let n = segments.count
-        guard n >= 2 else { return "" }
+    /// Matches pure-initial (e.g. ["w","z","m","z","d"] -> "我怎么知道") or mixed full+initial spans
+    /// (e.g. ["ni","h"] -> "你好", ["jin","t"] -> "今天", ["wo","z","m"] -> "我怎么") in frequency order.
+    private func mixedMatches(for spanSegs: [String], maxWords: Int = 16) -> [String] {
+        guard spanSegs.count >= 2 && spanSegs.count <= 5 else { return [] }
+        let abbr = String(spanSegs.compactMap { $0.first })
+        guard abbr.count == spanSegs.count else { return [] }
 
-        var dpScore = Array(repeating: -1e9, count: n + 1)
-        var dpWord = Array(repeating: "", count: n + 1)
-        var dpPrev = Array(repeating: -1, count: n + 1)
-        dpScore[0] = 0.0
+        if spanSegs.allSatisfy({ $0.count == 1 }) {
+            return Array((initialsMap[abbr] ?? []).prefix(maxWords))
+        }
 
-        for i in 0..<n where dpScore[i] > -1e8 {
-            let maxSpan = min(4, n - i)
-            for span in 1...maxSpan {
-                let compact = segments[i..<(i + span)].joined()
-                var bestWord: String?
-                var scoreGain: Double = 0
-
-                if let personal = LocalLearningStore.shared.personalTerms(forCompactCode: compact).first {
-                    bestWord = personal.term
-                    scoreGain = Double(span * span) * 14.0 + 18.0
-                } else if let words = exactMap[compact], let first = words.first {
-                    bestWord = first
-                    scoreGain = Double(span * span) * 12.0 + (span == 1 ? 1.0 : 10.0)
-                } else if span == 1, let prefixSyl = syllablePrefixMap[compact]?.first,
-                          let first = exactMap[prefixSyl]?.first {
-                    bestWord = first
-                    scoreGain = 0.5
+        guard let spacedKeys = initialsPinyinKeys[abbr] else { return [] }
+        var out: [String] = []
+        var seen = Set<String>()
+        for spaced in spacedKeys {
+            let parts = spaced.split(separator: " ")
+            guard parts.count == spanSegs.count else { continue }
+            var matched = true
+            for k in 0..<parts.count {
+                if !parts[k].hasPrefix(spanSegs[k]) {
+                    matched = false
+                    break
                 }
-
-                if let word = bestWord {
-                    let cand = dpScore[i] + scoreGain
-                    if cand > dpScore[i + span] {
-                        dpScore[i + span] = cand
-                        dpWord[i + span] = word
-                        dpPrev[i + span] = i
+            }
+            guard matched else { continue }
+            let compact = parts.joined()
+            if let words = exactMap[compact] {
+                for w in words.prefix(3) {
+                    if seen.insert(w).inserted {
+                        out.append(w)
+                        if out.count >= maxWords { return out }
                     }
                 }
             }
         }
+        return out
+    }
 
-        guard dpPrev[n] >= 0 else { return "" }
-        var pieces: [String] = []
-        var cur = n
-        while cur > 0 {
-            let prev = dpPrev[cur]
-            if prev < 0 { return "" }
-            pieces.append(dpWord[cur])
-            cur = prev
+    private func composeSentence(segments: [String]) -> String {
+        composeSentences(segments: segments, maxResults: 1).first ?? ""
+    }
+
+    /// Top-K Beam DP sentence composer supporting full syllables, abbreviated initials, and mixed pinyin.
+    private func composeSentences(segments: [String], maxResults: Int = 4) -> [String] {
+        let n = segments.count
+        guard n >= 2 else { return [] }
+
+        let beamWidth = max(4, maxResults)
+        var dp: [[(text: String, score: Double)]] = Array(repeating: [], count: n + 1)
+        dp[0] = [("", 0.0)]
+
+        for i in 0..<n where !dp[i].isEmpty {
+            let maxSpan = min(5, n - i)
+            for span in 1...maxSpan {
+                let slice = Array(segments[i..<(i + span)])
+                let compact = slice.joined()
+                var spanOptions: [(word: String, gain: Double)] = []
+                var seenSpan = Set<String>()
+
+                func addOption(_ word: String, gain: Double) {
+                    guard !word.isEmpty, seenSpan.insert(word).inserted else { return }
+                    spanOptions.append((word, gain))
+                }
+
+                if let personal = LocalLearningStore.shared.personalTerms(forCompactCode: compact).first {
+                    addOption(personal.term, gain: Double(span * span) * 15.0 + 22.0)
+                }
+                if let words = exactMap[compact] {
+                    let rank = exactRank[compact] ?? 60000
+                    let freqBonus = span == 1 ? 0.0 : max(0.0, 6.0 - log2(Double(rank) + 2.0) * 0.35)
+                    for (idx, w) in words.prefix(span == 1 ? 2 : 3).enumerated() {
+                        let gain = Double(span * span) * 13.0 + (span == 1 ? 2.0 : 12.0) + freqBonus - Double(idx) * 2.2
+                        addOption(w, gain: gain)
+                    }
+                } else if span >= 2 {
+                    let mixed = mixedMatches(for: slice, maxWords: 3)
+                    for (idx, w) in mixed.enumerated() {
+                        let gain = Double(span * span) * 11.0 + 9.0 - Double(idx) * 2.5
+                        addOption(w, gain: gain)
+                    }
+                } else {
+                    if let shortcode = Self.singleLetterShortcodes[compact] {
+                        addOption(shortcode, gain: 3.5)
+                    }
+                    if let prefixSyl = syllablePrefixMap[compact]?.first,
+                       let first = exactMap[prefixSyl]?.first {
+                        addOption(first, gain: 1.0)
+                    }
+                }
+
+                guard !spanOptions.isEmpty else { continue }
+                var nextBucket = dp[i + span]
+                for prefix in dp[i] {
+                    for opt in spanOptions {
+                        nextBucket.append((prefix.text + opt.word, prefix.score + opt.gain))
+                    }
+                }
+                // Deduplicate by text keeping highest score, then trim to beamWidth
+                var bestByText: [String: Double] = [:]
+                for item in nextBucket {
+                    if let prev = bestByText[item.text] {
+                        if item.score > prev { bestByText[item.text] = item.score }
+                    } else {
+                        bestByText[item.text] = item.score
+                    }
+                }
+                dp[i + span] = bestByText
+                    .map { (text: $0.key, score: $0.value) }
+                    .sorted { $0.score > $1.score }
+                    .prefix(beamWidth)
+                    .map { $0 }
+            }
         }
-        return pieces.reversed().joined()
+
+        return dp[n].prefix(maxResults).map(\.text)
     }
 
     // MARK: - Emoji Suggestions

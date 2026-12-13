@@ -124,7 +124,7 @@ public final class LocalLearningStore {
         }
         // Also surface learned unigram terms that aren't in the static dict yet
         if let uMap = Self.combined(unigramBoost[compact], localUnigrams[compact]) {
-            for (term, score) in uMap.sorted(by: { $0.value > $1.value }) where score >= 1.0 {
+            for (term, score) in uMap.sorted(by: { $0.value > $1.value }) where score >= 0.4 {
                 if !isBlockedLocked(code: compact, text: term, cutoff: cutoff), seen.insert(term).inserted {
                     results.append((term, Int(score * 100)))
                 }
@@ -262,8 +262,8 @@ public final class LocalLearningStore {
         let scored: [(idx: Int, item: LocalCandidate, score: Double)] = visible.enumerated().map { idx, item in
             let uBoost = uMap?[item.text] ?? 0.0
             let bBoost = bMap?[item.text] ?? 0.0
-            let effectiveU = uBoost >= 1.5 ? min(8.0, uBoost * 0.55) : 0.0
-            let effectiveB = bBoost >= 1.0 ? min(7.0, bBoost * 0.65) : 0.0
+            let effectiveU: Double = uBoost >= 1.2 ? min(18.0, uBoost * 1.8 + 2.0) : (uBoost >= 0.4 ? uBoost * 1.0 : 0.0)
+            let effectiveB: Double = bBoost >= 0.8 ? min(10.0, bBoost * 1.4) : 0.0
             let personalBonus = item.isPersonal ? 4.0 : 0.0
             return (idx, item, item.baseScore + effectiveU + effectiveB + personalBonus)
         }

@@ -188,11 +188,11 @@ internal static class LocalInputTests
         Check(defaults.PreserveColloquial && defaults.PinyinScheme == PinyinSchemes.Quanpin &&
               defaults.FuzzyZhChSh && defaults.FuzzyNasal &&
               !defaults.FuzzyLN && !defaults.FuzzyFH && !defaults.FuzzyRL && !defaults.FuzzyIangUang &&
-              defaults.EnableEmojiSuggestions, "Default parity config values");
+              defaults.EnableEmojiSuggestions && defaults.EnableClipboardSync, "Default parity config values");
 
         var legacy = JsonSerializer.Deserialize<TypeFlowConfig>("{}")!;
         Check(legacy.PreserveColloquial && PinyinSchemes.Normalize(legacy.PinyinScheme) == PinyinSchemes.Quanpin &&
-              legacy.FuzzyZhChSh && legacy.FuzzyNasal && legacy.EnableEmojiSuggestions,
+              legacy.FuzzyZhChSh && legacy.FuzzyNasal && legacy.EnableEmojiSuggestions && legacy.EnableClipboardSync,
               "Legacy JSON config defaults");
 
         var modified = defaults.Clone();
@@ -205,11 +205,12 @@ internal static class LocalInputTests
         modified.FuzzyRL = true;
         modified.FuzzyIangUang = true;
         modified.EnableEmojiSuggestions = false;
+        modified.EnableClipboardSync = false;
         var cloned = modified.Clone();
         Check(!cloned.PreserveColloquial && cloned.PinyinScheme == PinyinSchemes.Flypy &&
               !cloned.FuzzyZhChSh && !cloned.FuzzyNasal &&
               cloned.FuzzyLN && cloned.FuzzyFH && cloned.FuzzyRL && cloned.FuzzyIangUang &&
-              !cloned.EnableEmojiSuggestions, "Clone preserves parity settings");
+              !cloned.EnableEmojiSuggestions && !cloned.EnableClipboardSync, "Clone preserves parity settings");
         Check(PinyinSchemes.Normalize("unknown") == PinyinSchemes.Quanpin &&
               PinyinSchemes.Normalize("Ziranma") == PinyinSchemes.Ziranma &&
               PinyinSchemes.Normalize("MSPY") == PinyinSchemes.Mspy &&

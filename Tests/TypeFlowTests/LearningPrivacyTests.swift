@@ -47,10 +47,10 @@ final class LearningPrivacyTests: XCTestCase {
         for _ in 0..<2 { ranker.recordLocalCommit(code: "da", text: "打", rank: 3, prevText: "") }
         ranker.applySyncedBundle(version: 2, unigramBoost: [:], contextBigrams: [:])
         let restored = LocalCandidateReranker(cacheURL: url)
-        XCTAssertEqual(restored.rerank(candidates: page, code: "da", prevText: "").indexMap, [0, 2, 1])
+        XCTAssertEqual(restored.rerank(candidates: page, code: "da", prevText: "").indexMap, [2, 0, 1])
         for version in 3...4 {
             restored.applySyncedBundle(version: version, unigramBoost: ["da": [["打", 3.0]]], contextBigrams: [:])
-            XCTAssertEqual(restored.rerank(candidates: page, code: "da", prevText: "").indexMap, [0, 2, 1])
+            XCTAssertEqual(restored.rerank(candidates: page, code: "da", prevText: "").indexMap, [2, 0, 1])
         }
         restored.applySyncedBundle(version: 5, unigramBoost: [:], contextBigrams: [:])
         XCTAssertEqual(restored.rerank(candidates: page, code: "da", prevText: "").indexMap, [0, 1, 2])

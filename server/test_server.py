@@ -1534,11 +1534,15 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
             self.assertEqual(first["accepted"], 1)
             self.assertEqual(store.export_bundle()["stats"]["unigram_count"], 1)
             self.assertEqual(store.export_bundle()["stats"]["typo_count"], 1)
-            self.assertEqual(store.export_bundle()["unigram_boost"], {})
+            # Personal learning now exports immediately on first occurrence with gradient score
+            first_bundle = store.export_bundle()
+            self.assertEqual(set(first_bundle["unigram_boost"]), {"zhi"})
+            self.assertEqual(first_bundle["unigram_boost"]["zhi"][0][0], "址")
             store.ingest_events([event])
             bundle = store.export_bundle()
             self.assertEqual(set(bundle["unigram_boost"]), {"zhi"})
             self.assertEqual(bundle["unigram_boost"]["zhi"][0][0], "址")
+            self.assertGreater(bundle["unigram_boost"]["zhi"][0][1], first_bundle["unigram_boost"]["zhi"][0][1])
             self.assertIn("址\tzhu\t", bundle["rime_user_dict_yaml"])
             self.assertNotIn(event["final_text"], bundle["rime_user_dict_yaml"])
             invalid = dict(event, drafts=[event["drafts"][0], {"text": "拼音对不上", "code": "shi"}])
@@ -1774,6 +1778,118 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
                 _, relearned = req("GET", f"/v1/learning/bundle?since={released['version']}")
                 self.assertIn("地址\tdi zhi", relearned["rime_user_dict_yaml"])
                 self.assertEqual(relearned["version"], ack["bundle_version"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                state.close()
+
+    def test_learning_immediate_export_and_spaced_rime_dict(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = learning_engine.ContinuousLearningStore(Path(tmpdir))
+            res = store.ingest_events([
+                {"type": "commit", "code": "gongneng", "text": "功能", "rank": 2, "prev_text": "这个"},
+                {"type": "retype", "abandoned_code": "tubioa", "final_code": "tubiao", "final_text": "图标"},
+            ])
+            self.assertEqual(res["accepted"], 2)
+            bundle = store.export_bundle()
+            self.assertIn("gongneng", bundle["unigram_boost"])
+            self.assertEqual(bundle["unigram_boost"]["gongneng"][0][0], "功能")
+            self.assertIn("这个", bundle["context_bigrams"])
+            self.assertEqual(bundle["context_bigrams"]["这个"][0][0], "功能")
+            # Multi-char unigram exported to Rime dictionary must use space-separated syllables and strong weight
+            self.assertIn("功能\tgong neng\t", bundle["rime_user_dict_yaml"])
+            self.assertNotIn("功能\tgongneng\t", bundle["rime_user_dict_yaml"])
+            self.assertIn("图标\ttubioa\t", bundle["rime_user_dict_yaml"])
+
+    def test_clipboard_sync_http_crud_dedup_and_privacy_guard(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.json"
+            cfg_path.write_text(json.dumps({
+                "access_token": "cb-secret-token",
+                "sensitive_terms": ["内部机密代号"],
+                "profiles": [],
+            }), encoding="utf-8")
+            state = srv.ServerState(cfg_path)
+            handler = srv.make_handler(state)
+            httpd = srv.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+
+            def req(method, path, body=None):
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                r = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=data,
+                    method=method,
+                    headers={
+                        "Authorization": "Bearer cb-secret-token",
+                        "Content-Type": "application/json",
+                    },
+                )
+                try:
+                    with urllib.request.urlopen(r, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as e:
+                    return e.code, json.loads(e.read().decode("utf-8"))
+
+            try:
+                # 1. Sensitive payloads must be dropped silently without storing
+                for secret in [
+                    "sk-1234567890abcdefghijklmnop",
+                    "您的验证码是 482910，5分钟内有效",
+                    "内部机密代号-项目计划",
+                ]:
+                    st, res = req("POST", "/v1/clipboard", {"text": secret, "device_id": "mac-1", "device_name": "Mac"})
+                    self.assertEqual(st, 200)
+                    self.assertTrue(res["dropped_sensitive"])
+                    self.assertIsNone(res["item"])
+
+                st, empty = req("GET", "/v1/clipboard?since=0")
+                self.assertEqual(st, 200)
+                self.assertEqual(empty["items"], [])
+
+                # 2. Normal text push & cross-device pull
+                st, pushed = req("POST", "/v1/clipboard", {
+                    "text": "跨端剪贴板测试文本：今天去吃火锅",
+                    "device_id": "mac-1",
+                    "device_name": "MacBook",
+                })
+                self.assertEqual(st, 200)
+                self.assertFalse(pushed["dropped_sensitive"])
+                item_id = pushed["item"]["id"]
+                ver1 = pushed["version"]
+
+                st, unchanged = req("GET", f"/v1/clipboard?since={ver1}")
+                self.assertEqual(st, 200)
+                self.assertTrue(unchanged["not_modified"])
+
+                # 3. Push second item, then re-push first item -> deduplicates and moves to top
+                req("POST", "/v1/clipboard", {"text": "第二条链接 https://example.com/demo", "device_id": "win-1", "device_name": "Windows"})
+                st, repushed = req("POST", "/v1/clipboard", {
+                    "text": "跨端剪贴板测试文本：今天去吃火锅",
+                    "device_id": "ios-1",
+                    "device_name": "iPhone",
+                })
+                self.assertEqual(st, 200)
+                self.assertEqual(repushed["item"]["id"], item_id)
+                st, listed = req("GET", "/v1/clipboard?since=0")
+                self.assertEqual(len(listed["items"]), 2)
+                self.assertEqual(listed["items"][0]["id"], item_id)
+                self.assertEqual(listed["items"][0]["device_name"], "iPhone")
+
+                # 4. Delete single item & clear all
+                st, deleted = req("DELETE", f"/v1/clipboard/{item_id}")
+                self.assertEqual(st, 200)
+                self.assertEqual(deleted["deleted_id"], item_id)
+                st, listed2 = req("GET", "/v1/clipboard?since=0")
+                self.assertEqual(len(listed2["items"]), 1)
+
+                st, cleared = req("DELETE", "/v1/clipboard")
+                self.assertEqual(st, 200)
+                self.assertEqual(cleared["cleared"], 1)
+                st, listed3 = req("GET", "/v1/clipboard?since=0")
+                self.assertEqual(listed3["items"], [])
             finally:
                 httpd.shutdown()
                 httpd.server_close()

@@ -928,6 +928,21 @@ class ContinuousLearningStore:
             devices.sort(key=lambda row: -row["last_ts"])
             return {"items": items, "devices": devices}
 
+    @staticmethod
+    def _rime_pinyin_for_term(term: str, code: str) -> str:
+        clean = compact_pinyin(code)
+        if not clean:
+            return ""
+        if len(term) <= 1:
+            return clean
+        aligned = _aligned_syllables(clean, len(term))
+        if aligned:
+            return " ".join(aligned)
+        segmented = segment_pinyin_syllables(clean)
+        if segmented and len(segmented) == len(term):
+            return " ".join(segmented)
+        return clean
+
     def _build_rime_user_dict_yaml_locked(self, now: float, version: int, existing_yaml: str) -> str:
         # Start from lexicon_sync export if provided, then merge learned unigrams & typo shortcuts
         base_lines: Dict[Tuple[str, str], int] = {}
@@ -939,23 +954,40 @@ class ContinuousLearningStore:
                 if term and py:
                     base_lines[(term, py)] = max(base_lines.get((term, py), 0), wt)
 
-        # Add high-confidence unigram boosts
+        # Export all non-blocked personal unigrams with gradient Rime weights and proper syllable spacing
         for item in self._state["unigrams"].values():
             score = _decay(float(item.get("score", 0.0)), float(item.get("last_ts", now)), now)
-            if int(item.get("non_top1_count", 0)) >= 2 or score >= 2.5 or item.get("source") == "user":
-                term = item["text"]
-                code = item["code"]
-                wt = min(2000, max(150, int(score * 80)))
-                base_lines[(term, code)] = max(base_lines.get((term, code), 0), wt)
+            if score <= 0.1 and item.get("source") != "user":
+                continue
+            term = item["text"]
+            code = item["code"]
+            if self._is_blocked_locked(code, term):
+                continue
+            rime_code = self._rime_pinyin_for_term(term, code)
+            if not rime_code:
+                continue
+            is_strong = (
+                item.get("source") == "user"
+                or int(item.get("non_top1_count", 0)) >= 1
+                or score >= 1.5
+            )
+            if is_strong:
+                wt = min(60000, max(5000, int(score * 3000)))
+            else:
+                wt = min(4000, max(800, int(score * 1500)))
+            base_lines[(term, rime_code)] = max(base_lines.get((term, rime_code), 0), wt)
 
-        # Add high-confidence direct typo shortcuts (e.g. 主机地址 -> zhujidizhu)
+        # Export all non-blocked QWERTY-validated direct typo shortcuts (e.g. 主机地址 -> zhujidizhu)
         for item in self._state["typos"].values():
             score = _decay(float(item.get("score", 0.0)), float(item.get("last_ts", now)), now)
-            if int(item.get("count", 0)) >= 2 or score >= 2.5:
-                term = item["text"]
-                wcode = item["wrong_code"]
-                wt = min(1000, max(60, int(score * 35)))
-                base_lines[(term, wcode)] = max(base_lines.get((term, wcode), 0), wt)
+            if int(item.get("count", 0)) < 1 or score < 0.5:
+                continue
+            term = item["text"]
+            wcode = item["wrong_code"]
+            if self._is_blocked_locked(wcode, term):
+                continue
+            wt = min(30000, max(3000, int(score * 2500)))
+            base_lines[(term, wcode)] = max(base_lines.get((term, wcode), 0), wt)
 
         header = [
             "# Rime dictionary — TypeFlow Continuous Learning + Cross-Device User Dict",
@@ -1027,13 +1059,13 @@ class ContinuousLearningStore:
 
             lex_ver, existing_yaml = self._lexicon_exporter() if self._lexicon_exporter else (0, "")
             ver = self._bundle_version_locked(lex_ver)
-            # Build context_bigrams: prev -> [[next, score], ...]
+            # Build context_bigrams: prev -> [[next, score], ...] (export all non-blocked with gradient score)
             grouped_bigrams: Dict[str, List[Tuple[str, float]]] = {}
             for bitem in self._state["bigrams"].values():
-                if int(bitem.get("count", 0)) < 2:
+                if self._is_blocked_locked("", bitem["prev"]) or self._is_blocked_locked("", bitem["next"]):
                     continue
                 score = _decay(float(bitem.get("score", 0.0)), float(bitem.get("last_ts", now)), now)
-                if score < 1.2:
+                if score < 0.5:
                     continue
                 grouped_bigrams.setdefault(bitem["prev"], []).append((bitem["next"], round(score, 3)))
 
@@ -1042,13 +1074,13 @@ class ContinuousLearningStore:
                 pairs.sort(key=lambda x: -x[1])
                 context_bigrams[prev_w] = [[nxt, sc] for nxt, sc in pairs[:_MAX_BIGRAMS_PER_PREV]]
 
-            # Build unigram_boost: code -> [[text, score], ...]
+            # Build unigram_boost: code -> [[text, score], ...] (export all non-blocked personal preferences)
             grouped_unigrams: Dict[str, List[Tuple[str, float]]] = {}
             for uitem in self._state["unigrams"].values():
                 if self._is_blocked_locked(uitem["code"], uitem["text"]):
                     continue
                 score = _decay(float(uitem.get("score", 0.0)), float(uitem.get("last_ts", now)), now)
-                if int(uitem.get("non_top1_count", 0)) >= 2 or score >= 2.5 or uitem.get("source") == "user":
+                if score > 0.1 or uitem.get("source") == "user":
                     grouped_unigrams.setdefault(uitem["code"], []).append((uitem["text"], round(score, 3)))
 
             unigram_boost: Dict[str, List[List[Any]]] = {}

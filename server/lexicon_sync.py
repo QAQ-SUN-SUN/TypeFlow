@@ -8,6 +8,7 @@ and atomic os.replace for Windows/macOS/Linux safety.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -16,8 +17,9 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import privacy_redactor
 import transform_log
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -506,3 +508,187 @@ class LexiconSyncStore:
                 continue
             lines.append(f"{term}\t{code}\t{weight}")
         return ver, "\n".join(lines) + "\n"
+
+
+CLIPBOARD_TTL_SECONDS = 24 * 3600
+CLIPBOARD_MAX_ITEMS = 20
+CLIPBOARD_MAX_CHARS = 4000
+_INLINE_OTP_RE = re.compile(
+    r"(?:(?:验证码|校验码|动态码|安全码|otp|verification\s*code)[^\dA-Za-z]{0,12}\d{4,8}|(?<!\d)\d{4,8}[^\dA-Za-z]{0,12}(?:验证码|校验码|动态码|安全码|otp))",
+    re.IGNORECASE,
+)
+
+
+class ClipboardSyncStore:
+    """Privacy-guarded cross-device text clipboard ring buffer persisted as JSON."""
+
+    def __init__(
+        self,
+        data_dir: Path,
+        config_getter: Optional[Callable[[], Dict[str, Any]]] = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._data_dir = Path(data_dir)
+        self._file_path = self._data_dir / "clipboard_sync.json"
+        self._config_getter = config_getter
+        self._version = 0
+        self._items: List[Dict[str, Any]] = []
+        self._load()
+
+    def _custom_sensitive_terms(self) -> List[str]:
+        if not self._config_getter:
+            return []
+        cfg = self._config_getter() or {}
+        raw = cfg.get("sensitive_terms") or cfg.get("privacy_blocked_terms") or []
+        return [str(x).strip() for x in raw if str(x).strip()] if isinstance(raw, list) else []
+
+    def update_data_dir(self, data_dir: Path) -> None:
+        with self._lock:
+            target = Path(data_dir)
+            if target != self._data_dir:
+                self._data_dir = target
+                self._file_path = self._data_dir / "clipboard_sync.json"
+                self._load()
+
+    def _load(self) -> None:
+        with self._lock:
+            if not self._file_path.exists():
+                self._version = 0
+                self._items = []
+                return
+            try:
+                raw = json.loads(self._file_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self._version = max(0, int(raw.get("version", 0)))
+                    items = raw.get("items", [])
+                    self._items = [dict(x) for x in items if isinstance(x, dict) and x.get("id") and x.get("text")]
+                else:
+                    self._version = 0
+                    self._items = []
+            except Exception:
+                self._version = 0
+                self._items = []
+
+    def _save_locked(self) -> None:
+        payload = {"version": self._version, "items": self._items}
+        transform_log.atomic_write_text(self._file_path, json.dumps(payload, ensure_ascii=False, indent=2))
+
+    def _prune_expired_locked(self, now: float) -> bool:
+        before = len(self._items)
+        self._items = [it for it in self._items if float(it.get("expires_at", 0)) > now]
+        return len(self._items) != before
+
+    @staticmethod
+    def _make_preview(text: str) -> str:
+        single = " ".join(text.split())
+        return single if len(single) <= 80 else single[:80] + "…"
+
+    def list_items(self, since: int = 0, limit: int = CLIPBOARD_MAX_ITEMS) -> Dict[str, Any]:
+        now = time.time()
+        cap = max(1, min(CLIPBOARD_MAX_ITEMS, int(limit or CLIPBOARD_MAX_ITEMS)))
+        since_rev = max(0, int(since or 0))
+        with self._lock:
+            if self._prune_expired_locked(now):
+                self._version += 1
+                self._save_locked()
+            if since_rev > 0 and since_rev == self._version:
+                return {
+                    "ok": True,
+                    "not_modified": True,
+                    "version": self._version,
+                    "items": [],
+                }
+            return {
+                "ok": True,
+                "not_modified": False,
+                "version": self._version,
+                "items": [dict(x) for x in self._items[:cap]],
+            }
+
+    def push_text(
+        self,
+        text: str,
+        device_id: str = "",
+        device_name: str = "",
+    ) -> Dict[str, Any]:
+        if not isinstance(text, str):
+            raise ValueError("剪贴板内容必须为字符串")
+        cleaned = text.strip()
+        if not cleaned:
+            raise ValueError("剪贴板内容不能为空")
+        if len(cleaned) > CLIPBOARD_MAX_CHARS:
+            raise ValueError(f"剪贴板文本过长（最多 {CLIPBOARD_MAX_CHARS} 字符）")
+
+        sensitive, _ = privacy_redactor.is_event_sensitive(
+            {"text": cleaned},
+            custom_terms=self._custom_sensitive_terms(),
+        )
+        if not sensitive and _INLINE_OTP_RE.search(cleaned):
+            sensitive = True
+        now = time.time()
+        with self._lock:
+            if self._prune_expired_locked(now):
+                self._version += 1
+                self._save_locked()
+            if sensitive:
+                return {
+                    "ok": True,
+                    "dropped_sensitive": True,
+                    "version": self._version,
+                    "item": None,
+                }
+
+            digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+            dev_id = str(device_id or "").strip()[:80] or "unknown"
+            dev_name = str(device_name or "").strip()[:60] or dev_id
+            now_int = int(now)
+            expires = now_int + CLIPBOARD_TTL_SECONDS
+
+            existing_id: Optional[str] = None
+            remaining: List[Dict[str, Any]] = []
+            for it in self._items:
+                if it.get("hash") == digest:
+                    existing_id = str(it.get("id", ""))
+                else:
+                    remaining.append(it)
+
+            item = {
+                "id": existing_id or f"cb_{uuid.uuid4().hex[:12]}",
+                "text": cleaned,
+                "preview": self._make_preview(cleaned),
+                "hash": digest,
+                "device_id": dev_id,
+                "device_name": dev_name,
+                "ts": now_int,
+                "expires_at": expires,
+            }
+            self._items = [item] + remaining[: CLIPBOARD_MAX_ITEMS - 1]
+            self._version += 1
+            self._save_locked()
+            return {
+                "ok": True,
+                "dropped_sensitive": False,
+                "version": self._version,
+                "item": dict(item),
+            }
+
+    def delete_item(self, item_id: str) -> Optional[Dict[str, Any]]:
+        target = str(item_id or "").strip()
+        if not target:
+            return None
+        with self._lock:
+            before = len(self._items)
+            self._items = [it for it in self._items if str(it.get("id", "")) != target]
+            if len(self._items) == before:
+                return None
+            self._version += 1
+            self._save_locked()
+            return {"ok": True, "version": self._version, "deleted_id": target}
+
+    def clear_all(self) -> Dict[str, Any]:
+        with self._lock:
+            cleared = len(self._items)
+            self._items = []
+            self._version += 1
+            self._save_locked()
+            return {"ok": True, "version": self._version, "cleared": cleared}

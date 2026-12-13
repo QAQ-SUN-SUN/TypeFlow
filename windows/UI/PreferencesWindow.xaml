@@ -382,6 +382,83 @@
             </DockPanel>
         </TabItem>
 
+        <TabItem Header="跨端剪贴板" Tag="M6,2 H13 V5 H6 Z M6,4 H4 Q3,4 3,5 V16 Q3,17 4,17 H15 Q16,17 16,16 V5 Q16,4 15,4 H13 M6,9 H13 M6,12 H11">
+            <DockPanel>
+                <TextBlock DockPanel.Dock="Top" Style="{StaticResource Subtitle}" Text="跨设备同步普通文本剪贴板，本地自动拦截密码、验证码、手机号、Token 与禁学词。"/>
+                <Border DockPanel.Dock="Top" Style="{StaticResource Section}">
+                    <StackPanel>
+                        <DockPanel>
+                            <TextBlock Text="跨端剪贴板同步" Style="{StaticResource Title}"/>
+                            <TextBlock x:Name="ClipboardStatusText" HorizontalAlignment="Right" Style="{StaticResource Hint}"
+                                       MaxWidth="360" TextTrimming="CharacterEllipsis"
+                                       ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
+                                       AutomationProperties.LiveSetting="Polite"/>
+                        </DockPanel>
+                        <CheckBox x:Name="ClipboardSyncCheck" Content="跨端剪贴板同步（自动同步最近 20 条普通文本，远端新复制自动写入本机）"
+                                  Margin="0,10,0,0" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource Section}">
+                    <DockPanel>
+                        <WrapPanel x:Name="ClipboardActionsPanel" DockPanel.Dock="Top" Margin="0,0,0,12">
+                            <Button x:Name="ClipboardSyncNowBtn" Content="立即同步" Style="{StaticResource Primary}" Click="ClipboardSyncNowBtn_Click"/>
+                            <Button x:Name="ClipboardPushBtn" Content="推送本机" Margin="8,0,0,0" Click="ClipboardPushBtn_Click"/>
+                            <Button x:Name="ClipboardCopyBtn" Content="复制选中" Margin="8,0,0,0" Click="ClipboardCopyBtn_Click">
+                                <Button.Style>
+                                    <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding SelectedIndex, ElementName=ClipboardList}" Value="-1">
+                                                <Setter Property="IsEnabled" Value="False"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Button.Style>
+                            </Button>
+                            <Button x:Name="ClipboardDeleteBtn" Content="删除选中" Margin="8,0,0,0" Foreground="#B03D4E" Click="ClipboardDeleteBtn_Click">
+                                <Button.Style>
+                                    <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding SelectedIndex, ElementName=ClipboardList}" Value="-1">
+                                                <Setter Property="IsEnabled" Value="False"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Button.Style>
+                            </Button>
+                            <Button x:Name="ClipboardClearBtn" Content="清空云端" Margin="8,0,0,0" Foreground="#B03D4E" Click="ClipboardClearBtn_Click"/>
+                        </WrapPanel>
+                        <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource Hint}" Margin="0,10,0,0"
+                                   Text="双击任意记录可立即复制到本机剪贴板。单条文本上限 4000 字符，敏感内容仅留在本机不上传。"/>
+                        <Grid>
+                            <ListBox x:Name="ClipboardList" AutomationProperties.Name="跨端剪贴板列表"
+                                     MouseDoubleClick="ClipboardList_MouseDoubleClick">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <StackPanel>
+                                            <TextBlock Text="{Binding DisplayPreview}" ToolTip="{Binding Text}"
+                                                       FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                            <TextBlock Text="{Binding DisplayMeta}" Style="{StaticResource Hint}" Margin="0,2,0,0"/>
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                            <TextBlock HorizontalAlignment="Center" IsHitTestVisible="False" Text="暂无云端剪贴板记录，复制文本或点击「立即同步」查看。">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock" BasedOn="{StaticResource Hint}">
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding HasItems, ElementName=ClipboardList}" Value="True">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                        </Grid>
+                    </DockPanel>
+                </Border>
+            </DockPanel>
+        </TabItem>
+
         <TabItem Header="实时测试台" Margin="0,18,0,2" Tag="M5,2 L16,9 Q17,9.5 16,10 L5,17 Q3,18 3,16 V3 Q3,1 5,2 Z">
             <DockPanel>
                 <DockPanel DockPanel.Dock="Top" Margin="0,0,0,12">

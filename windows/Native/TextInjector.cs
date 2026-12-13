@@ -5,64 +5,85 @@ namespace TypeFlow.Native;
 
 internal static class TextInjector
 {
+    private static int _internalClipboardDepth;
+    private static uint _lastInternalOnlySequence;
+
+    internal static bool IsInternalClipboardBusy => Volatile.Read(ref _internalClipboardDepth) > 0;
+    internal static uint LastInternalOnlySequence => Volatile.Read(ref _lastInternalOnlySequence);
+
+    internal static void BeginInternalClipboard() => Interlocked.Increment(ref _internalClipboardDepth);
+    internal static void EndInternalClipboard() => Interlocked.Decrement(ref _internalClipboardDepth);
+
     public static async Task<string?> TryGrabSelectedTextAsync()
     {
         return await System.Windows.Application.Current.Dispatcher.InvokeAsync(async () =>
         {
-            string? backupText = null;
-            bool hadText = false;
-
+            BeginInternalClipboard();
             try
             {
-                if (System.Windows.Clipboard.ContainsText())
-                {
-                    backupText = System.Windows.Clipboard.GetText();
-                    hadText = true;
-                }
-            }
-            catch
-            {
-                // Clipboard busy
-            }
+                string? backupText = null;
+                bool hadText = false;
 
-            var seqBefore = Win32Api.GetClipboardSequenceNumber();
-            ReleaseAllModifiers();
-            SendCtrlKey(0x43); // Ctrl+C
-
-            string? grabbed = null;
-            for (int i = 0; i < 6; i++)
-            {
-                await Task.Delay(15);
-                if (Win32Api.GetClipboardSequenceNumber() != seqBefore)
-                {
-                    try
-                    {
-                        if (System.Windows.Clipboard.ContainsText())
-                        {
-                            grabbed = System.Windows.Clipboard.GetText();
-                        }
-                    }
-                    catch
-                    {
-                        // Transient clipboard lock
-                    }
-                    break;
-                }
-            }
-
-            if (grabbed != null && hadText && backupText != null)
-            {
                 try
                 {
-                    System.Windows.Clipboard.SetText(backupText);
+                    if (System.Windows.Clipboard.ContainsText())
+                    {
+                        backupText = System.Windows.Clipboard.GetText();
+                        hadText = true;
+                    }
                 }
                 catch
                 {
-                    // Ignore
+                    // Clipboard busy
                 }
-            }
 
-            return string.IsNullOrWhiteSpace(grabbed) ? null : grabbed;
+                var seqBefore = Win32Api.GetClipboardSequenceNumber();
+                ReleaseAllModifiers();
+                SendCtrlKey(0x43); // Ctrl+C
+
+                string? grabbed = null;
+                for (int i = 0; i < 6; i++)
+                {
+                    await Task.Delay(15);
+                    if (Win32Api.GetClipboardSequenceNumber() != seqBefore)
+                    {
+                        try
+                        {
+                            if (System.Windows.Clipboard.ContainsText())
+                            {
+                                grabbed = System.Windows.Clipboard.GetText();
+                            }
+                        }
+                        catch
+                        {
+                            // Transient clipboard lock
+                        }
+                        break;
+                    }
+                }
+
+                if (grabbed != null && hadText && backupText != null)
+                {
+                    try
+                    {
+                        System.Windows.Clipboard.SetText(backupText);
+                    }
+                    catch
+                    {
+                        // Ignore
+                    }
+                }
+                else if (grabbed != null)
+                {
+                    Volatile.Write(ref _lastInternalOnlySequence, Win32Api.GetClipboardSequenceNumber());
+                }
+
+                return string.IsNullOrWhiteSpace(grabbed) ? null : grabbed;
+            }
+            finally
+            {
+                EndInternalClipboard();
+            }
         }).Task.Unwrap();
     }
 
@@ -155,37 +176,49 @@ internal static class TextInjector
     {
         return await System.Windows.Application.Current.Dispatcher.InvokeAsync(async () =>
         {
-            string? backupText = null;
-            bool hadText = false;
+            BeginInternalClipboard();
             try
             {
-                if (System.Windows.Clipboard.ContainsText())
-                {
-                    backupText = System.Windows.Clipboard.GetText();
-                    hadText = true;
-                }
-                System.Windows.Clipboard.SetText(text);
-            }
-            catch
-            {
-                return SendUnicodeString(text);
-            }
-
-            long? insertionTimestamp = SendCtrlKey(0x56) ? Stopwatch.GetTimestamp() : null; // Ctrl+V
-
-            await Task.Delay(120);
-            if (hadText && backupText != null)
-            {
+                string? backupText = null;
+                bool hadText = false;
                 try
                 {
-                    System.Windows.Clipboard.SetText(backupText);
+                    if (System.Windows.Clipboard.ContainsText())
+                    {
+                        backupText = System.Windows.Clipboard.GetText();
+                        hadText = true;
+                    }
+                    System.Windows.Clipboard.SetText(text);
                 }
                 catch
                 {
-                    // Ignore
+                    return SendUnicodeString(text);
                 }
+
+                long? insertionTimestamp = SendCtrlKey(0x56) ? Stopwatch.GetTimestamp() : null; // Ctrl+V
+
+                await Task.Delay(120);
+                if (hadText && backupText != null)
+                {
+                    try
+                    {
+                        System.Windows.Clipboard.SetText(backupText);
+                    }
+                    catch
+                    {
+                        // Ignore
+                    }
+                }
+                else
+                {
+                    Volatile.Write(ref _lastInternalOnlySequence, Win32Api.GetClipboardSequenceNumber());
+                }
+                return insertionTimestamp;
             }
-            return insertionTimestamp;
+            finally
+            {
+                EndInternalClipboard();
+            }
         }).Task.Unwrap();
     }
 

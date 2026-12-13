@@ -230,6 +230,7 @@ public struct TypeFlowConfig: Codable, Equatable {
     public var preserveColloquial = true
     public var hostProfileID: String
     public var enableAutoLexiconSync: Bool
+    public var enableClipboardSync: Bool = true
     public var enableLocalLearning = true
     public var enableLearningUpload = false
     public var enableAIFeedback = false
@@ -343,6 +344,7 @@ public struct TypeFlowConfig: Codable, Equatable {
         hostAccessToken: String = "",
         hostProfileID: String = "",
         enableAutoLexiconSync: Bool = false,
+        enableClipboardSync: Bool = true,
         enableProgrammerPunctuation: Bool = false,
         enableShiftSpaceFullShape: Bool = false
     ) {
@@ -365,6 +367,7 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.hostAccessToken = hostAccessToken
         self.hostProfileID = hostProfileID
         self.enableAutoLexiconSync = enableAutoLexiconSync
+        self.enableClipboardSync = enableClipboardSync
     }
 
     public init(from decoder: Decoder) throws {
@@ -405,6 +408,7 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.preserveColloquial = try c.decodeIfPresent(Bool.self, forKey: .preserveColloquial) ?? true
         self.hostProfileID = try c.decodeIfPresent(String.self, forKey: .hostProfileID) ?? def.hostProfileID
         self.enableAutoLexiconSync = try c.decodeIfPresent(Bool.self, forKey: .enableAutoLexiconSync) ?? def.enableAutoLexiconSync
+        self.enableClipboardSync = try c.decodeIfPresent(Bool.self, forKey: .enableClipboardSync) ?? true
         // Older builds bundled uploads with automatic downloads. Require separate opt-in.
         enableLocalLearning = try c.decodeIfPresent(Bool.self, forKey: .enableLocalLearning) ?? true
         enableLearningUpload = try c.decodeIfPresent(Bool.self, forKey: .enableLearningUpload) ?? false
@@ -435,6 +439,14 @@ public final class ConfigStore: ObservableObject {
                 }
                 config.learningGeneration = UUID()
                 MainActor.assumeIsolated { HostSyncClient.shared.configure(config) }
+            }
+            if hostChanged || oldValue.useHostServer != config.useHostServer || oldValue.enableClipboardSync != config.enableClipboardSync {
+                let snapshot = config
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { ClipboardSyncClient.shared.configure(snapshot) }
+                } else {
+                    Task { @MainActor in ClipboardSyncClient.shared.configure(snapshot) }
+                }
             }
             save()
         }
