@@ -38,6 +38,8 @@ final class KeyboardViewController: UIInputViewController {
     private var isChineseMode = true
     private var layoutMode: KeyboardLayoutMode = .qwerty26
     private var composingRaw = ""
+    private var lastSegmentedDisplay = ""
+    private var lastSegmentedRaw = ""
     private var lastResolvedComposingRaw = ""
     private var lastResolvedT9Syllable: String?
     private var inlineDocumentPinyin = ""
@@ -106,7 +108,7 @@ final class KeyboardViewController: UIInputViewController {
             rootView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
 
-        let hc = view.heightAnchor.constraint(equalToConstant: 276)
+        let hc = view.heightAnchor.constraint(equalToConstant: 260)
         hc.priority = UILayoutPriority(999)
         hc.isActive = true
         self.heightConstraint = hc
@@ -675,8 +677,16 @@ final class KeyboardViewController: UIInputViewController {
             }
             composingRaw.append(ch.lowercased())
             selectedT9Syllable = nil
-            // Immediate 0.01ms visual echo of typed pinyin while candidates compute async
-            rootView.updateComposingDisplayImmediately(composingRaw)
+            // Immediate 0.01ms zero-flicker incremental display preserving existing syllable spaces
+            let optimistic = LocalPinyinEngine.shared.quickIncrementalDisplay(
+                previousDisplay: lastSegmentedDisplay,
+                previousRaw: lastSegmentedRaw,
+                newRaw: composingRaw,
+                scheme: config.pinyinScheme
+            )
+            lastSegmentedDisplay = optimistic
+            lastSegmentedRaw = composingRaw
+            rootView.updateComposingDisplayImmediately(optimistic)
             scheduleAsyncLocalQuery()
             scheduleBackgroundAIHelpers()
         } else {
@@ -703,6 +713,8 @@ final class KeyboardViewController: UIInputViewController {
             }
             composingRaw.append(digit)
             selectedT9Syllable = nil
+            lastSegmentedDisplay = composingRaw
+            lastSegmentedRaw = composingRaw
             rootView.updateComposingDisplayImmediately(composingRaw)
             scheduleAsyncLocalQuery()
             scheduleBackgroundAIHelpers()
@@ -747,6 +759,8 @@ final class KeyboardViewController: UIInputViewController {
             DispatchQueue.main.async {
                 guard let self, self.queryGeneration == gen, self.composingRaw == raw else { return }
                 self.t9Syllables = result.t9Syllables
+                self.lastSegmentedDisplay = result.segmentedDisplay
+                self.lastSegmentedRaw = raw
                 self.lastResolvedComposingRaw = raw
                 self.lastResolvedT9Syllable = pinnedSyl
                 self.barState = .localComposing(display: result.segmentedDisplay, candidates: result.candidates)
@@ -833,6 +847,8 @@ final class KeyboardViewController: UIInputViewController {
         selectedT9Syllable = nil
         if remaining.isEmpty {
             queryGeneration &+= 1
+            lastSegmentedDisplay = ""
+            lastSegmentedRaw = ""
             t9Syllables = []
             barState = .idle
             autoPauseTask?.cancel()
@@ -841,7 +857,15 @@ final class KeyboardViewController: UIInputViewController {
             render()
             scheduleNextWordPredictions(context: cachedPrevCJKContext)
         } else {
-            rootView.updateComposingDisplayImmediately(remaining)
+            let optimistic = LocalPinyinEngine.shared.quickIncrementalDisplay(
+                previousDisplay: lastSegmentedDisplay,
+                previousRaw: raw,
+                newRaw: remaining,
+                scheme: ConfigStore.shared.config.pinyinScheme
+            )
+            lastSegmentedDisplay = optimistic
+            lastSegmentedRaw = remaining
+            rootView.updateComposingDisplayImmediately(optimistic)
             scheduleAsyncLocalQuery()
             scheduleBackgroundAIHelpers()
         }
@@ -875,6 +899,8 @@ final class KeyboardViewController: UIInputViewController {
         }
         queryGeneration &+= 1
         t9Syllables = result.t9Syllables
+        lastSegmentedDisplay = result.segmentedDisplay
+        lastSegmentedRaw = raw
         lastResolvedComposingRaw = raw
         lastResolvedT9Syllable = selectedT9Syllable
         barState = .localComposing(display: result.segmentedDisplay, candidates: result.candidates)
@@ -894,6 +920,8 @@ final class KeyboardViewController: UIInputViewController {
     private func clearComposing() {
         queryGeneration &+= 1
         composingRaw = ""
+        lastSegmentedDisplay = ""
+        lastSegmentedRaw = ""
         lastResolvedComposingRaw = ""
         lastResolvedT9Syllable = nil
         inlineDocumentPinyin = ""
@@ -953,12 +981,21 @@ final class KeyboardViewController: UIInputViewController {
     private func handleDeleteBackward() {
         finalizeActiveAIFeedbackIfNeeded()
         if !composingRaw.isEmpty {
+            let prevRaw = composingRaw
             composingRaw.removeLast()
             selectedT9Syllable = nil
             if composingRaw.isEmpty {
                 clearComposing()
             } else {
-                rootView.updateComposingDisplayImmediately(composingRaw)
+                let optimistic = LocalPinyinEngine.shared.quickIncrementalDisplay(
+                    previousDisplay: lastSegmentedDisplay,
+                    previousRaw: prevRaw,
+                    newRaw: composingRaw,
+                    scheme: ConfigStore.shared.config.pinyinScheme
+                )
+                lastSegmentedDisplay = optimistic
+                lastSegmentedRaw = composingRaw
+                rootView.updateComposingDisplayImmediately(optimistic)
                 scheduleAsyncLocalQuery()
                 scheduleBackgroundAIHelpers()
             }
