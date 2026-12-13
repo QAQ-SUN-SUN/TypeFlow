@@ -72,6 +72,7 @@ internal static class LocalInputTests
             var relaxed = RimeEngine.PrepareSchema(schema, false, patch);
             Check(!strict.Contains("derive/ong$/on/") && !strict.Contains("fud") && strict.Contains("abbrev/") &&
                 relaxed.Contains("derive/fud$/fu/") && !relaxed.Contains("bogus"), "Strict pinyin preprocessing");
+            CheckParityFeatures(schema, patch);
 
             using var engine = new RimeEngine([path], Path.Combine(path, "user"), templates, () => false);
             await Deploy(engine);
@@ -175,6 +176,125 @@ internal static class LocalInputTests
         finally { temporary.Delete(true); }
         Console.WriteLine("Local input, focus, fallback and ranking checks passed.");
     }
+    private static void CheckParityFeatures(string schema, string patch)
+    {
+        static void Check(bool condition, string description)
+        {
+            if (!condition) throw new Exception(description);
+        }
+
+        // Config defaults, migration from legacy JSON, and Clone() parity
+        var defaults = TypeFlowConfig.CreateDefault();
+        Check(defaults.PreserveColloquial && defaults.PinyinScheme == PinyinSchemes.Quanpin &&
+              defaults.FuzzyZhChSh && defaults.FuzzyNasal &&
+              !defaults.FuzzyLN && !defaults.FuzzyFH && !defaults.FuzzyRL && !defaults.FuzzyIangUang &&
+              defaults.EnableEmojiSuggestions, "Default parity config values");
+
+        var legacy = JsonSerializer.Deserialize<TypeFlowConfig>("{}")!;
+        Check(legacy.PreserveColloquial && PinyinSchemes.Normalize(legacy.PinyinScheme) == PinyinSchemes.Quanpin &&
+              legacy.FuzzyZhChSh && legacy.FuzzyNasal && legacy.EnableEmojiSuggestions,
+              "Legacy JSON config defaults");
+
+        var modified = defaults.Clone();
+        modified.PreserveColloquial = false;
+        modified.PinyinScheme = "FLYPY";
+        modified.FuzzyZhChSh = false;
+        modified.FuzzyNasal = false;
+        modified.FuzzyLN = true;
+        modified.FuzzyFH = true;
+        modified.FuzzyRL = true;
+        modified.FuzzyIangUang = true;
+        modified.EnableEmojiSuggestions = false;
+        var cloned = modified.Clone();
+        Check(!cloned.PreserveColloquial && cloned.PinyinScheme == PinyinSchemes.Flypy &&
+              !cloned.FuzzyZhChSh && !cloned.FuzzyNasal &&
+              cloned.FuzzyLN && cloned.FuzzyFH && cloned.FuzzyRL && cloned.FuzzyIangUang &&
+              !cloned.EnableEmojiSuggestions, "Clone preserves parity settings");
+        Check(PinyinSchemes.Normalize("unknown") == PinyinSchemes.Quanpin &&
+              PinyinSchemes.Normalize("Ziranma") == PinyinSchemes.Ziranma &&
+              PinyinSchemes.Normalize("MSPY") == PinyinSchemes.Mspy &&
+              PinyinSchemes.Normalize("sogou") == PinyinSchemes.Sogou, "Scheme normalization");
+
+        // Fine-grained fuzzy pinyin rules
+        var noFuzzy = RimeEngine.PrepareSchema(schema, new RimeSchemaOptions(
+            PinyinSchemes.Quanpin, StrictPinyin: false,
+            FuzzyZhChSh: false, FuzzyNasal: false,
+            FuzzyLN: false, FuzzyFH: false, FuzzyRL: false, FuzzyIangUang: false), patch);
+        Check(noFuzzy.Contains("derive/ao$/oa/") && noFuzzy.Contains("derive/fud$/fu/") &&
+              !noFuzzy.Contains("derive/ong$/on/") &&
+              !noFuzzy.Contains("derive/^([zcs])h/$1/") &&
+              !noFuzzy.Contains("derive/([ei])n$/$1ng/") &&
+              !noFuzzy.Contains("derive/^l/n/") &&
+              !noFuzzy.Contains("derive/^f/h/") &&
+              !noFuzzy.Contains("derive/^r/l/") &&
+              !noFuzzy.Contains("derive/([iu])an$/$1ang/"), "No fuzzy rules when all disabled");
+
+        var allFuzzy = RimeEngine.PrepareSchema(schema, new RimeSchemaOptions(
+            PinyinSchemes.Quanpin, StrictPinyin: false,
+            FuzzyZhChSh: true, FuzzyNasal: true,
+            FuzzyLN: true, FuzzyFH: true, FuzzyRL: true, FuzzyIangUang: true), patch);
+        Check(allFuzzy.Contains("derive/^([zcs])h/$1/") && allFuzzy.Contains("derive/^([zcs])([^h])/$1h$2/") &&
+              allFuzzy.Contains("derive/([ei])n$/$1ng/") && allFuzzy.Contains("derive/([^iu])an$/$1ang/") &&
+              allFuzzy.Contains("derive/ong$/on/") &&
+              allFuzzy.Contains("derive/^l/n/") && allFuzzy.Contains("derive/^n/l/") &&
+              allFuzzy.Contains("derive/^f/h/") && allFuzzy.Contains("derive/^h/f/") &&
+              allFuzzy.Contains("derive/^r/l/") && allFuzzy.Contains("derive/^l/r/") &&
+              allFuzzy.Contains("derive/([iu])an$/$1ang/") && allFuzzy.Contains("derive/([iu])ang$/$1an/"),
+              "All fine-grained fuzzy rules emitted");
+
+        var strictAllFuzzy = RimeEngine.PrepareSchema(schema, new RimeSchemaOptions(
+            PinyinSchemes.Quanpin, StrictPinyin: true,
+            FuzzyZhChSh: true, FuzzyNasal: true,
+            FuzzyLN: true, FuzzyFH: true, FuzzyRL: true, FuzzyIangUang: true), patch);
+        Check(strictAllFuzzy.Contains("abbrev/") &&
+              !strictAllFuzzy.Contains("derive/ong$/on/") &&
+              !strictAllFuzzy.Contains("derive/^l/n/") &&
+              !strictAllFuzzy.Contains("derive/fud$/fu/"), "Strict pinyin overrides all fuzzy and typo rules");
+
+        // Double-pinyin (Shuangpin) algebra injection
+        var flypy = RimeEngine.PrepareSchema(schema, RimeSchemaOptions.Default with { PinyinScheme = PinyinSchemes.Flypy }, patch);
+        Check(flypy.Contains("xform/iu$/Q/") && flypy.Contains("xform/(.)ei$/$1W/") &&
+              flypy.Contains("xform/ing$|uai$/K/") && flypy.Contains("xlit/QWRTYUIOPSDFGHJKLZXCVBNM/qwrtyuiopsdfghjklzxcvbnm/") &&
+              !flypy.Contains("abbrev/") && !flypy.Contains("ZYXWVUTSRQPONMLKJIHGFEDCBA;"), "Flypy double-pinyin schema");
+
+        var ziranma = RimeEngine.PrepareSchema(schema, RimeSchemaOptions.Default with { PinyinScheme = PinyinSchemes.Ziranma }, patch);
+        Check(ziranma.Contains("xform/[iu]a$/W/") && ziranma.Contains("xform/ing$|uai$/Y/") &&
+              ziranma.Contains("xform/(.)ai$/$1L/") && !ziranma.Contains("ZYXWVUTSRQPONMLKJIHGFEDCBA;"), "Ziranma double-pinyin schema");
+
+        var mspy = RimeEngine.PrepareSchema(schema, RimeSchemaOptions.Default with { PinyinScheme = PinyinSchemes.Mspy }, patch);
+        Check(mspy.Contains("xform/^([aoe])(.*)$/O$1$2/") && mspy.Contains("xform/ing$/;/") &&
+              mspy.Contains("derive/^([nl])ve$/$1V/") && mspy.Contains("ZYXWVUTSRQPONMLKJIHGFEDCBA;"), "MSPY double-pinyin schema");
+
+        var sogou = RimeEngine.PrepareSchema(schema, RimeSchemaOptions.Default with { PinyinScheme = PinyinSchemes.Sogou }, patch);
+        Check(sogou.Contains("xform/^([aoe])(.*)$/O$1$2/") && sogou.Contains("xform/ing$/;/") &&
+              sogou.Contains("derive/^([nl])v$/$1V/") && !sogou.Contains("derive/^([nl])ve$/$1V/") &&
+              sogou.Contains("ZYXWVUTSRQPONMLKJIHGFEDCBA;"), "Sogou double-pinyin schema");
+
+        // Emoji suggester & candidate injection
+        var flag = EmojiSuggester.Suggest(["中国", "忠国"], "zhong guo");
+        Check(flag.Length == 1 && flag[0] == "🇨🇳", "Word-to-emoji suggestion");
+        var direct = EmojiSuggester.Suggest(["ok"], "ok");
+        Check(direct.Length == 2 && direct[0] == "👌" && direct[1] == "✅", "Direct pinyin-to-emoji suggestion");
+        var qaq = EmojiSuggester.Suggest(["qaq"], "QAQ");
+        Check(qaq.Length == 2 && qaq[0] == "🥺" && qaq[1] == "😭", "Case-insensitive pinyin emoji suggestion");
+
+        var (injected, injectedIdx) = EmojiSuggester.Inject(["你好", "泥豪"], [0, 1], "ni hao", enabled: true);
+        Check(injected.Length == 4 && injectedIdx.Length == 4 &&
+              injected[0] == "你好" && injectedIdx[0] == 0 &&
+              injected[1] == "👋" && injectedIdx[1] == -1 &&
+              injected[2] == "😊" && injectedIdx[2] == -1 &&
+              injected[3] == "泥豪" && injectedIdx[3] == 1, "Emoji injection preserves rank 0 and marks synthetic indices");
+
+        var (disabled, disabledIdx) = EmojiSuggester.Inject(["你好", "泥豪"], [0, 1], "ni hao", enabled: false);
+        Check(disabled.Length == 2 && disabledIdx.Length == 2 && disabled[0] == "你好", "Disabled emoji suggestion leaves candidates unchanged");
+
+        var nineChoices = new[] { "哈哈", "二", "三", "四", "五", "六", "七", "八", "九" };
+        var nineIndices = new[] { 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+        var (capped, cappedIdx) = EmojiSuggester.Inject(nineChoices, nineIndices, "ha ha", enabled: true);
+        Check(capped.Length == 9 && cappedIdx.Length == 9 && capped[0] == "哈哈" && capped[1] == "😂" && cappedIdx[1] == -1,
+              "Emoji injection caps page size at 9");
+    }
+
     private static async Task CheckNativeCommand(RimeEngine engine, string path, bool direct)
     {
         const int editor = 0x7fffffe0, service = 0x7fffffe2;

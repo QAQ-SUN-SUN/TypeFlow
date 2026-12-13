@@ -2,6 +2,7 @@ import Foundation
 
 public enum HostClientError: LocalizedError {
     case invalidHostURL
+    case sensitiveInput
     case httpError(code: Int, message: String)
     case emptyResponse
     case serverError(String)
@@ -9,7 +10,9 @@ public enum HostClientError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .invalidHostURL:
-            return "无效的主机地址，请在 TypeFlow 中配置"
+            return "无效的主机地址，请检查 https:// 或 http:// 格式"
+        case .sensitiveInput:
+            return "内容受本地隐私保护"
         case .httpError(let code, let message):
             return "主机请求失败 (HTTP \(code))：\(message.prefix(120))"
         case .emptyResponse:
@@ -30,6 +33,8 @@ public struct HostStreamResult {
     public let ttftMs: Int
     public let totalMs: Int
     public let profileID: String
+    public let requestID: String?
+    public let timing: HostTransformTiming
 }
 
 /// All model calls go exclusively through the user's TypeFlow Host Server.
@@ -43,23 +48,18 @@ public final class HostClient {
         cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 30
         cfg.waitsForConnectivity = false
-        self.session = URLSession(configuration: cfg)
+        self.session = URLSession(configuration: cfg, delegate: HostRedirectPolicy(), delegateQueue: nil)
     }
 
-    private func normalizedBaseURL(_ raw: String) throws -> String {
-        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        while trimmed.hasSuffix("/") {
-            trimmed.removeLast()
+    public func normalizedBaseURL(_ raw: String) throws -> URL {
+        guard let base = HostEndpoint.base(raw) else {
+            throw HostClientError.invalidHostURL
         }
-        guard !trimmed.isEmpty else { throw HostClientError.invalidHostURL }
-        if !trimmed.lowercased().hasPrefix("http://") && !trimmed.lowercased().hasPrefix("https://") {
-            trimmed = "http://" + trimmed
-        }
-        guard URL(string: trimmed) != nil else { throw HostClientError.invalidHostURL }
-        return trimmed
+        return base
     }
 
-    private func applyAuth(_ request: inout URLRequest, token: String) {
+    private func applyAuth(_ request: inout URLRequest, token: String, client: String = "ios-keyboard") {
+        request.setValue(client, forHTTPHeaderField: "X-TypeFlow-Client")
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             request.setValue("Bearer \(trimmed)", forHTTPHeaderField: "Authorization")
@@ -68,13 +68,11 @@ public final class HostClient {
 
     public func fetchProfiles(hostURL: String, accessToken: String) async throws -> HostProfilesResponse {
         let base = try normalizedBaseURL(hostURL)
-        guard let url = URL(string: "\(base)/v1/profiles") else {
-            throw HostClientError.invalidHostURL
-        }
+        let url = base.appendingPathComponent("v1/profiles")
 
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
-        applyAuth(&req, token: accessToken)
+        applyAuth(&req, token: accessToken, client: "ios-app")
 
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse else {
@@ -91,40 +89,47 @@ public final class HostClient {
         input: String,
         action: TransformAction,
         config: TypeFlowConfig,
+        client: String = "ios-keyboard",
+        appCategory: String = "other",
+        trigger: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        transport: URLSession? = nil,
         onPartial: @escaping @Sendable ([String]) -> Void
     ) async throws -> HostStreamResult {
         guard !LocalPrivacyRedactor.shouldDropEvent(fields: [input] + config.protectedTerms) else {
-            throw HostClientError.serverError("内容受本地隐私保护")
+            throw HostClientError.sensitiveInput
         }
         let base = try normalizedBaseURL(config.hostURL)
-        guard let url = URL(string: "\(base)/v1/transform") else {
-            throw HostClientError.invalidHostURL
-        }
+        let url = base.appendingPathComponent("v1/transform")
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        applyAuth(&req, token: config.accessToken)
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        applyAuth(&req, token: config.accessToken, client: client)
 
         var payload: [String: Any] = [
             "text": input,
             "action": action.rawValue,
+            "client": client,
+            "app_category": appCategory,
             "options": [
                 "suppress_trailing_period": config.suppressTrailingPeriod,
                 "add_cjk_spacing": config.addCJKSpacing,
                 "enable_multi_candidates": config.enableMultiCandidates,
+                "preserve_colloquial": config.preserveColloquial,
                 "protected_terms": config.protectedTerms
             ]
         ]
-        if !config.selectedProfileID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            payload["profile_id"] = config.selectedProfileID
+        let profileID = config.selectedProfileID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !profileID.isEmpty {
+            payload["profile_id"] = profileID
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let start = CFAbsoluteTimeGetCurrent()
-        var firstDeltaTime: CFAbsoluteTime?
+        let start = ProcessInfo.processInfo.systemUptime
+        var firstDeltaTime: TimeInterval?
 
-        let (bytes, response) = try await session.bytes(for: req)
+        let (bytes, response) = try await (transport ?? session).bytes(for: req, delegate: HostRedirectPolicy())
         guard let http = response as? HTTPURLResponse else {
             throw HostClientError.emptyResponse
         }
@@ -140,7 +145,8 @@ public final class HostClient {
         var finalCandidates: [String] = []
         var serverTtft = 0
         var serverTotal = 0
-        var usedProfileID = config.selectedProfileID
+        var usedProfileID = profileID
+        var requestID: String?
 
         for try await line in bytes.lines {
             try Task.checkCancellation()
@@ -160,7 +166,7 @@ public final class HostClient {
 
             if type == "delta", let candidates = obj["candidates"] as? [String], !candidates.isEmpty {
                 if firstDeltaTime == nil {
-                    firstDeltaTime = CFAbsoluteTimeGetCurrent()
+                    firstDeltaTime = ProcessInfo.processInfo.systemUptime
                 }
                 finalCandidates = candidates
                 onPartial(candidates)
@@ -171,6 +177,7 @@ public final class HostClient {
                 if let tv = obj["ttft_ms"] as? Int { serverTtft = tv }
                 if let tot = obj["total_ms"] as? Int { serverTotal = tot }
                 if let pid = obj["profile_id"] as? String { usedProfileID = pid }
+                if let rid = obj["request_id"] as? String { requestID = rid }
                 break
             }
         }
@@ -179,14 +186,17 @@ public final class HostClient {
             throw HostClientError.emptyResponse
         }
 
-        let localTotal = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
-        let localTtft = firstDeltaTime.map { Int(($0 - start) * 1000) } ?? localTotal
+        let end = ProcessInfo.processInfo.systemUptime
+        let localTotal = Int((end - start) * 1000)
+        let localTtft = Int(((firstDeltaTime ?? end) - start) * 1000)
 
         return HostStreamResult(
             candidates: finalCandidates,
             ttftMs: serverTtft > 0 ? serverTtft : localTtft,
             totalMs: serverTotal > 0 ? serverTotal : localTotal,
-            profileID: usedProfileID
+            profileID: usedProfileID,
+            requestID: requestID,
+            timing: HostTransformTiming(trigger: trigger, sent: start, first: firstDeltaTime ?? end)
         )
     }
 }

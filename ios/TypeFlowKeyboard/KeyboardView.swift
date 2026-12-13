@@ -1,411 +1,2169 @@
-import SwiftUI
 import UIKit
 
-@MainActor
-final class KeyboardViewModel: ObservableObject {
-    enum BarState: Equatable {
-        case idle
-        case loading(action: TransformAction, preview: String)
-        case ready(candidates: [String], selectedIndex: Int, latencyMs: Int)
-        case error(message: String)
+// MARK: - Keyboard UI State
+
+enum KeyboardPage: Equatable {
+    case letters
+    case numbers
+    case symbols
+}
+
+enum KeyboardBarState {
+    case idle
+    case localComposing(display: String, candidates: [LocalCandidate])
+    case loading(action: TransformAction, preview: String)
+    case ready(candidates: [String], selectedIndex: Int, latencyMs: Int)
+    case error(message: String)
+}
+
+// MARK: - Shared Palette (Zero Offscreen Shadows, 1:1 Native iOS Colors)
+
+private struct NativePalette {
+    let isDark: Bool
+
+    var letterFill: UIColor {
+        isDark ? UIColor.white.withAlphaComponent(0.30) : .white
     }
 
-    @Published var barState: BarState = .idle
-    @Published var previewEnabled = false
-    @Published var isShifted: Bool = false
-    @Published var isSymbolsPage: Bool = false
-    @Published var activeModelName: String = ConfigStore.shared.config.activeProfileDisplayName
-    @Published var isUsingAppGroup: Bool = ConfigStore.shared.isUsingAppGroup
-
-    var originalText: String = ""
-    var currentInsertedLength: Int = 0
-    var activeTask: Task<Void, Never>?
-
-    weak var controller: KeyboardViewController?
-
-    func refreshConfig() {
-        ConfigStore.shared.reload()
-        activeModelName = ConfigStore.shared.config.activeProfileDisplayName
-        isUsingAppGroup = ConfigStore.shared.isUsingAppGroup
+    var letterPressed: UIColor {
+        isDark ? UIColor.white.withAlphaComponent(0.46) : UIColor(white: 0.87, alpha: 1)
     }
 
-    func cycleModel() {
-        let profiles = ConfigStore.shared.config.cachedProfiles
-        guard !profiles.isEmpty else {
-            barState = .error(message: "请先在 TypeFlow 主 App 拉取主机模型")
-            return
-        }
-        let currentID = ConfigStore.shared.config.selectedProfileID
-        let nextIndex: Int
-        if let idx = profiles.firstIndex(where: { $0.id == currentID }) {
-            nextIndex = (idx + 1) % profiles.count
-        } else {
-            nextIndex = 0
-        }
-        ConfigStore.shared.config.selectedProfileID = profiles[nextIndex].id
-        activeModelName = profiles[nextIndex].name
-        haptic(.light)
+    var modifierFill: UIColor {
+        isDark
+            ? UIColor.white.withAlphaComponent(0.13)
+            : UIColor(red: 0.675, green: 0.702, blue: 0.745, alpha: 1)
     }
 
-    func importConfigFromPasteboard() {
-        guard let str = UIPasteboard.general.string, !str.isEmpty else {
-            barState = .error(message: "剪贴板为空，请先在主 App 复制配置 JSON")
-            return
-        }
-        if ConfigStore.shared.importJSON(str) {
-            refreshConfig()
-            barState = .error(message: "已导入主机配置（\(activeModelName)）")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                if case .error(let msg) = self?.barState, msg.hasPrefix("已导入") {
-                    self?.barState = .idle
-                }
-            }
-        } else {
-            barState = .error(message: "剪贴板不是有效的 TypeFlow 配置 JSON")
-        }
+    var modifierPressed: UIColor {
+        isDark ? UIColor.white.withAlphaComponent(0.28) : .white
     }
 
-    func trigger(_ action: TransformAction) {
-        haptic(.medium)
-        controller?.triggerTransform(action: action)
+    var keyBottomRim: UIColor {
+        isDark ? UIColor.black.withAlphaComponent(0.45) : UIColor.black.withAlphaComponent(0.28)
     }
 
-    func selectCandidate(_ index: Int) {
-        haptic(.light)
-        controller?.switchCandidate(to: index)
+    var labelColor: UIColor {
+        isDark ? .white : .black
     }
 
-    func revert() {
-        haptic(.light)
-        controller?.revertActiveReplacement()
+    var secondaryLabel: UIColor {
+        isDark ? UIColor.white.withAlphaComponent(0.65) : UIColor.black.withAlphaComponent(0.55)
     }
 
-    func cancel() {
-        activeTask?.cancel()
-        activeTask = nil
-        barState = .idle
+    var separator: UIColor {
+        isDark ? UIColor.white.withAlphaComponent(0.18) : UIColor.black.withAlphaComponent(0.14)
     }
 
-    func insertCharacter(_ text: String) {
-        haptic(.light)
-        if case .ready = barState {
-            barState = .idle
-        }
-        controller?.textDocumentProxy.insertText(text)
-        controller?.didEditText()
-        if isShifted && !isSymbolsPage {
-            isShifted = false
-        }
+    var pillFill: UIColor {
+        isDark ? UIColor.white.withAlphaComponent(0.12) : UIColor.black.withAlphaComponent(0.06)
     }
 
-    func deleteBackward() {
-        haptic(.light)
-        if case .ready = barState {
-            barState = .idle
-        }
-        controller?.textDocumentProxy.deleteBackward()
-        controller?.didEditText()
-    }
-
-    func nextKeyboard() {
-        controller?.advanceToNextInputMode()
-    }
-
-    func haptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
-        guard ConfigStore.shared.config.enableHaptics else { return }
-        let gen = UIImpactFeedbackGenerator(style: style)
-        gen.impactOccurred()
+    var calloutFill: UIColor {
+        isDark ? UIColor(red: 0.34, green: 0.34, blue: 0.36, alpha: 1) : .white
     }
 }
 
-struct KeyboardView: View {
-    @ObservedObject var vm: KeyboardViewModel
+private func disableScrollEdgeEffects(_ scrollView: UIScrollView) {
+    #if compiler(>=6.2)
+    if #available(iOS 26.0, *) {
+        scrollView.topEdgeEffect.isHidden = true
+        scrollView.bottomEdgeEffect.isHidden = true
+        scrollView.leftEdgeEffect.isHidden = true
+        scrollView.rightEdgeEffect.isHidden = true
+    }
+    #endif
+}
+
+/// Lightweight 2-layer key cap: a 1pt bottom rim view + main cap view.
+/// Looks identical to Apple's 1pt drop shadow while completely avoiding GPU offscreen rendering!
+private final class FastKeyCapView: UIView {
+    private let rimView = UIView()
+    private let capView = UIView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+
+        rimView.layer.cornerRadius = 5.0
+        rimView.layer.cornerCurve = .continuous
+        capView.layer.cornerRadius = 5.0
+        capView.layer.cornerCurve = .continuous
+
+        addSubview(rimView)
+        addSubview(capView)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let b = bounds
+        rimView.frame = CGRect(x: 0, y: 1, width: b.width, height: b.height)
+        capView.frame = b
+    }
+
+    func setColors(fill: UIColor, rim: UIColor) {
+        capView.backgroundColor = fill
+        rimView.backgroundColor = rim
+    }
+}
+
+// MARK: - Candidate Collection View Cell (120Hz Reused Cells)
+
+private final class CandidateChipCell: UICollectionViewCell {
+    static let reuseID = "CandidateChipCell"
+
+    private let titleLabel = UILabel()
+    private let divider = UIView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        titleLabel.textAlignment = .center
+        titleLabel.lineBreakMode = .byTruncatingTail
+        contentView.addSubview(titleLabel)
+        contentView.addSubview(divider)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        titleLabel.frame = contentView.bounds
+        divider.frame = CGRect(x: 0, y: (contentView.bounds.height - 16) / 2, width: 0.5, height: 16)
+    }
+
+    func configure(text: String, highlighted: Bool, showLeftDivider: Bool, isPunctuation: Bool, palette: NativePalette) {
+        titleLabel.text = text
+        if isPunctuation {
+            titleLabel.font = .systemFont(ofSize: 16, weight: .regular)
+            titleLabel.textColor = palette.labelColor.withAlphaComponent(0.88)
+        } else {
+            titleLabel.font = .systemFont(ofSize: 17.5, weight: highlighted ? .medium : .regular)
+            titleLabel.textColor = highlighted ? .systemBlue : palette.labelColor
+        }
+        divider.backgroundColor = palette.separator
+        divider.isHidden = !showLeftDivider
+    }
+}
+
+private final class ExpandedCandidateCell: UICollectionViewCell {
+    static let reuseID = "ExpandedCandidateCell"
+
+    private let titleLabel = UILabel()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        contentView.layer.cornerRadius = 7
+        contentView.layer.cornerCurve = .continuous
+        titleLabel.textAlignment = .center
+        titleLabel.lineBreakMode = .byTruncatingTail
+        contentView.addSubview(titleLabel)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        titleLabel.frame = contentView.bounds.insetBy(dx: 4, dy: 0)
+    }
+
+    func configure(text: String, highlighted: Bool, palette: NativePalette) {
+        titleLabel.text = text
+        titleLabel.font = .systemFont(ofSize: 18, weight: highlighted ? .medium : .regular)
+        titleLabel.textColor = highlighted ? .systemBlue : palette.labelColor
+        contentView.backgroundColor = highlighted
+            ? UIColor.systemBlue.withAlphaComponent(palette.isDark ? 0.22 : 0.12)
+            : palette.letterFill
+    }
+}
+
+// MARK: - Unified 4-Row Multi-Touch Keyboard Canvas (Zero Dead Zones, Instant Touch-Down Commit)
+
+private final class NativeKeyboardCanvasView: UIView {
+    private enum KeyKind {
+        case character(String)
+        case shift
+        case backspace
+        case toggleSymbols
+        case toggleLang
+        case globe
+        case space
+        case returnKey
+    }
+
+    private struct KeyCell {
+        var kind: KeyKind
+        let row: Int
+        var frame: CGRect
+        let cap: FastKeyCapView
+        let label: UILabel?
+        let imageView: UIImageView?
+    }
+
+    private final class TrackedTouch {
+        var keyIndex: Int
+        let startPoint: CGPoint
+        let startTime: TimeInterval
+        var committed: Bool
+        var swipedClear: Bool = false
+        var activeVariants: [String]?
+        var selectedVariantIndex: Int = 0
+        var isDraggingCursor: Bool = false
+        var lastDragX: CGFloat = 0
+
+        init(keyIndex: Int, startPoint: CGPoint, startTime: TimeInterval, committed: Bool) {
+            self.keyIndex = keyIndex
+            self.startPoint = startPoint
+            self.startTime = startTime
+            self.committed = committed
+            self.lastDragX = startPoint.x
+        }
+    }
+
+    private static let longPressVariants: [String: [String]] = [
+        "0": ["0", "°", "º"],
+        "-": ["-", "—", "–", "•"],
+        "—": ["—", "-", "–", "•"],
+        "/": ["/", "\\"],
+        "￥": ["￥", "$", "€", "£", "¥", "₩", "¢"],
+        "$": ["$", "￥", "€", "£", "¥", "₩", "¢"],
+        "€": ["€", "$", "￥", "£", "¥"],
+        "“": ["“", "”", "「", "」", "『", "』", "\""],
+        "”": ["”", "“", "」", "「", "』", "『", "\""],
+        "\"": ["\"", "“", "”", "「", "」", "«", "»"],
+        "'": ["'", "’", "‘", "`"],
+        "。": ["。", "……", "…", ".", "·"],
+        ".": [".", "…", "。", "·"],
+        "，": ["，", ",", "、"],
+        "？": ["？", "?", "¿"],
+        "?": ["?", "？", "¿"],
+        "！": ["！", "!", "¡"],
+        "!": ["!", "！", "¡"],
+        "（": ["（", "(", "【", "《", "「", "[", "{"],
+        "）": ["）", ")", "】", "》", "」", "]", "}"],
+        "(": ["(", "（", "[", "{", "<"],
+        ")": [")", "）", "]", "}", ">"],
+        "【": ["【", "[", "「", "『", "《"],
+        "】": ["】", "]", "」", "』", "》"],
+        "《": ["《", "〈", "<", "«"],
+        "》": ["》", "〉", ">", "»"],
+        "～": ["～", "~", "≈", "〜"],
+        "~": ["~", "～", "≈"],
+        "%": ["%", "‰"],
+        "=": ["=", "≠", "≈", "±"],
+        "+": ["+", "±"],
+        "*": ["*", "×", "★", "☆"],
+        "·": ["·", "•", "°"],
+        "•": ["•", "·", "°"],
+        "&": ["&", "§"]
+    ]
+
+    var onKeyDownFeedback: (() -> Void)?
+    var onCommitKey: ((String) -> Void)?
+    var onLeftModifierTap: (() -> Void)?
+    var onDeleteOne: (() -> Void)?
+    var onDeleteWordSwipe: (() -> Void)?
+    var onToggleSymbols: (() -> Void)?
+    var onToggleLang: (() -> Void)?
+    var onNextKeyboard: (() -> Void)?
+    var onSpaceTap: (() -> Void)?
+    var onSpaceMoveCursor: ((Int) -> Void)?
+    var onSpaceStartTrackpad: (() -> Void)?
+    var onReturnTap: (() -> Void)?
+
+    private var row1: [String] = []
+    private var row2: [String] = []
+    private var row3: [String] = []
+    private var page: KeyboardPage = .letters
+    private var isShifted: Bool = false
+    private var isCapsLocked: Bool = false
+    private var showUpperRows: Bool = true
+    private var needsGlobeKey: Bool = false
+    private var symTitle: String = "123"
+    private var langTitle: String = "中"
+    private var spaceTitle: String = "空格"
+    private var returnTitle: String = "换行"
+    private var returnProminent: Bool = false
+    private var palette = NativePalette(isDark: false)
+
+    private var cells: [KeyCell] = []
+    private var activeTouches: [UITouch: TrackedTouch] = [:]
+    private var backspaceTimer: Timer?
+    private var backspaceDelayWorkItem: DispatchWorkItem?
+    private var longPressWorkItem: DispatchWorkItem?
+    private var spaceTrackpadWorkItem: DispatchWorkItem?
+
+    private var lastStructureSignature: String = ""
+    private var lastVisualSignature: String = ""
+
+    private let topInset: CGFloat = 8
+    private let keyH: CGFloat = 42
+    private let rowSpacing: CGFloat = 12
+
+    private let calloutContainer: UIView = {
+        let v = UIView()
+        v.isUserInteractionEnabled = false
+        v.isHidden = true
+        v.layer.cornerRadius = 10
+        v.layer.cornerCurve = .continuous
+        v.layer.borderWidth = 0.5
+        return v
+    }()
+
+    private let calloutLabel: UILabel = {
+        let l = UILabel()
+        l.textAlignment = .center
+        l.font = .systemFont(ofSize: 30, weight: .regular)
+        return l
+    }()
+
+    private let variantBar: UIView = {
+        let v = UIView()
+        v.isUserInteractionEnabled = false
+        v.isHidden = true
+        v.layer.cornerRadius = 10
+        v.layer.cornerCurve = .continuous
+        v.layer.borderWidth = 0.5
+        return v
+    }()
+    private var variantLabels: [UILabel] = []
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isMultipleTouchEnabled = true
+        isExclusiveTouch = false
+        clipsToBounds = false
+
+        calloutContainer.addSubview(calloutLabel)
+        addSubview(calloutContainer)
+        addSubview(variantBar)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        stopBackspaceRepeat()
+        cancelLongPress()
+        cancelSpaceTrackpad()
+    }
+
+    func configure(
+        row1: [String],
+        row2: [String],
+        row3: [String],
+        page: KeyboardPage,
+        isShifted: Bool,
+        isCapsLocked: Bool,
+        showUpperRows: Bool,
+        needsGlobeKey: Bool,
+        symTitle: String,
+        langTitle: String,
+        spaceTitle: String,
+        returnTitle: String,
+        returnProminent: Bool,
+        palette: NativePalette
+    ) {
+        let structSig = "\(showUpperRows)|\(page)|\(row1.count)|\(row2.count)|\(row3.count)|\(needsGlobeKey)"
+        let visSig = "\(structSig)|\(row1.joined())|\(row2.joined())|\(row3.joined())|\(isShifted)|\(isCapsLocked)|\(symTitle)|\(langTitle)|\(spaceTitle)|\(returnTitle)|\(returnProminent)|\(palette.isDark)"
+        guard visSig != lastVisualSignature else { return }
+
+        self.row1 = row1
+        self.row2 = row2
+        self.row3 = row3
+        self.page = page
+        self.isShifted = isShifted
+        self.isCapsLocked = isCapsLocked
+        self.showUpperRows = showUpperRows
+        self.needsGlobeKey = needsGlobeKey
+        self.symTitle = symTitle
+        self.langTitle = langTitle
+        self.spaceTitle = spaceTitle
+        self.returnTitle = returnTitle
+        self.returnProminent = returnProminent
+        self.palette = palette
+        self.lastVisualSignature = visSig
+
+        if structSig != lastStructureSignature {
+            lastStructureSignature = structSig
+            rebuildCells()
+            if bounds.width > 10 {
+                updateCellFrames()
+            } else {
+                setNeedsLayout()
+            }
+        } else {
+            // In-place update: ZERO view rebuilds, ZERO dropped touches, ZERO .zero frame windows!
+            updateVisualsInPlace()
+        }
+    }
+
+    private func rebuildCells() {
+        activeTouches.removeAll()
+        stopBackspaceRepeat()
+        cancelLongPress()
+        cancelSpaceTrackpad()
+        calloutContainer.isHidden = true
+        hideVariantBar()
+
+        for cell in cells {
+            cell.cap.removeFromSuperview()
+        }
+        cells.removeAll(keepingCapacity: true)
+
+        func addTextCell(_ kind: KeyKind, row: Int, text: String, font: UIFont, fill: UIColor, textColor: UIColor) {
+            let cap = FastKeyCapView()
+            cap.setColors(fill: fill, rim: palette.keyBottomRim)
+            let lbl = UILabel()
+            lbl.text = text
+            lbl.textAlignment = .center
+            lbl.font = font
+            lbl.textColor = textColor
+            cap.addSubview(lbl)
+            insertSubview(cap, belowSubview: calloutContainer)
+            cells.append(KeyCell(kind: kind, row: row, frame: .zero, cap: cap, label: lbl, imageView: nil))
+        }
+
+        func addIconCell(_ kind: KeyKind, row: Int, symbolName: String, pointSize: CGFloat, fill: UIColor, tint: UIColor) {
+            let cap = FastKeyCapView()
+            cap.setColors(fill: fill, rim: palette.keyBottomRim)
+            let iv = UIImageView(image: UIImage(systemName: symbolName, withConfiguration: UIImage.SymbolConfiguration(pointSize: pointSize, weight: .regular)))
+            iv.contentMode = .center
+            iv.tintColor = tint
+            cap.addSubview(iv)
+            insertSubview(cap, belowSubview: calloutContainer)
+            cells.append(KeyCell(kind: kind, row: row, frame: .zero, cap: cap, label: nil, imageView: iv))
+        }
+
+        let isSymbolPage = page != .letters
+
+        if showUpperRows {
+            let charFont: UIFont = .systemFont(ofSize: isSymbolPage ? 20.0 : ((isShifted || isCapsLocked) ? 22.0 : 23.0), weight: .regular)
+            for ch in row1 { addTextCell(.character(ch), row: 0, text: ch, font: charFont, fill: palette.letterFill, textColor: palette.labelColor) }
+            for ch in row2 { addTextCell(.character(ch), row: 1, text: ch, font: charFont, fill: palette.letterFill, textColor: palette.labelColor) }
+
+            let shiftActive = (isShifted || isCapsLocked) && !isSymbolPage
+            if page == .numbers {
+                addTextCell(.shift, row: 2, text: "#+=", font: .systemFont(ofSize: 15.5), fill: palette.modifierFill, textColor: palette.labelColor)
+            } else if page == .symbols {
+                addTextCell(.shift, row: 2, text: "123", font: .systemFont(ofSize: 15.5), fill: palette.modifierFill, textColor: palette.labelColor)
+            } else {
+                let symName = isCapsLocked ? "capslock.fill" : (isShifted ? "shift.fill" : "shift")
+                addIconCell(.shift, row: 2, symbolName: symName, pointSize: 18, fill: shiftActive ? .white : palette.modifierFill, tint: shiftActive ? .black : palette.labelColor)
+            }
+
+            let row3Font: UIFont = .systemFont(ofSize: isSymbolPage ? 22.0 : ((isShifted || isCapsLocked) ? 22.0 : 23.0), weight: .regular)
+            for ch in row3 { addTextCell(.character(ch), row: 2, text: ch, font: row3Font, fill: palette.letterFill, textColor: palette.labelColor) }
+
+            addIconCell(.backspace, row: 2, symbolName: "delete.left", pointSize: 18, fill: palette.modifierFill, tint: palette.labelColor)
+        }
+
+        // Row 3 (Bottom Row) — unified inside the same multi-touch canvas!
+        addTextCell(.toggleSymbols, row: 3, text: symTitle, font: .systemFont(ofSize: 15.5), fill: palette.modifierFill, textColor: palette.labelColor)
+        addTextCell(.toggleLang, row: 3, text: langTitle, font: .systemFont(ofSize: 15.5), fill: palette.modifierFill, textColor: palette.labelColor)
+        if needsGlobeKey {
+            addIconCell(.globe, row: 3, symbolName: "globe", pointSize: 16, fill: palette.modifierFill, tint: palette.labelColor)
+        }
+        addTextCell(.space, row: 3, text: spaceTitle, font: .systemFont(ofSize: 15.5), fill: palette.letterFill, textColor: palette.labelColor)
+        addTextCell(
+            .returnKey,
+            row: 3,
+            text: returnTitle,
+            font: .systemFont(ofSize: 15.5, weight: returnProminent ? .medium : .regular),
+            fill: returnProminent ? .systemBlue : palette.modifierFill,
+            textColor: returnProminent ? .white : palette.labelColor
+        )
+
+        calloutContainer.backgroundColor = palette.calloutFill
+        calloutContainer.layer.borderColor = palette.separator.cgColor
+        calloutLabel.textColor = palette.labelColor
+        variantBar.backgroundColor = palette.calloutFill
+        variantBar.layer.borderColor = palette.separator.cgColor
+    }
+
+    private func updateVisualsInPlace() {
+        let isSymbolPage = page != .letters
+        let charFont: UIFont = .systemFont(ofSize: isSymbolPage ? 20.0 : ((isShifted || isCapsLocked) ? 22.0 : 23.0), weight: .regular)
+        let row3Font: UIFont = .systemFont(ofSize: isSymbolPage ? 22.0 : ((isShifted || isCapsLocked) ? 22.0 : 23.0), weight: .regular)
+
+        var r0 = 0
+        var r1 = 0
+        var r2 = 0
+
+        for i in cells.indices {
+            let isPressed = activeTouches.values.contains { $0.keyIndex == i }
+            switch cells[i].kind {
+            case .character:
+                let ch: String
+                if cells[i].row == 0 && r0 < row1.count {
+                    ch = row1[r0]; r0 += 1
+                } else if cells[i].row == 1 && r1 < row2.count {
+                    ch = row2[r1]; r1 += 1
+                } else if cells[i].row == 2 && r2 < row3.count {
+                    ch = row3[r2]; r2 += 1
+                } else {
+                    continue
+                }
+                cells[i].kind = .character(ch)
+                cells[i].label?.text = ch
+                cells[i].label?.font = (cells[i].row == 2) ? row3Font : charFont
+                cells[i].label?.textColor = palette.labelColor
+                if let lbl = cells[i].label {
+                    var f = CGRect(origin: .zero, size: cells[i].frame.size)
+                    if page == .letters, ch.count == 1, ch >= "a" && ch <= "z" { f.origin.y = -1.5 }
+                    lbl.frame = f
+                }
+                cells[i].cap.setColors(fill: isPressed ? palette.letterPressed : palette.letterFill, rim: palette.keyBottomRim)
+
+            case .shift:
+                if page == .letters {
+                    let active = isShifted || isCapsLocked
+                    let symName = isCapsLocked ? "capslock.fill" : (isShifted ? "shift.fill" : "shift")
+                    cells[i].imageView?.image = UIImage(systemName: symName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .regular))
+                    cells[i].imageView?.tintColor = active ? .black : palette.labelColor
+                    let rest = active ? UIColor.white : palette.modifierFill
+                    cells[i].cap.setColors(fill: isPressed ? palette.modifierPressed : rest, rim: palette.keyBottomRim)
+                } else {
+                    cells[i].label?.text = (page == .numbers) ? "#+=" : "123"
+                    cells[i].label?.textColor = palette.labelColor
+                    cells[i].cap.setColors(fill: isPressed ? palette.modifierPressed : palette.modifierFill, rim: palette.keyBottomRim)
+                }
+
+            case .backspace:
+                if !isPressed {
+                    cells[i].imageView?.tintColor = palette.labelColor
+                    cells[i].cap.setColors(fill: palette.modifierFill, rim: palette.keyBottomRim)
+                }
+
+            case .toggleSymbols:
+                cells[i].label?.text = symTitle
+                cells[i].label?.textColor = palette.labelColor
+                cells[i].cap.setColors(fill: isPressed ? palette.modifierPressed : palette.modifierFill, rim: palette.keyBottomRim)
+
+            case .toggleLang:
+                cells[i].label?.text = langTitle
+                cells[i].label?.textColor = palette.labelColor
+                cells[i].cap.setColors(fill: isPressed ? palette.modifierPressed : palette.modifierFill, rim: palette.keyBottomRim)
+
+            case .globe:
+                cells[i].imageView?.tintColor = palette.labelColor
+                cells[i].cap.setColors(fill: isPressed ? palette.modifierPressed : palette.modifierFill, rim: palette.keyBottomRim)
+
+            case .space:
+                let dragging = activeTouches.values.contains { $0.keyIndex == i && $0.isDraggingCursor }
+                if !dragging {
+                    cells[i].label?.text = spaceTitle
+                    cells[i].label?.textColor = palette.labelColor
+                    cells[i].cap.setColors(fill: isPressed ? palette.letterPressed : palette.letterFill, rim: palette.keyBottomRim)
+                }
+
+            case .returnKey:
+                cells[i].label?.text = returnTitle
+                cells[i].label?.font = .systemFont(ofSize: 15.5, weight: returnProminent ? .medium : .regular)
+                cells[i].label?.textColor = returnProminent ? .white : palette.labelColor
+                let rest = returnProminent ? UIColor.systemBlue : palette.modifierFill
+                cells[i].cap.setColors(fill: isPressed ? palette.modifierPressed : rest, rim: palette.keyBottomRim)
+            }
+        }
+
+        calloutContainer.backgroundColor = palette.calloutFill
+        calloutContainer.layer.borderColor = palette.separator.cgColor
+        calloutLabel.textColor = palette.labelColor
+        variantBar.backgroundColor = palette.calloutFill
+        variantBar.layer.borderColor = palette.separator.cgColor
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateCellFrames()
+    }
+
+    private func updateCellFrames() {
+        let w = bounds.width
+        guard w > 10, !cells.isEmpty else { return }
+
+        let hGap: CGFloat = 6
+        let sidePad: CGFloat = 3
+        let isSymbolPage = page != .letters
+        let unitW = (w - sidePad * 2 - hGap * 9) / 10.0
+
+        var idx = 0
+
+        if showUpperRows {
+            // Row 0
+            let r0Y = topInset
+            let r0Count = row1.count
+            if r0Count > 0 {
+                let keyW = r0Count == 10 ? unitW : (w - sidePad * 2 - hGap * CGFloat(r0Count - 1)) / CGFloat(r0Count)
+                for i in 0..<r0Count {
+                    applyFrame(CGRect(x: sidePad + CGFloat(i) * (keyW + hGap), y: r0Y, width: keyW, height: keyH), at: idx)
+                    idx += 1
+                }
+            }
+
+            // Row 1
+            let r1Y = topInset + keyH + rowSpacing
+            let r1Count = row2.count
+            if r1Count > 0 {
+                if !isSymbolPage && r1Count == 9 {
+                    let inset = sidePad + (unitW + hGap) * 0.5
+                    for i in 0..<r1Count {
+                        applyFrame(CGRect(x: inset + CGFloat(i) * (unitW + hGap), y: r1Y, width: unitW, height: keyH), at: idx)
+                        idx += 1
+                    }
+                } else {
+                    let keyW = r1Count == 10 ? unitW : (w - sidePad * 2 - hGap * CGFloat(r1Count - 1)) / CGFloat(r1Count)
+                    for i in 0..<r1Count {
+                        applyFrame(CGRect(x: sidePad + CGFloat(i) * (keyW + hGap), y: r1Y, width: keyW, height: keyH), at: idx)
+                        idx += 1
+                    }
+                }
+            }
+
+            // Row 2
+            let r2Y = topInset + (keyH + rowSpacing) * 2
+            let sevenSpan = unitW * 7 + hGap * 6
+            let modGap: CGFloat = 12
+            let modW = max(40, (w - sidePad * 2 - sevenSpan - modGap * 2) * 0.5)
+
+            applyFrame(CGRect(x: sidePad, y: r2Y, width: modW, height: keyH), at: idx)
+            idx += 1
+
+            let r2CharCount = row3.count
+            let charsStartX = sidePad + modW + modGap
+            let charsTotalW = w - charsStartX * 2
+            if r2CharCount > 0 {
+                let keyW = (!isSymbolPage && r2CharCount == 7)
+                    ? unitW
+                    : (charsTotalW - hGap * CGFloat(r2CharCount - 1)) / CGFloat(r2CharCount)
+                for i in 0..<r2CharCount {
+                    applyFrame(CGRect(x: charsStartX + CGFloat(i) * (keyW + hGap), y: r2Y, width: keyW, height: keyH), at: idx)
+                    idx += 1
+                }
+            }
+
+            applyFrame(CGRect(x: w - sidePad - modW, y: r2Y, width: modW, height: keyH), at: idx)
+            idx += 1
+        }
+
+        // Row 3 (Bottom Row)
+        let r3Y = topInset + (keyH + rowSpacing) * 3
+        let bGap: CGFloat = 6
+        let symW: CGFloat = 48
+        let langW: CGFloat = 40
+        let globeW: CGFloat = needsGlobeKey ? 40 : 0
+        let retW: CGFloat = 86
+
+        var x: CGFloat = sidePad
+        applyFrame(CGRect(x: x, y: r3Y, width: symW, height: keyH), at: idx); idx += 1
+        x += symW + bGap
+
+        applyFrame(CGRect(x: x, y: r3Y, width: langW, height: keyH), at: idx); idx += 1
+        x += langW + bGap
+
+        if needsGlobeKey {
+            applyFrame(CGRect(x: x, y: r3Y, width: globeW, height: keyH), at: idx); idx += 1
+            x += globeW + bGap
+        }
+
+        let spaceW = max(60, w - sidePad - x - bGap - retW)
+        applyFrame(CGRect(x: x, y: r3Y, width: spaceW, height: keyH), at: idx); idx += 1
+        x += spaceW + bGap
+
+        applyFrame(CGRect(x: x, y: r3Y, width: retW, height: keyH), at: idx)
+    }
+
+    private func applyFrame(_ rect: CGRect, at index: Int) {
+        guard cells.indices.contains(index) else { return }
+        cells[index].frame = rect
+        cells[index].cap.frame = rect
+        if let lbl = cells[index].label {
+            var f = CGRect(origin: .zero, size: rect.size)
+            if case .character(let ch) = cells[index].kind, page == .letters, ch.count == 1, ch >= "a" && ch <= "z" {
+                f.origin.y = -1.5
+            }
+            lbl.frame = f
+        }
+        if let iv = cells[index].imageView {
+            iv.frame = CGRect(origin: .zero, size: rect.size)
+        }
+    }
+
+    /// Zero-dead-zone Voronoi hit test across all 4 rows.
+    /// Every single pixel in the keyboard canvas maps deterministically to a key.
+    private func hitTestKeyIndex(at point: CGPoint, preferCharactersOnly: Bool = false) -> Int? {
+        guard !cells.isEmpty else { return nil }
+
+        // Row midpoints with slight downward visual bias matching thumb pad contact
+        let r0Max = topInset + keyH + rowSpacing * 0.5        // 56
+        let r1Max = topInset + (keyH + rowSpacing) * 2 - rowSpacing * 0.5 // 110
+        let r2Max = topInset + (keyH + rowSpacing) * 3 - rowSpacing * 0.5 // 164
+
+        let targetRow: Int
+        if !showUpperRows {
+            targetRow = 3
+        } else if preferCharactersOnly {
+            let adjY = point.y + 2
+            targetRow = adjY < r0Max ? 0 : (adjY < r1Max ? 1 : 2)
+        } else {
+            let adjY = point.y + 2
+            if adjY < r0Max { targetRow = 0 }
+            else if adjY < r1Max { targetRow = 1 }
+            else if adjY < r2Max { targetRow = 2 }
+            else { targetRow = 3 }
+        }
+
+        var bestIdx: Int?
+        var bestDist: CGFloat = .greatestFiniteMagnitude
+
+        for (i, cell) in cells.enumerated() where cell.row == targetRow {
+            if preferCharactersOnly {
+                if case .character = cell.kind {} else { continue }
+            }
+            let dx: CGFloat
+            if point.x < cell.frame.minX {
+                dx = cell.frame.minX - point.x
+            } else if point.x > cell.frame.maxX {
+                dx = point.x - cell.frame.maxX
+            } else {
+                return i
+            }
+            let penalty: CGFloat = {
+                if case .character = cell.kind { return 0 }
+                if case .space = cell.kind { return 0 }
+                return 4
+            }()
+            if dx + penalty < bestDist {
+                bestDist = dx + penalty
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+
+    /// Commits any pending delayed touch (Spacebar or long-press variant symbol) before external actions.
+    func flushPendingTouches() {
+        cancelLongPress()
+        cancelSpaceTrackpad()
+        hideVariantBar()
+        var flushed = false
+        for (_, prev) in activeTouches where !prev.committed {
+            guard cells.indices.contains(prev.keyIndex) else { continue }
+            switch cells[prev.keyIndex].kind {
+            case .character(let ch):
+                let text = prev.activeVariants.flatMap { $0.indices.contains(prev.selectedVariantIndex) ? $0[prev.selectedVariantIndex] : nil } ?? ch
+                prev.committed = true
+                setHighlight(false, at: prev.keyIndex)
+                onCommitKey?(text)
+                flushed = true
+            case .space:
+                if !prev.isDraggingCursor {
+                    prev.committed = true
+                    setHighlight(false, at: prev.keyIndex)
+                    onSpaceTap?()
+                    flushed = true
+                }
+            default:
+                break
+            }
+        }
+        if flushed {
+            refreshCalloutVisibility()
+        }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let now = ProcessInfo.processInfo.systemUptime
+        cancelLongPress()
+        hideVariantBar()
+
+        // N-Key Rollover: settle any earlier uncommitted touch (Spacebar or variant symbol) BEFORE new keys
+        for (_, prev) in activeTouches where !prev.committed {
+            guard cells.indices.contains(prev.keyIndex) else { continue }
+            switch cells[prev.keyIndex].kind {
+            case .character(let ch):
+                let text = prev.activeVariants.flatMap { $0.indices.contains(prev.selectedVariantIndex) ? $0[prev.selectedVariantIndex] : nil } ?? ch
+                prev.committed = true
+                setHighlight(false, at: prev.keyIndex)
+                onCommitKey?(text)
+            case .space:
+                if !prev.isDraggingCursor {
+                    cancelSpaceTrackpad()
+                    prev.committed = true
+                    setHighlight(false, at: prev.keyIndex)
+                    onSpaceTap?()
+                }
+            default:
+                break
+            }
+        }
+
+        // Process incoming touches deterministically (even if 2 thumbs land in the exact same 120Hz frame!)
+        let ordered = touches.sorted { $0.timestamp < $1.timestamp }
+        for touch in ordered {
+            let pt = touch.location(in: self)
+            guard let keyIdx = hitTestKeyIndex(at: pt), cells.indices.contains(keyIdx) else { continue }
+
+            switch cells[keyIdx].kind {
+            case .character(let ch):
+                let hasVariants = (Self.longPressVariants[ch]?.count ?? 0) > 1
+                // Instant touch-down commit for ALL regular letters/digits (0ms latency, immune to touchesCancelled!)
+                let tracked = TrackedTouch(keyIndex: keyIdx, startPoint: pt, startTime: now, committed: !hasVariants)
+                activeTouches[touch] = tracked
+                setHighlight(true, at: keyIdx)
+                showCallout(for: keyIdx, text: ch)
+                onKeyDownFeedback?()
+                if hasVariants {
+                    scheduleLongPressIfAvailable(for: touch, tracked: tracked, keyIndex: keyIdx, keyText: ch)
+                } else {
+                    onCommitKey?(ch)
+                }
+
+            case .shift:
+                activeTouches[touch] = TrackedTouch(keyIndex: keyIdx, startPoint: pt, startTime: now, committed: true)
+                setHighlight(true, at: keyIdx)
+                onLeftModifierTap?()
+
+            case .backspace:
+                activeTouches[touch] = TrackedTouch(keyIndex: keyIdx, startPoint: pt, startTime: now, committed: true)
+                setHighlight(true, at: keyIdx)
+                cells[keyIdx].imageView?.image = UIImage(systemName: "delete.left.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .regular))
+                onDeleteOne?()
+                startBackspaceRepeat()
+
+            case .toggleSymbols:
+                activeTouches[touch] = TrackedTouch(keyIndex: keyIdx, startPoint: pt, startTime: now, committed: true)
+                setHighlight(true, at: keyIdx)
+                onToggleSymbols?()
+
+            case .toggleLang:
+                activeTouches[touch] = TrackedTouch(keyIndex: keyIdx, startPoint: pt, startTime: now, committed: true)
+                setHighlight(true, at: keyIdx)
+                onToggleLang?()
+
+            case .globe:
+                activeTouches[touch] = TrackedTouch(keyIndex: keyIdx, startPoint: pt, startTime: now, committed: true)
+                setHighlight(true, at: keyIdx)
+                onNextKeyboard?()
+
+            case .returnKey:
+                activeTouches[touch] = TrackedTouch(keyIndex: keyIdx, startPoint: pt, startTime: now, committed: true)
+                setHighlight(true, at: keyIdx)
+                onReturnTap?()
+
+            case .space:
+                let tracked = TrackedTouch(keyIndex: keyIdx, startPoint: pt, startTime: now, committed: false)
+                activeTouches[touch] = tracked
+                setHighlight(true, at: keyIdx)
+                scheduleSpaceTrackpad(for: touch, keyIndex: keyIdx)
+            }
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            guard let tracked = activeTouches[touch], cells.indices.contains(tracked.keyIndex) else { continue }
+            let pt = touch.location(in: self)
+
+            switch cells[tracked.keyIndex].kind {
+            case .backspace:
+                if pt.x - tracked.startPoint.x < -36 && !tracked.swipedClear {
+                    tracked.swipedClear = true
+                    stopBackspaceRepeat()
+                    cells[tracked.keyIndex].imageView?.image = UIImage(systemName: "trash", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .regular))
+                    cells[tracked.keyIndex].imageView?.tintColor = .systemRed
+                    onDeleteWordSwipe?()
+                }
+
+            case .space:
+                if tracked.isDraggingCursor {
+                    let steps = Int((pt.x - tracked.lastDragX) / 12)
+                    if steps != 0 {
+                        onSpaceMoveCursor?(steps)
+                        tracked.lastDragX += CGFloat(steps) * 12
+                    }
+                }
+
+            case .character:
+                guard !tracked.committed else { continue }
+                if let variants = tracked.activeVariants, !variants.isEmpty {
+                    let itemW: CGFloat = 38
+                    let relX = pt.x - variantBar.frame.minX - 6
+                    let rawIdx = Int(floor(relX / itemW))
+                    let clamped = min(max(rawIdx, 0), variants.count - 1)
+                    if clamped != tracked.selectedVariantIndex {
+                        tracked.selectedVariantIndex = clamped
+                        updateVariantHighlight(selectedIndex: clamped)
+                    }
+                    continue
+                }
+                let slopFrame = cells[tracked.keyIndex].frame.insetBy(dx: -12, dy: -12)
+                if !slopFrame.contains(pt),
+                   let newIdx = hitTestKeyIndex(at: pt, preferCharactersOnly: true),
+                   newIdx != tracked.keyIndex,
+                   case .character(let newCh) = cells[newIdx].kind {
+                    cancelLongPress()
+                    setHighlight(false, at: tracked.keyIndex)
+                    tracked.keyIndex = newIdx
+                    setHighlight(true, at: newIdx)
+                    showCallout(for: newIdx, text: newCh)
+                }
+
+            default:
+                break
+            }
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        cancelLongPress()
+        for touch in touches {
+            guard let tracked = activeTouches.removeValue(forKey: touch) else { continue }
+            if tracked.activeVariants != nil {
+                hideVariantBar()
+            }
+            if cells.indices.contains(tracked.keyIndex) {
+                switch cells[tracked.keyIndex].kind {
+                case .character(let ch):
+                    setHighlight(false, at: tracked.keyIndex)
+                    if !tracked.committed {
+                        if let vars = tracked.activeVariants, vars.indices.contains(tracked.selectedVariantIndex) {
+                            onCommitKey?(vars[tracked.selectedVariantIndex])
+                        } else {
+                            onCommitKey?(ch)
+                        }
+                    }
+                case .space:
+                    cancelSpaceTrackpad()
+                    resetSpaceVisual(at: tracked.keyIndex)
+                    if !tracked.committed && !tracked.isDraggingCursor {
+                        onSpaceTap?()
+                    }
+                case .backspace:
+                    setHighlight(false, at: tracked.keyIndex)
+                    stopBackspaceRepeat()
+                    resetBackspaceIcon(at: tracked.keyIndex)
+                default:
+                    setHighlight(false, at: tracked.keyIndex)
+                }
+            }
+        }
+        refreshCalloutVisibility()
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let now = ProcessInfo.processInfo.systemUptime
+        cancelLongPress()
+        hideVariantBar()
+        for touch in touches {
+            guard let tracked = activeTouches.removeValue(forKey: touch) else { continue }
+            let pt = touch.location(in: self)
+            let movedDist = hypot(pt.x - tracked.startPoint.x, pt.y - tracked.startPoint.y)
+            let isBriefTap = (now - tracked.startTime) < 0.28 && movedDist < 20
+
+            if cells.indices.contains(tracked.keyIndex) {
+                switch cells[tracked.keyIndex].kind {
+                case .character(let ch):
+                    setHighlight(false, at: tracked.keyIndex)
+                    // Protect variant symbols near screen edges (e.g. 0, “, ”, ！) from iOS edge-gesture cancellation
+                    if !tracked.committed && isBriefTap && tracked.activeVariants == nil {
+                        onCommitKey?(ch)
+                    }
+                case .space:
+                    cancelSpaceTrackpad()
+                    resetSpaceVisual(at: tracked.keyIndex)
+                    // Protect Spacebar right above Home Indicator from bottom-edge gesture cancellation
+                    if !tracked.committed && !tracked.isDraggingCursor && isBriefTap {
+                        onSpaceTap?()
+                    }
+                case .backspace:
+                    setHighlight(false, at: tracked.keyIndex)
+                    stopBackspaceRepeat()
+                    resetBackspaceIcon(at: tracked.keyIndex)
+                default:
+                    setHighlight(false, at: tracked.keyIndex)
+                }
+            }
+        }
+        refreshCalloutVisibility()
+    }
+
+    private func setHighlight(_ highlighted: Bool, at index: Int) {
+        guard cells.indices.contains(index) else { return }
+        switch cells[index].kind {
+        case .character, .space:
+            cells[index].cap.setColors(fill: highlighted ? palette.letterPressed : palette.letterFill, rim: palette.keyBottomRim)
+        case .shift:
+            let active = (isShifted || isCapsLocked) && page == .letters
+            let rest = active ? UIColor.white : palette.modifierFill
+            cells[index].cap.setColors(fill: highlighted ? palette.modifierPressed : rest, rim: palette.keyBottomRim)
+        case .returnKey:
+            let rest = returnProminent ? UIColor.systemBlue : palette.modifierFill
+            cells[index].cap.setColors(fill: highlighted ? palette.modifierPressed : rest, rim: palette.keyBottomRim)
+        case .backspace, .toggleSymbols, .toggleLang, .globe:
+            cells[index].cap.setColors(fill: highlighted ? palette.modifierPressed : palette.modifierFill, rim: palette.keyBottomRim)
+        }
+    }
+
+    private func resetSpaceVisual(at index: Int) {
+        guard cells.indices.contains(index) else { return }
+        cells[index].label?.text = spaceTitle
+        cells[index].label?.textColor = palette.labelColor
+        cells[index].cap.setColors(fill: palette.letterFill, rim: palette.keyBottomRim)
+    }
+
+    private func resetBackspaceIcon(at index: Int) {
+        guard cells.indices.contains(index) else { return }
+        cells[index].imageView?.image = UIImage(systemName: "delete.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .regular))
+        cells[index].imageView?.tintColor = palette.labelColor
+    }
+
+    private func scheduleSpaceTrackpad(for touch: UITouch, keyIndex: Int) {
+        cancelSpaceTrackpad()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self,
+                  let live = self.activeTouches[touch],
+                  !live.committed,
+                  live.keyIndex == keyIndex,
+                  self.cells.indices.contains(keyIndex) else { return }
+            live.isDraggingCursor = true
+            self.cells[keyIndex].label?.text = "◀ 移动光标 ▶"
+            self.cells[keyIndex].label?.textColor = .systemBlue
+            self.cells[keyIndex].cap.setColors(fill: UIColor.systemBlue.withAlphaComponent(0.18), rim: self.palette.keyBottomRim)
+            self.onSpaceStartTrackpad?()
+        }
+        spaceTrackpadWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: item)
+    }
+
+    private func cancelSpaceTrackpad() {
+        spaceTrackpadWorkItem?.cancel()
+        spaceTrackpadWorkItem = nil
+    }
+
+    private func scheduleLongPressIfAvailable(for touch: UITouch, tracked: TrackedTouch, keyIndex: Int, keyText: String) {
+        guard let variants = Self.longPressVariants[keyText], variants.count > 1 else { return }
+        cancelLongPress()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self,
+                  let live = self.activeTouches[touch],
+                  !live.committed,
+                  live.keyIndex == keyIndex,
+                  self.cells.indices.contains(keyIndex) else { return }
+            live.activeVariants = variants
+            live.selectedVariantIndex = 0
+            self.calloutContainer.isHidden = true
+            self.showVariantBar(for: keyIndex, variants: variants)
+        }
+        longPressWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.34, execute: item)
+    }
+
+    private func cancelLongPress() {
+        longPressWorkItem?.cancel()
+        longPressWorkItem = nil
+    }
+
+    private func showVariantBar(for index: Int, variants: [String]) {
+        guard cells.indices.contains(index) else { return }
+        variantLabels.forEach { $0.removeFromSuperview() }
+        variantLabels.removeAll(keepingCapacity: true)
+
+        let rect = cells[index].frame
+        let itemW: CGFloat = 38
+        let barH: CGFloat = 46
+        let padX: CGFloat = 6
+        let barW = CGFloat(variants.count) * itemW + padX * 2
+        let bx = min(max(rect.midX - barW / 2, 4), max(4, bounds.width - barW - 4))
+        let by = rect.minY - barH - 6
+        variantBar.frame = CGRect(x: bx, y: by, width: barW, height: barH)
+
+        for (i, v) in variants.enumerated() {
+            let lbl = UILabel(frame: CGRect(x: padX + CGFloat(i) * itemW, y: 4, width: itemW, height: barH - 8))
+            lbl.text = v
+            lbl.textAlignment = .center
+            lbl.font = .systemFont(ofSize: 20, weight: .regular)
+            lbl.layer.cornerRadius = 6
+            lbl.layer.masksToBounds = true
+            variantBar.addSubview(lbl)
+            variantLabels.append(lbl)
+        }
+        updateVariantHighlight(selectedIndex: 0)
+        variantBar.isHidden = false
+        bringSubviewToFront(variantBar)
+    }
+
+    private func updateVariantHighlight(selectedIndex: Int) {
+        for (i, lbl) in variantLabels.enumerated() {
+            if i == selectedIndex {
+                lbl.backgroundColor = .systemBlue
+                lbl.textColor = .white
+            } else {
+                lbl.backgroundColor = .clear
+                lbl.textColor = palette.labelColor
+            }
+        }
+    }
+
+    private func hideVariantBar() {
+        variantBar.isHidden = true
+        variantLabels.forEach { $0.removeFromSuperview() }
+        variantLabels.removeAll(keepingCapacity: true)
+    }
+
+    private func showCallout(for index: Int, text: String) {
+        guard cells.indices.contains(index) else { return }
+        let rect = cells[index].frame
+        let cw: CGFloat = max(48, rect.width + 14)
+        let ch: CGFloat = 54
+        let cx = min(max(rect.midX - cw / 2, 2), bounds.width - cw - 2)
+        let cy = rect.minY - ch - 4
+        calloutContainer.frame = CGRect(x: cx, y: cy, width: cw, height: ch)
+        calloutLabel.frame = calloutContainer.bounds
+        calloutLabel.text = text
+        calloutContainer.isHidden = false
+        bringSubviewToFront(calloutContainer)
+    }
+
+    private func refreshCalloutVisibility() {
+        for (_, tracked) in activeTouches {
+            if cells.indices.contains(tracked.keyIndex), case .character(let ch) = cells[tracked.keyIndex].kind {
+                if tracked.activeVariants == nil {
+                    showCallout(for: tracked.keyIndex, text: ch)
+                    return
+                }
+            }
+        }
+        calloutContainer.isHidden = true
+    }
+
+    private func startBackspaceRepeat() {
+        stopBackspaceRepeat()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.backspaceTimer = Timer.scheduledTimer(withTimeInterval: 0.07, repeats: true) { [weak self] _ in
+                self?.onDeleteOne?()
+            }
+        }
+        backspaceDelayWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.38, execute: item)
+    }
+
+    private func stopBackspaceRepeat() {
+        backspaceDelayWorkItem?.cancel()
+        backspaceDelayWorkItem = nil
+        backspaceTimer?.invalidate()
+        backspaceTimer = nil
+    }
+}
+
+// MARK: - Native UIKit 9-Key (T9) View
+
+private final class NativeT9GridView: UIView, UITableViewDataSource, UITableViewDelegate {
+    var onDigit: ((String) -> Void)?
+    var onSymbol: ((String) -> Void)?
+    var onSelectSyllable: ((String) -> Void)?
+    var onDeleteOne: (() -> Void)?
+    var onDeleteWordSwipe: (() -> Void)?
+    var onClearOrPeriod: (() -> Void)?
+    var onAIConvert: (() -> Void)?
+
+    private let railTable = UITableView(frame: .zero, style: .plain)
+    private var digitButtons: [(UIButton, FastKeyCapView, UILabel, UILabel)] = []
+    private let deleteCap = FastKeyCapView()
+    private let deleteIcon = UIImageView()
+    private let clearBtn = UIButton(type: .system)
+    private let clearCap = FastKeyCapView()
+    private let aiBtn = UIButton(type: .system)
+    private let aiCap = FastKeyCapView()
+
+    private let railPuncts = ["，", "。", "？", "！", "、", "：", "；", "“", "”"]
+    private var syllables: [String] = []
+    private var selectedSyllable: String?
+    private var isComposing = false
+    private var useChinesePunct = true
+    private var palette = NativePalette(isDark: false)
+
+    private var deleteStartX: CGFloat = 0
+    private var deleteSwiped = false
+    private var deleteDelay: DispatchWorkItem?
+    private var deleteTimer: Timer?
+
+    private let t9Specs: [(String, String)] = [
+        ("1", "，。？！"), ("2", "ABC"), ("3", "DEF"),
+        ("4", "GHI"), ("5", "JKL"), ("6", "MNO"),
+        ("7", "PQRS"), ("8", "TUV"), ("9", "WXYZ")
+    ]
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isMultipleTouchEnabled = true
+
+        railTable.dataSource = self
+        railTable.delegate = self
+        railTable.backgroundColor = .clear
+        railTable.separatorStyle = .none
+        railTable.showsVerticalScrollIndicator = false
+        railTable.delaysContentTouches = false
+        railTable.rowHeight = 35
+        railTable.register(UITableViewCell.self, forCellReuseIdentifier: "rail")
+        disableScrollEdgeEffects(railTable)
+        addSubview(railTable)
+
+        for (idx, spec) in t9Specs.enumerated() {
+            let cap = FastKeyCapView()
+            let btn = UIButton(type: .custom)
+            btn.tag = idx
+            btn.addTarget(self, action: #selector(t9Down(_:)), for: .touchDown)
+            btn.addTarget(self, action: #selector(t9Up(_:)), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+            let top = UILabel()
+            top.text = spec.1
+            top.textAlignment = .center
+            top.font = .systemFont(ofSize: 15, weight: .regular)
+            top.isUserInteractionEnabled = false
+            let sub = UILabel()
+            sub.text = spec.0
+            sub.textAlignment = .center
+            sub.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
+            sub.isUserInteractionEnabled = false
+            addSubview(cap)
+            addSubview(btn)
+            btn.addSubview(top)
+            btn.addSubview(sub)
+            digitButtons.append((btn, cap, top, sub))
+        }
+
+        deleteCap.isUserInteractionEnabled = true
+        deleteIcon.image = UIImage(systemName: "delete.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .regular))
+        deleteIcon.contentMode = .center
+        deleteCap.addSubview(deleteIcon)
+        addSubview(deleteCap)
+
+        addSubview(clearCap)
+        clearBtn.titleLabel?.font = .systemFont(ofSize: 15)
+        clearBtn.addTarget(self, action: #selector(tapClearOrPeriod), for: .touchDown)
+        addSubview(clearBtn)
+
+        addSubview(aiCap)
+        aiBtn.setTitle("AI 转", for: .normal)
+        aiBtn.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
+        aiBtn.setTitleColor(.white, for: .normal)
+        aiBtn.addTarget(self, action: #selector(tapAI), for: .touchUpInside)
+        addSubview(aiBtn)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+    deinit { stopDeleteRepeat() }
+
+    func update(syllables: [String], selected: String?, isComposing: Bool, useChinesePunct: Bool, palette: NativePalette) {
+        self.syllables = syllables
+        self.selectedSyllable = selected
+        self.isComposing = isComposing
+        self.useChinesePunct = useChinesePunct
+        self.palette = palette
+
+        for (_, cap, top, sub) in digitButtons {
+            cap.setColors(fill: palette.letterFill, rim: palette.keyBottomRim)
+            top.textColor = palette.labelColor
+            sub.textColor = palette.secondaryLabel
+        }
+        deleteCap.setColors(fill: palette.modifierFill, rim: palette.keyBottomRim)
+        deleteIcon.tintColor = palette.labelColor
+        clearCap.setColors(fill: palette.modifierFill, rim: palette.keyBottomRim)
+        clearBtn.setTitleColor(palette.labelColor, for: .normal)
+        clearBtn.setTitle(isComposing ? "重输" : (useChinesePunct ? "。" : "."), for: .normal)
+        aiCap.setColors(fill: .systemBlue, rim: palette.keyBottomRim)
+        railTable.reloadData()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let w = bounds.width
+        guard w > 40 else { return }
+        let side: CGFloat = 3
+        let gap: CGFloat = 6
+        let railW: CGFloat = 54
+        let rightW: CGFloat = 60
+        let keyH: CGFloat = 43
+        let rowGap: CGFloat = 11
+
+        railTable.frame = CGRect(x: side, y: 0, width: railW, height: 151)
+
+        let gridX = side + railW + gap
+        let gridW = w - gridX - gap - rightW - side
+        let cellW = (gridW - gap * 2) / 3
+        for (i, tuple) in digitButtons.enumerated() {
+            let r = i / 3
+            let c = i % 3
+            let rect = CGRect(x: gridX + CGFloat(c) * (cellW + gap), y: CGFloat(r) * (keyH + rowGap), width: cellW, height: keyH)
+            tuple.1.frame = rect
+            tuple.0.frame = rect
+            tuple.2.frame = CGRect(x: 2, y: 5, width: rect.width - 4, height: 20)
+            tuple.3.frame = CGRect(x: 2, y: 26, width: rect.width - 4, height: 13)
+        }
+
+        let rightX = w - side - rightW
+        deleteCap.frame = CGRect(x: rightX, y: 0, width: rightW, height: keyH)
+        deleteIcon.frame = deleteCap.bounds
+        let r1 = CGRect(x: rightX, y: keyH + rowGap, width: rightW, height: keyH)
+        clearCap.frame = r1; clearBtn.frame = r1
+        let r2 = CGRect(x: rightX, y: (keyH + rowGap) * 2, width: rightW, height: keyH)
+        aiCap.frame = r2; aiBtn.frame = r2
+    }
+
+    @objc private func t9Down(_ sender: UIButton) {
+        let idx = sender.tag
+        digitButtons[idx].1.setColors(fill: palette.letterPressed, rim: palette.keyBottomRim)
+        let digit = t9Specs[idx].0
+        if digit == "1" {
+            onSymbol?(useChinesePunct ? "，" : ",")
+        } else {
+            onDigit?(digit)
+        }
+    }
+
+    @objc private func t9Up(_ sender: UIButton) {
+        let idx = sender.tag
+        digitButtons[idx].1.setColors(fill: palette.letterFill, rim: palette.keyBottomRim)
+    }
+
+    @objc private func tapClearOrPeriod() { onClearOrPeriod?() }
+    @objc private func tapAI() { onAIConvert?() }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = touches.first, deleteCap.frame.contains(t.location(in: self)) else { return }
+        deleteStartX = t.location(in: self).x
+        deleteSwiped = false
+        deleteCap.setColors(fill: palette.modifierPressed, rim: palette.keyBottomRim)
+        onDeleteOne?()
+        startDeleteRepeat()
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = touches.first, !deleteSwiped else { return }
+        if t.location(in: self).x - deleteStartX < -36 {
+            deleteSwiped = true
+            stopDeleteRepeat()
+            onDeleteWordSwipe?()
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        stopDeleteRepeat()
+        deleteCap.setColors(fill: palette.modifierFill, rim: palette.keyBottomRim)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        stopDeleteRepeat()
+        deleteCap.setColors(fill: palette.modifierFill, rim: palette.keyBottomRim)
+    }
+
+    private func startDeleteRepeat() {
+        stopDeleteRepeat()
+        let item = DispatchWorkItem { [weak self] in
+            self?.deleteTimer = Timer.scheduledTimer(withTimeInterval: 0.07, repeats: true) { [weak self] _ in
+                self?.onDeleteOne?()
+            }
+        }
+        deleteDelay = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.38, execute: item)
+    }
+
+    private func stopDeleteRepeat() {
+        deleteDelay?.cancel(); deleteDelay = nil
+        deleteTimer?.invalidate(); deleteTimer = nil
+    }
+
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        syllables.isEmpty ? railPuncts.count : syllables.count
+    }
+
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = tableView.dequeueReusableCell(withIdentifier: "rail", for: indexPath)
+        cell.backgroundColor = .clear
+        cell.selectionStyle = .none
+        let text = syllables.isEmpty ? railPuncts[indexPath.row] : syllables[indexPath.row]
+        let selected = !syllables.isEmpty && text == selectedSyllable
+        var cfg = cell.defaultContentConfiguration()
+        cfg.text = text
+        cfg.textProperties.alignment = .center
+        cfg.textProperties.font = .systemFont(ofSize: syllables.isEmpty ? 16 : 14, weight: selected ? .semibold : .regular)
+        cfg.textProperties.color = selected ? .systemBlue : palette.labelColor
+        cell.contentConfiguration = cfg
+        return cell
+    }
+
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        if syllables.isEmpty {
+            onSymbol?(railPuncts[indexPath.row])
+        } else {
+            onSelectSyllable?(syllables[indexPath.row])
+        }
+    }
+}
+
+// MARK: - Complete Pure-UIKit 120Hz Keyboard Root View
+
+final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
+    // Callbacks wired to KeyboardViewController
+    var onLetterDownFeedback: (() -> Void)?
+    var onCommitLetter: ((String) -> Void)?
+    var onCommitSymbol: ((String, Bool) -> Void)?
+    var onT9Digit: ((String) -> Void)?
+    var onSelectT9Syllable: ((String) -> Void)?
+    var onShiftOrPunctToggle: (() -> Void)?
+    var onDeleteOne: (() -> Void)?
+    var onDeleteWordSwipe: (() -> Void)?
+    var onClearOrPeriod: (() -> Void)?
+    var onToggleSymbols: (() -> Void)?
+    var onToggleChineseEnglish: (() -> Void)?
+    var onNextKeyboard: (() -> Void)?
+    var onSpaceTap: (() -> Void)?
+    var onSpaceMoveCursor: ((Int) -> Void)?
+    var onSpaceStartTrackpad: (() -> Void)?
+    var onReturnTap: (() -> Void)?
+    var onTriggerAction: ((TransformAction) -> Void)?
+    var onTogglePreview: (() -> Void)?
+    var onToggleLayout: (() -> Void)?
+    var onCycleScheme: (() -> Void)?
+    var onCycleModel: (() -> Void)?
+    var onImportConfig: (() -> Void)?
+    var onSelectPrediction: ((String) -> Void)?
+    var onSelectLocalCandidate: ((Int) -> Void)?
+    var onSelectAICandidate: ((Int) -> Void)?
+    var onClearComposing: (() -> Void)?
+    var onRevertAI: (() -> Void)?
+    var onCancelAI: (() -> Void)?
+    var onDismissError: (() -> Void)?
 
     private let row1 = ["q","w","e","r","t","y","u","i","o","p"]
     private let row2 = ["a","s","d","f","g","h","j","k","l"]
     private let row3 = ["z","x","c","v","b","n","m"]
 
-    private let sym1 = ["1","2","3","4","5","6","7","8","9","0"]
-    private let sym2 = ["-","/",":",";","(",")","$","&","@","\""]
-    private let sym3 = [".",",","?","!","'","_","#"]
+    // 100% Native iOS 123 (Page 1) & #+= (Page 2) symbol tables (Simplified Chinese & US English)
+    private let numRow1 = ["1","2","3","4","5","6","7","8","9","0"]
+    private let numCnRow2 = ["-","/","：","；","（","）","￥","@","“","”"]
+    private let numCnRow3 = ["。","，","、","？","！"]
+    private let symCnRow1 = ["【","】","｛","｝","#","%","^","*","+","="]
+    private let symCnRow2 = ["_","—","\\","｜","～","《","》","€","&","·"]
+    private let symCnRow3 = ["。","，","、","？","！"]
 
-    var body: some View {
-        VStack(spacing: 6) {
-            topBar
-                .frame(height: 38)
-                .padding(.horizontal, 6)
+    private let numEnRow2 = ["-","/",":",";","(",")","$","&","@","\""]
+    private let numEnRow3 = [".",",","?","!","'"]
+    private let symEnRow1 = ["[","]","{","}","#","%","^","*","+","="]
+    private let symEnRow2 = ["_","\\","|","~","<",">","€","£","¥","•"]
+    private let symEnRow3 = [".",",","?","!","'"]
 
-            if vm.isSymbolsPage {
-                keyRow(sym1)
-                keyRow(sym2)
-                thirdRow(keys: sym3, isSymbols: true)
-            } else {
-                keyRow(row1.map { vm.isShifted ? $0.uppercased() : $0 })
-                keyRow(row2.map { vm.isShifted ? $0.uppercased() : $0 })
-                    .padding(.horizontal, 14)
-                thirdRow(keys: row3.map { vm.isShifted ? $0.uppercased() : $0 }, isSymbols: false)
-            }
+    private let quickCnPuncts = ["，", "。", "？", "！", "、", "：", "；", "“", "”"]
+    private let quickEnPuncts = [",", ".", "?", "!", ":", ";", "-", "/", "'"]
 
-            bottomRow
-        }
-        .padding(.vertical, 6)
-        .padding(.horizontal, 4)
-        .background(Color(.systemGray5))
+    private var palette: NativePalette {
+        NativePalette(isDark: traitCollection.userInterfaceStyle == .dark)
     }
 
-    @ViewBuilder
-    private var topBar: some View {
-        switch vm.barState {
+    // Current rendered state
+    private var barState: KeyboardBarState = .idle
+    private var keyboardPage: KeyboardPage = .letters
+    private var isShifted = false
+    private var isCapsLocked = false
+    private var isChineseMode = true
+    private var useChinesePunct = true
+    private var layoutMode: KeyboardLayoutMode = .qwerty26
+    private var pinyinScheme: PinyinScheme = .quanpin
+    private var previewEnabled = false
+    private var activeModelName = "跟随主机默认"
+    private var isUsingAppGroup = false
+    private var hasActiveComposing = false
+    private var needsGlobeKey = false
+    private var returnKeyTitle = "换行"
+    private var returnKeyProminent = false
+    private var t9Syllables: [String] = []
+    private var selectedT9Syllable: String?
+    private var nextWordPredictions: [String] = []
+
+    // Header subviews (54pt total: 22pt top meta row + 32pt horizontal UICollectionView)
+    private let headerContainer = UIView()
+    private let idleToolsRow = UIStackView()
+    private let convertBtn = UIButton(type: .system)
+    private let polishBtn = UIButton(type: .system)
+    private let translateBtn = UIButton(type: .system)
+    private let previewBtn = UIButton(type: .system)
+    private let layoutBtn = UIButton(type: .system)
+    private let schemeBtn = UIButton(type: .system)
+    private let modelBtn = UIButton(type: .system)
+    private let importBtn = UIButton(type: .system)
+
+    private let composingMetaRow = UIView()
+    private let pinyinLabel = UILabel()
+    private let aiWholeBtn = UIButton(type: .system)
+    private let clearPinyinBtn = UIButton(type: .system)
+
+    private let aiReadyMetaRow = UIView()
+    private let aiTitleLabel = UILabel()
+    private let aiLatencyLabel = UILabel()
+    private let revertBtn = UIButton(type: .system)
+
+    private let candidateCollection: UICollectionView
+    private let expandBtn = UIButton(type: .system)
+    private let expandDivider = UIView()
+
+    // Full scrollable multi-row candidate drawer (native iOS ⌄ expand panel)
+    private let expandedPanel = UIView()
+    private let expandedGridCollection: UICollectionView
+    private var isCandidatesExpanded = false
+
+    private let statusBanner = UIView()
+    private let statusSpinner = UIActivityIndicatorView(style: .medium)
+    private let statusLabel = UILabel()
+    private let statusActionBtn = UIButton(type: .system)
+
+    // Unified 4-row keyboard canvas + T9 overlay
+    private let keyboardCanvas = NativeKeyboardCanvasView()
+    private let t9Grid = NativeT9GridView()
+
+    // Data backing the reused candidate UICollectionView
+    private enum StripMode {
+        case idleStrip(predictions: [String], puncts: [String])
+        case localCandidates([LocalCandidate])
+        case aiCandidates([String], selectedIndex: Int)
+    }
+    private var stripMode: StripMode = .idleStrip(predictions: [], puncts: [])
+
+    override init(frame: CGRect) {
+        let flow = UICollectionViewFlowLayout()
+        flow.scrollDirection = .horizontal
+        flow.minimumInteritemSpacing = 0
+        flow.minimumLineSpacing = 0
+        self.candidateCollection = UICollectionView(frame: .zero, collectionViewLayout: flow)
+
+        let gridFlow = UICollectionViewFlowLayout()
+        gridFlow.scrollDirection = .vertical
+        gridFlow.minimumInteritemSpacing = 6
+        gridFlow.minimumLineSpacing = 8
+        gridFlow.sectionInset = UIEdgeInsets(top: 8, left: 8, bottom: 14, right: 8)
+        self.expandedGridCollection = UICollectionView(frame: .zero, collectionViewLayout: gridFlow)
+
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isMultipleTouchEnabled = true
+        clipsToBounds = false
+        setupHierarchy()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func setupHierarchy() {
+        // 1. Header
+        headerContainer.backgroundColor = .clear
+        addSubview(headerContainer)
+
+        // Idle toolbar
+        idleToolsRow.axis = .horizontal
+        idleToolsRow.alignment = .center
+        idleToolsRow.spacing = 4
+        configurePillButton(convertBtn, title: "AI 转", tint: .systemBlue, action: #selector(tapConvert))
+        configurePillButton(polishBtn, title: "润色", tint: .systemPurple, action: #selector(tapPolish))
+        configurePillButton(translateBtn, title: "翻译", tint: .systemTeal, action: #selector(tapTranslate))
+
+        let spacer = UIView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        previewBtn.addTarget(self, action: #selector(tapPreview), for: .touchUpInside)
+        previewBtn.layer.cornerRadius = 11
+        previewBtn.translatesAutoresizingMaskIntoConstraints = false
+        previewBtn.widthAnchor.constraint(equalToConstant: 24).isActive = true
+
+        layoutBtn.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .medium)
+        layoutBtn.addTarget(self, action: #selector(tapLayout), for: .touchUpInside)
+        layoutBtn.layer.cornerRadius = 11
+        layoutBtn.contentEdgeInsets = UIEdgeInsets(top: 0, left: 6, bottom: 0, right: 6)
+        layoutBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        schemeBtn.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .medium)
+        schemeBtn.addTarget(self, action: #selector(tapScheme), for: .touchUpInside)
+        schemeBtn.layer.cornerRadius = 11
+        schemeBtn.contentEdgeInsets = UIEdgeInsets(top: 0, left: 6, bottom: 0, right: 6)
+        schemeBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        modelBtn.titleLabel?.font = .systemFont(ofSize: 11, weight: .medium)
+        modelBtn.titleLabel?.lineBreakMode = .byTruncatingTail
+        modelBtn.addTarget(self, action: #selector(tapModel), for: .touchUpInside)
+        modelBtn.layer.cornerRadius = 11
+        modelBtn.contentEdgeInsets = UIEdgeInsets(top: 0, left: 6, bottom: 0, right: 6)
+        modelBtn.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        importBtn.setTitle("导入", for: .normal)
+        importBtn.titleLabel?.font = .systemFont(ofSize: 11, weight: .medium)
+        importBtn.setTitleColor(.systemOrange, for: .normal)
+        importBtn.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.16)
+        importBtn.layer.cornerRadius = 11
+        importBtn.contentEdgeInsets = UIEdgeInsets(top: 0, left: 6, bottom: 0, right: 6)
+        importBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        importBtn.addTarget(self, action: #selector(tapImport), for: .touchUpInside)
+
+        for v in [convertBtn, polishBtn, translateBtn, spacer, previewBtn, layoutBtn, schemeBtn, modelBtn, importBtn] {
+            idleToolsRow.addArrangedSubview(v)
+        }
+        headerContainer.addSubview(idleToolsRow)
+
+        // Composing meta row
+        pinyinLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
+        pinyinLabel.lineBreakMode = .byTruncatingHead
+        aiWholeBtn.setTitle("AI 整句", for: .normal)
+        aiWholeBtn.titleLabel?.font = .systemFont(ofSize: 11, weight: .semibold)
+        aiWholeBtn.setTitleColor(.white, for: .normal)
+        aiWholeBtn.backgroundColor = .systemBlue
+        aiWholeBtn.layer.cornerRadius = 10
+        aiWholeBtn.addTarget(self, action: #selector(tapConvert), for: .touchUpInside)
+        clearPinyinBtn.setImage(UIImage(systemName: "xmark.circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14)), for: .normal)
+        clearPinyinBtn.addTarget(self, action: #selector(tapClearComposing), for: .touchUpInside)
+        composingMetaRow.addSubview(pinyinLabel)
+        composingMetaRow.addSubview(aiWholeBtn)
+        composingMetaRow.addSubview(clearPinyinBtn)
+        headerContainer.addSubview(composingMetaRow)
+
+        // AI Ready meta row
+        aiTitleLabel.text = "AI 候选"
+        aiTitleLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        aiLatencyLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        revertBtn.setTitle("还原", for: .normal)
+        revertBtn.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .medium)
+        revertBtn.layer.cornerRadius = 10
+        revertBtn.addTarget(self, action: #selector(tapRevert), for: .touchUpInside)
+        aiReadyMetaRow.addSubview(aiTitleLabel)
+        aiReadyMetaRow.addSubview(aiLatencyLabel)
+        aiReadyMetaRow.addSubview(revertBtn)
+        headerContainer.addSubview(aiReadyMetaRow)
+
+        // Shared horizontal candidate collection view
+        candidateCollection.backgroundColor = .clear
+        candidateCollection.showsHorizontalScrollIndicator = false
+        candidateCollection.delaysContentTouches = false
+        candidateCollection.canCancelContentTouches = true
+        candidateCollection.dataSource = self
+        candidateCollection.delegate = self
+        candidateCollection.register(CandidateChipCell.self, forCellWithReuseIdentifier: CandidateChipCell.reuseID)
+        disableScrollEdgeEffects(candidateCollection)
+        headerContainer.addSubview(candidateCollection)
+
+        expandDivider.isHidden = true
+        headerContainer.addSubview(expandDivider)
+
+        expandBtn.isHidden = true
+        expandBtn.addTarget(self, action: #selector(tapToggleExpandCandidates), for: .touchUpInside)
+        headerContainer.addSubview(expandBtn)
+
+        // Status / loading / error banner
+        statusBanner.layer.cornerRadius = 8
+        statusBanner.isHidden = true
+        statusSpinner.hidesWhenStopped = true
+        statusLabel.font = .systemFont(ofSize: 13.5)
+        statusLabel.numberOfLines = 2
+        statusActionBtn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .medium)
+        statusActionBtn.addTarget(self, action: #selector(tapStatusAction), for: .touchUpInside)
+        statusBanner.addSubview(statusSpinner)
+        statusBanner.addSubview(statusLabel)
+        statusBanner.addSubview(statusActionBtn)
+        headerContainer.addSubview(statusBanner)
+
+        // 2. Unified 4-row keyboard canvas (covers ALL 4 rows with zero dead pixels!)
+        keyboardCanvas.onKeyDownFeedback = { [weak self] in self?.onLetterDownFeedback?() }
+        keyboardCanvas.onCommitKey = { [weak self] key in
+            guard let self else { return }
+            if self.keyboardPage != .letters { self.onCommitSymbol?(key, false) } else { self.onCommitLetter?(key) }
+        }
+        keyboardCanvas.onLeftModifierTap = { [weak self] in self?.onShiftOrPunctToggle?() }
+        keyboardCanvas.onDeleteOne = { [weak self] in self?.onDeleteOne?() }
+        keyboardCanvas.onDeleteWordSwipe = { [weak self] in self?.onDeleteWordSwipe?() }
+        keyboardCanvas.onToggleSymbols = { [weak self] in self?.onToggleSymbols?() }
+        keyboardCanvas.onToggleLang = { [weak self] in self?.onToggleChineseEnglish?() }
+        keyboardCanvas.onNextKeyboard = { [weak self] in self?.onNextKeyboard?() }
+        keyboardCanvas.onSpaceTap = { [weak self] in self?.onSpaceTap?() }
+        keyboardCanvas.onSpaceMoveCursor = { [weak self] delta in self?.onSpaceMoveCursor?(delta) }
+        keyboardCanvas.onSpaceStartTrackpad = { [weak self] in self?.onSpaceStartTrackpad?() }
+        keyboardCanvas.onReturnTap = { [weak self] in self?.onReturnTap?() }
+        addSubview(keyboardCanvas)
+
+        // T9 grid sits above upper 3 rows of keyboardCanvas when active (bottom row stays unified)
+        t9Grid.onDigit = { [weak self] d in self?.onT9Digit?(d) }
+        t9Grid.onSymbol = { [weak self] s in self?.onCommitSymbol?(s, true) }
+        t9Grid.onSelectSyllable = { [weak self] s in self?.onSelectT9Syllable?(s) }
+        t9Grid.onDeleteOne = { [weak self] in self?.onDeleteOne?() }
+        t9Grid.onDeleteWordSwipe = { [weak self] in self?.onDeleteWordSwipe?() }
+        t9Grid.onClearOrPeriod = { [weak self] in self?.onClearOrPeriod?() }
+        t9Grid.onAIConvert = { [weak self] in self?.onTriggerAction?(.convert) }
+        t9Grid.isHidden = true
+        addSubview(t9Grid)
+
+        // Expanded all-candidates scrollable panel (covers keyboard when ⌄ is tapped)
+        expandedPanel.isHidden = true
+        expandedGridCollection.backgroundColor = .clear
+        expandedGridCollection.delaysContentTouches = false
+        expandedGridCollection.canCancelContentTouches = true
+        expandedGridCollection.showsVerticalScrollIndicator = true
+        expandedGridCollection.dataSource = self
+        expandedGridCollection.delegate = self
+        expandedGridCollection.register(ExpandedCandidateCell.self, forCellWithReuseIdentifier: ExpandedCandidateCell.reuseID)
+        disableScrollEdgeEffects(expandedGridCollection)
+        expandedPanel.addSubview(expandedGridCollection)
+        addSubview(expandedPanel)
+    }
+
+    private func configurePillButton(_ btn: UIButton, title: String, tint: UIColor, action: Selector) {
+        btn.setTitle(title, for: .normal)
+        btn.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        btn.setTitleColor(tint, for: .normal)
+        btn.backgroundColor = tint.withAlphaComponent(0.16)
+        btn.layer.cornerRadius = 11
+        btn.contentEdgeInsets = UIEdgeInsets(top: 0, left: 8, bottom: 0, right: 8)
+        btn.addTarget(self, action: action, for: .touchUpInside)
+    }
+
+    // Fast path for live pinyin text updates (0.01ms, zero view rebuilds)
+    func updateComposingDisplayImmediately(_ rawText: String) {
+        hasActiveComposing = !rawText.isEmpty
+        if !rawText.isEmpty {
+            idleToolsRow.isHidden = true
+            aiReadyMetaRow.isHidden = true
+            statusBanner.isHidden = true
+            composingMetaRow.isHidden = false
+            candidateCollection.isHidden = false
+            pinyinLabel.text = rawText
+            updateBottomLabels()
+        }
+    }
+
+    func applyState(
+        barState: KeyboardBarState,
+        keyboardPage: KeyboardPage,
+        isShifted: Bool,
+        isCapsLocked: Bool,
+        isChineseMode: Bool,
+        useChinesePunct: Bool,
+        layoutMode: KeyboardLayoutMode,
+        pinyinScheme: PinyinScheme,
+        previewEnabled: Bool,
+        activeModelName: String,
+        isUsingAppGroup: Bool,
+        hasActiveComposing: Bool,
+        needsGlobeKey: Bool,
+        returnKeyTitle: String,
+        returnKeyProminent: Bool,
+        t9Syllables: [String],
+        selectedT9Syllable: String?,
+        nextWordPredictions: [String]
+    ) {
+        self.barState = barState
+        self.keyboardPage = keyboardPage
+        self.isShifted = isShifted
+        self.isCapsLocked = isCapsLocked
+        self.isChineseMode = isChineseMode
+        self.useChinesePunct = useChinesePunct
+        self.layoutMode = layoutMode
+        self.pinyinScheme = pinyinScheme
+        self.previewEnabled = previewEnabled
+        self.activeModelName = activeModelName
+        self.isUsingAppGroup = isUsingAppGroup
+        self.hasActiveComposing = hasActiveComposing
+        self.needsGlobeKey = needsGlobeKey
+        self.returnKeyTitle = returnKeyTitle
+        self.returnKeyProminent = returnKeyProminent
+        self.t9Syllables = t9Syllables
+        self.selectedT9Syllable = selectedT9Syllable
+        self.nextWordPredictions = nextWordPredictions
+
+        refreshAppearanceAndData()
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle {
+            refreshAppearanceAndData()
+        }
+    }
+
+    private func refreshAppearanceAndData() {
+        let p = palette
+
+        // Header toolbar styling
+        let boltName = previewEnabled ? "bolt.fill" : "bolt"
+        previewBtn.setImage(UIImage(systemName: boltName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 11)), for: .normal)
+        previewBtn.tintColor = previewEnabled ? .systemBlue : p.secondaryLabel
+        previewBtn.backgroundColor = p.pillFill
+
+        layoutBtn.setTitle(layoutMode.shortTitle, for: .normal)
+        layoutBtn.setTitleColor(p.secondaryLabel, for: .normal)
+        layoutBtn.backgroundColor = p.pillFill
+
+        schemeBtn.setTitle(pinyinScheme.shortTitle, for: .normal)
+        schemeBtn.setTitleColor(pinyinScheme == .quanpin ? p.secondaryLabel : .systemBlue, for: .normal)
+        schemeBtn.backgroundColor = pinyinScheme == .quanpin ? p.pillFill : UIColor.systemBlue.withAlphaComponent(0.14)
+
+        modelBtn.setTitle(activeModelName, for: .normal)
+        modelBtn.setTitleColor(p.secondaryLabel, for: .normal)
+        modelBtn.backgroundColor = p.pillFill
+
+        importBtn.isHidden = isUsingAppGroup
+
+        pinyinLabel.textColor = p.labelColor
+        clearPinyinBtn.tintColor = p.secondaryLabel
+
+        aiTitleLabel.textColor = p.secondaryLabel
+        aiLatencyLabel.textColor = p.secondaryLabel
+        revertBtn.setTitleColor(p.secondaryLabel, for: .normal)
+        revertBtn.backgroundColor = p.pillFill
+
+        statusBanner.backgroundColor = p.pillFill
+        statusActionBtn.setTitleColor(p.secondaryLabel, for: .normal)
+
+        // Update header mode & collection view
+        let canExpand: Bool
+        switch barState {
         case .idle:
-            HStack(spacing: 6) {
-                actionPill("转", tint: .blue) { vm.trigger(.convert) }
-                actionPill("润", tint: .purple) { vm.trigger(.polish) }
-                actionPill("译", tint: .teal) { vm.trigger(.translate) }
+            canExpand = false
+            isCandidatesExpanded = false
+            idleToolsRow.isHidden = false
+            composingMetaRow.isHidden = true
+            aiReadyMetaRow.isHidden = true
+            statusBanner.isHidden = true
+            candidateCollection.isHidden = false
+            let preds = isChineseMode ? Array(nextWordPredictions.prefix(8)) : []
+            let puncts = useChinesePunct ? quickCnPuncts : quickEnPuncts
+            let prevPreds: [String] = {
+                if case .idleStrip(let old, _) = stripMode { return old }
+                return []
+            }()
+            stripMode = .idleStrip(predictions: preds, puncts: puncts)
+            candidateCollection.reloadData()
+            if preds != prevPreds {
+                candidateCollection.setContentOffset(.zero, animated: false)
+            }
 
-                Button("预计算") { vm.controller?.togglePreview() }
-                    .font(.system(size: 11))
-                    .foregroundStyle(vm.previewEnabled ? Color.blue : Color.secondary)
-                    .accessibilityLabel(vm.previewEnabled ? "关闭本文档的主机预计算" : "开启本文档的主机预计算")
-
-                Spacer(minLength: 4)
-
-                Button {
-                    vm.cycleModel()
-                } label: {
-                    Text(vm.activeModelName)
-                        .font(.system(size: 11, weight: .medium))
-                        .lineLimit(1)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Color(.secondarySystemBackground))
-                        .clipShape(Capsule())
-                }
-                .foregroundStyle(.secondary)
-
-                if !vm.isUsingAppGroup {
-                    Button {
-                        vm.importConfigFromPasteboard()
-                    } label: {
-                        Text("导入")
-                            .font(.system(size: 11, weight: .medium))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 5)
-                            .background(Color.orange.opacity(0.18))
-                            .foregroundStyle(.orange)
-                            .clipShape(Capsule())
-                    }
-                }
+        case .localComposing(let display, let candidates):
+            canExpand = !candidates.isEmpty
+            if !canExpand { isCandidatesExpanded = false }
+            idleToolsRow.isHidden = true
+            composingMetaRow.isHidden = false
+            aiReadyMetaRow.isHidden = true
+            statusBanner.isHidden = true
+            candidateCollection.isHidden = false
+            pinyinLabel.text = display
+            stripMode = .localCandidates(candidates)
+            candidateCollection.reloadData()
+            candidateCollection.setContentOffset(.zero, animated: false)
+            if isCandidatesExpanded {
+                expandedGridCollection.reloadData()
+                expandedGridCollection.setContentOffset(.zero, animated: false)
             }
 
         case .loading(let action, let preview):
-            HStack(spacing: 8) {
-                ProgressView()
-                    .scaleEffect(0.8)
-                Text(preview.isEmpty ? "\(action.title)中…" : preview)
-                    .font(.system(size: 13))
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button("取消") { vm.cancel() }
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            .background(Color(.secondarySystemBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            canExpand = false
+            isCandidatesExpanded = false
+            idleToolsRow.isHidden = true
+            composingMetaRow.isHidden = true
+            aiReadyMetaRow.isHidden = true
+            candidateCollection.isHidden = true
+            statusBanner.isHidden = false
+            statusSpinner.startAnimating()
+            statusLabel.textColor = p.labelColor
+            statusLabel.text = preview.isEmpty ? "\(action.title)中…" : preview
+            statusActionBtn.setTitle("取消", for: .normal)
 
         case .ready(let candidates, let selectedIndex, let latencyMs):
-            HStack(spacing: 6) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(Array(candidates.enumerated()), id: \.offset) { idx, text in
-                            Button {
-                                vm.selectCandidate(idx)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text("\(idx + 1)")
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(idx == selectedIndex ? .white : .secondary)
-                                        .frame(width: 15, height: 15)
-                                        .background(idx == selectedIndex ? Color.blue : Color.primary.opacity(0.1))
-                                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                                    Text(text)
-                                        .font(.system(size: 13, weight: idx == selectedIndex ? .semibold : .regular))
-                                        .lineLimit(1)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(idx == selectedIndex ? Color.blue.opacity(0.16) : Color(.secondarySystemBackground))
-                                .clipShape(RoundedRectangle(cornerRadius: 7))
-                            }
-                            .foregroundStyle(.primary)
-                        }
-                    }
-                }
-
-                Button("还原") { vm.revert() }
-                    .font(.system(size: 11, weight: .medium))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 5)
-                    .background(Color(.secondarySystemBackground))
-                    .clipShape(Capsule())
-                    .foregroundStyle(.secondary)
-
-                Text("\(latencyMs)ms")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.tertiary)
+            canExpand = candidates.count > 1
+            if !canExpand { isCandidatesExpanded = false }
+            idleToolsRow.isHidden = true
+            composingMetaRow.isHidden = true
+            aiReadyMetaRow.isHidden = false
+            statusBanner.isHidden = true
+            candidateCollection.isHidden = false
+            aiLatencyLabel.text = "\(latencyMs)ms"
+            stripMode = .aiCandidates(candidates, selectedIndex: selectedIndex)
+            candidateCollection.reloadData()
+            if isCandidatesExpanded {
+                expandedGridCollection.reloadData()
             }
 
         case .error(let message):
-            HStack(spacing: 6) {
-                Text(message)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.orange)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button("关闭") { vm.barState = .idle }
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            .background(Color(.secondarySystemBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            canExpand = false
+            isCandidatesExpanded = false
+            idleToolsRow.isHidden = true
+            composingMetaRow.isHidden = true
+            aiReadyMetaRow.isHidden = true
+            candidateCollection.isHidden = true
+            statusBanner.isHidden = false
+            statusSpinner.stopAnimating()
+            statusLabel.textColor = .systemOrange
+            statusLabel.text = message
+            statusActionBtn.setTitle("关闭", for: .normal)
+        }
+
+        expandBtn.isHidden = !canExpand
+        expandDivider.isHidden = !canExpand
+        expandDivider.backgroundColor = p.separator
+        let chevronName = isCandidatesExpanded ? "chevron.up" : "chevron.down"
+        expandBtn.setImage(UIImage(systemName: chevronName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)), for: .normal)
+        expandBtn.tintColor = p.labelColor
+
+        expandedPanel.isHidden = !isCandidatesExpanded
+        expandedPanel.backgroundColor = p.isDark
+            ? UIColor(white: 0.14, alpha: 0.96)
+            : UIColor(red: 0.82, green: 0.84, blue: 0.86, alpha: 0.96)
+
+        // Update unified 4-row keyboard canvas & T9 overlay
+        let showT9 = layoutMode == .t9 && isChineseMode && keyboardPage == .letters
+        t9Grid.isHidden = !showT9 || isCandidatesExpanded
+        keyboardCanvas.isHidden = isCandidatesExpanded
+
+        if showT9 {
+            t9Grid.update(
+                syllables: t9Syllables,
+                selected: selectedT9Syllable,
+                isComposing: hasActiveComposing,
+                useChinesePunct: useChinesePunct,
+                palette: p
+            )
+        }
+        updateCanvas(showT9: showT9)
+        setNeedsLayout()
+    }
+
+    private func updateBottomLabels() {
+        let showT9 = layoutMode == .t9 && isChineseMode && keyboardPage == .letters
+        updateCanvas(showT9: showT9)
+    }
+
+    private func updateCanvas(showT9: Bool) {
+        let p = palette
+        let uppercase = isShifted || isCapsLocked
+        let r1: [String]
+        let r2: [String]
+        let r3: [String]
+        switch keyboardPage {
+        case .letters:
+            r1 = row1.map { uppercase ? $0.uppercased() : $0 }
+            r2 = row2.map { uppercase ? $0.uppercased() : $0 }
+            r3 = row3.map { uppercase ? $0.uppercased() : $0 }
+        case .numbers:
+            r1 = numRow1
+            r2 = useChinesePunct ? numCnRow2 : numEnRow2
+            r3 = useChinesePunct ? numCnRow3 : numEnRow3
+        case .symbols:
+            r1 = useChinesePunct ? symCnRow1 : symEnRow1
+            r2 = useChinesePunct ? symCnRow2 : symEnRow2
+            r3 = useChinesePunct ? symCnRow3 : symEnRow3
+        }
+
+        let symTitle = keyboardPage == .letters ? "123" : (isChineseMode ? "拼音" : "ABC")
+        let langTitle = isChineseMode ? "中" : "英"
+        let spaceTitle = isChineseMode ? "空格" : "space"
+        let prominent = returnKeyProminent && !hasActiveComposing
+        let retTitle = hasActiveComposing ? "确认" : returnKeyTitle
+
+        keyboardCanvas.configure(
+            row1: r1,
+            row2: r2,
+            row3: r3,
+            page: keyboardPage,
+            isShifted: isShifted,
+            isCapsLocked: isCapsLocked,
+            showUpperRows: !showT9,
+            needsGlobeKey: needsGlobeKey,
+            symTitle: symTitle,
+            langTitle: langTitle,
+            spaceTitle: spaceTitle,
+            returnTitle: retTitle,
+            returnProminent: prominent,
+            palette: p
+        )
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let w = bounds.width
+        guard w > 40 else { return }
+
+        let topPad: CGFloat = 4
+        let headerH: CGFloat = 54
+        let gridH: CGFloat = 150
+
+        headerContainer.frame = CGRect(x: 6, y: topPad, width: w - 12, height: headerH)
+        let hw = headerContainer.bounds.width
+
+        idleToolsRow.frame = CGRect(x: 0, y: 0, width: hw, height: 22)
+
+        composingMetaRow.frame = CGRect(x: 0, y: 0, width: hw, height: 20)
+        clearPinyinBtn.frame = CGRect(x: hw - 22, y: 0, width: 22, height: 20)
+        aiWholeBtn.frame = CGRect(x: hw - 22 - 58, y: 0, width: 52, height: 20)
+        pinyinLabel.frame = CGRect(x: 4, y: 0, width: hw - 88, height: 20)
+
+        aiReadyMetaRow.frame = CGRect(x: 0, y: 0, width: hw, height: 20)
+        revertBtn.frame = CGRect(x: hw - 44, y: 0, width: 44, height: 20)
+        aiLatencyLabel.frame = CGRect(x: hw - 44 - 58, y: 0, width: 52, height: 20)
+        aiLatencyLabel.textAlignment = .right
+        aiTitleLabel.frame = CGRect(x: 4, y: 0, width: 100, height: 20)
+
+        let expandW: CGFloat = expandBtn.isHidden ? 0 : 34
+        candidateCollection.frame = CGRect(x: 0, y: 22, width: hw - expandW, height: 32)
+        expandDivider.frame = CGRect(x: hw - expandW, y: 28, width: 0.5, height: 20)
+        expandBtn.frame = CGRect(x: hw - expandW, y: 22, width: expandW, height: 32)
+
+        statusBanner.frame = CGRect(x: 0, y: 2, width: hw, height: headerH - 4)
+        let bw = statusBanner.bounds.width
+        let bh = statusBanner.bounds.height
+        statusActionBtn.frame = CGRect(x: bw - 48, y: 0, width: 44, height: bh)
+        let spinnerX: CGFloat = statusSpinner.isAnimating ? 34 : 10
+        statusSpinner.center = CGPoint(x: 18, y: bh / 2)
+        statusLabel.frame = CGRect(x: spinnerX, y: 2, width: bw - spinnerX - 52, height: bh - 4)
+
+        // Unified canvas fills 100% of the lower keyboard area (y = 58 .. bounds.height) — ZERO dead pixels!
+        let canvasTop = topPad + headerH
+        let lowerFrame = CGRect(x: 0, y: canvasTop, width: w, height: max(218, bounds.height - canvasTop))
+        keyboardCanvas.frame = lowerFrame
+        t9Grid.frame = CGRect(x: 0, y: canvasTop + 8, width: w, height: gridH)
+        expandedPanel.frame = lowerFrame
+        expandedGridCollection.frame = expandedPanel.bounds
+    }
+
+    // MARK: - Actions
+
+    @objc private func tapToggleExpandCandidates() {
+        keyboardCanvas.flushPendingTouches()
+        isCandidatesExpanded.toggle()
+        refreshAppearanceAndData()
+        if isCandidatesExpanded {
+            expandedGridCollection.reloadData()
+            expandedGridCollection.setContentOffset(.zero, animated: false)
         }
     }
 
-    private func actionPill(_ title: String, tint: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 5)
-                .background(tint)
-                .clipShape(Capsule())
+    @objc private func tapConvert() { keyboardCanvas.flushPendingTouches(); onTriggerAction?(.convert) }
+    @objc private func tapPolish() { keyboardCanvas.flushPendingTouches(); onTriggerAction?(.polish) }
+    @objc private func tapTranslate() { keyboardCanvas.flushPendingTouches(); onTriggerAction?(.translate) }
+    @objc private func tapPreview() { onTogglePreview?() }
+    @objc private func tapLayout() { onToggleLayout?() }
+    @objc private func tapScheme() { onCycleScheme?() }
+    @objc private func tapModel() { onCycleModel?() }
+    @objc private func tapImport() { onImportConfig?() }
+    @objc private func tapClearComposing() { onClearComposing?() }
+    @objc private func tapRevert() { onRevertAI?() }
+
+    @objc private func tapStatusAction() {
+        if case .loading = barState {
+            onCancelAI?()
+        } else {
+            onDismissError?()
         }
     }
 
-    private func keyRow(_ keys: [String]) -> some View {
-        HStack(spacing: 5) {
-            ForEach(keys, id: \.self) { key in
-                Button {
-                    vm.insertCharacter(key)
-                } label: {
-                    Text(key)
-                        .font(.system(size: 19))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 42)
-                        .background(Color(.systemBackground))
-                        .foregroundStyle(.primary)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        .shadow(color: .black.opacity(0.12), radius: 0.5, y: 1)
-                }
-            }
+    // MARK: - UICollectionView DataSource & Delegate
+
+    func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
+        switch stripMode {
+        case .idleStrip(let preds, let puncts): return preds.count + puncts.count
+        case .localCandidates(let list): return list.count
+        case .aiCandidates(let list, _): return list.count
         }
     }
 
-    private func thirdRow(keys: [String], isSymbols: Bool) -> some View {
-        HStack(spacing: 5) {
-            Button {
-                if !isSymbols {
-                    vm.isShifted.toggle()
-                    vm.haptic(.light)
-                }
-            } label: {
-                Image(systemName: isSymbols ? "number" : (vm.isShifted ? "shift.fill" : "shift"))
-                    .font(.system(size: 16, weight: .medium))
-                    .frame(width: 42, height: 42)
-                    .background(vm.isShifted && !isSymbols ? Color(.systemBackground) : Color(.systemGray3))
-                    .foregroundStyle(.primary)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+    func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
+        let p = palette
+        if collectionView === expandedGridCollection {
+            let cell = collectionView.dequeueReusableCell(withReuseIdentifier: ExpandedCandidateCell.reuseID, for: indexPath) as! ExpandedCandidateCell
+            switch stripMode {
+            case .idleStrip(let preds, let puncts):
+                let text = indexPath.item < preds.count ? preds[indexPath.item] : puncts[indexPath.item - preds.count]
+                cell.configure(text: text, highlighted: false, palette: p)
+            case .localCandidates(let list):
+                cell.configure(text: list[indexPath.item].text, highlighted: indexPath.item == 0, palette: p)
+            case .aiCandidates(let list, let sel):
+                cell.configure(text: list[indexPath.item], highlighted: indexPath.item == sel, palette: p)
             }
-
-            ForEach(keys, id: \.self) { key in
-                Button {
-                    vm.insertCharacter(key)
-                } label: {
-                    Text(key)
-                        .font(.system(size: 19))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 42)
-                        .background(Color(.systemBackground))
-                        .foregroundStyle(.primary)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        .shadow(color: .black.opacity(0.12), radius: 0.5, y: 1)
-                }
-            }
-
-            Button {
-                vm.deleteBackward()
-            } label: {
-                Image(systemName: "delete.left")
-                    .font(.system(size: 16, weight: .medium))
-                    .frame(width: 42, height: 42)
-                    .background(Color(.systemGray3))
-                    .foregroundStyle(.primary)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-            }
+            return cell
         }
+
+        let cell = collectionView.dequeueReusableCell(withReuseIdentifier: CandidateChipCell.reuseID, for: indexPath) as! CandidateChipCell
+        switch stripMode {
+        case .idleStrip(let preds, let puncts):
+            if indexPath.item < preds.count {
+                cell.configure(text: preds[indexPath.item], highlighted: false, showLeftDivider: indexPath.item > 0, isPunctuation: false, palette: p)
+            } else {
+                cell.configure(text: puncts[indexPath.item - preds.count], highlighted: false, showLeftDivider: indexPath.item > 0, isPunctuation: true, palette: p)
+            }
+        case .localCandidates(let list):
+            cell.configure(text: list[indexPath.item].text, highlighted: indexPath.item == 0, showLeftDivider: indexPath.item > 0, isPunctuation: false, palette: p)
+        case .aiCandidates(let list, let sel):
+            cell.configure(text: list[indexPath.item], highlighted: indexPath.item == sel, showLeftDivider: indexPath.item > 0, isPunctuation: false, palette: p)
+        }
+        return cell
     }
 
-    private var bottomRow: some View {
-        HStack(spacing: 6) {
-            Button {
-                vm.isSymbolsPage.toggle()
-                vm.haptic(.light)
-            } label: {
-                Text(vm.isSymbolsPage ? "ABC" : "123")
-                    .font(.system(size: 14, weight: .medium))
-                    .frame(width: 46, height: 42)
-                    .background(Color(.systemGray3))
-                    .foregroundStyle(.primary)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+    func collectionView(_ collectionView: UICollectionView, layout collectionViewLayout: UICollectionViewLayout, sizeForItemAt indexPath: IndexPath) -> CGSize {
+        if collectionView === expandedGridCollection {
+            let text: String
+            switch stripMode {
+            case .idleStrip(let preds, let puncts):
+                text = indexPath.item < preds.count ? preds[indexPath.item] : puncts[indexPath.item - preds.count]
+            case .localCandidates(let list): text = list[indexPath.item].text
+            case .aiCandidates(let list, _): text = list[indexPath.item]
             }
+            let availW = max(200, collectionView.bounds.width - 16)
+            let baseColW = floor((availW - 6 * 4) / 5.0)
+            let measured = ceil((text as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: 18)]).width) + 22
+            if measured <= baseColW {
+                return CGSize(width: baseColW, height: 40)
+            } else if measured <= baseColW * 2 + 6 {
+                return CGSize(width: baseColW * 2 + 6, height: 40)
+            } else {
+                return CGSize(width: min(availW, measured), height: 40)
+            }
+        }
 
-            Button {
-                vm.nextKeyboard()
-            } label: {
-                Image(systemName: "globe")
-                    .font(.system(size: 17))
-                    .frame(width: 40, height: 42)
-                    .background(Color(.systemGray3))
-                    .foregroundStyle(.primary)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+        let text: String
+        let minW: CGFloat
+        let pad: CGFloat
+        let font: UIFont
+        switch stripMode {
+        case .idleStrip(let preds, let puncts):
+            if indexPath.item < preds.count {
+                text = preds[indexPath.item]
+                minW = 42; pad = 22; font = .systemFont(ofSize: 17.5, weight: .regular)
+            } else {
+                text = puncts[indexPath.item - preds.count]
+                minW = 38; pad = 16; font = .systemFont(ofSize: 16)
             }
+        case .localCandidates(let list):
+            text = list[indexPath.item].text
+            minW = 42; pad = 24; font = .systemFont(ofSize: 17.5, weight: indexPath.item == 0 ? .medium : .regular)
+        case .aiCandidates(let list, let sel):
+            text = list[indexPath.item]
+            minW = 48; pad = 24; font = .systemFont(ofSize: 16.5, weight: indexPath.item == sel ? .semibold : .regular)
+        }
+        let measured = (text as NSString).size(withAttributes: [.font: font]).width
+        return CGSize(width: max(minW, ceil(measured) + pad), height: 32)
+    }
 
-            Button {
-                vm.insertCharacter(" ")
-            } label: {
-                Text("空格")
-                    .font(.system(size: 14))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 42)
-                    .background(Color(.systemBackground))
-                    .foregroundStyle(.secondary)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .shadow(color: .black.opacity(0.12), radius: 0.5, y: 1)
+    func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+        keyboardCanvas.flushPendingTouches()
+        if isCandidatesExpanded {
+            isCandidatesExpanded = false
+            expandedPanel.isHidden = true
+            keyboardCanvas.isHidden = false
+        }
+        switch stripMode {
+        case .idleStrip(let preds, let puncts):
+            if indexPath.item < preds.count {
+                onSelectPrediction?(preds[indexPath.item])
+            } else {
+                onCommitSymbol?(puncts[indexPath.item - preds.count], true)
             }
-
-            Button {
-                vm.trigger(.convert)
-            } label: {
-                Text("AI 转")
-                    .font(.system(size: 14, weight: .semibold))
-                    .frame(width: 58, height: 42)
-                    .background(Color.blue)
-                    .foregroundStyle(.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-            }
-
-            Button {
-                vm.insertCharacter("\n")
-            } label: {
-                Text("换行")
-                    .font(.system(size: 14, weight: .medium))
-                    .frame(width: 54, height: 42)
-                    .background(Color(.systemGray3))
-                    .foregroundStyle(.primary)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-            }
+        case .localCandidates:
+            onSelectLocalCandidate?(indexPath.item)
+        case .aiCandidates:
+            onSelectAICandidate?(indexPath.item)
         }
     }
 }

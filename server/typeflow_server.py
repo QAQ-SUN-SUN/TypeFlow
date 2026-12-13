@@ -1349,7 +1349,7 @@ def make_handler(
                         "total_ms": total_ms,
                         "profile_id": profile.get("id", ""),
                     })
-                    if state.logger is not None and client_name not in {"win-diagnostics", "macos-diagnostics"}:
+                    if state.logger is not None and client_name not in {"win-diagnostics", "macos-diagnostics", "ios-diagnostics"}:
                         try:
                             state.logger.enqueue_transform(
                                 request_id=request_id,

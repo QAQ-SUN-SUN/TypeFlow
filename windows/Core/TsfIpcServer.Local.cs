@@ -55,7 +55,7 @@ public sealed partial class TsfIpcServer
     private int highlight, page;
     private bool localMode;
     private ComposingView? deferredView;
-    private (bool Enabled, bool Strict)? deploymentSettings;
+    private (bool Enabled, RimeSchemaOptions Schema)? deploymentSettings;
 
     private static nint FocusedWindow()
     {
@@ -78,11 +78,11 @@ public sealed partial class TsfIpcServer
     internal void ConfigureLocal()
     {
         var c = ConfigStore.Shared.Config;
-        var settings = (c.EnableLocalRime, c.StrictPinyin);
+        var settings = (Enabled: c.EnableLocalRime, Schema: RimeSchemaOptions.FromConfig(c));
         if (settings != deploymentSettings)
         {
             deploymentSettings = settings;
-            if (settings.EnableLocalRime) _rime.Redeploy();
+            if (settings.Enabled) _rime.Redeploy();
         }
         UpdateLocalMode();
     }
@@ -277,6 +277,7 @@ public sealed partial class TsfIpcServer
                 if (key is '[' or ']')
                 {
                     var word = choices[highlight];
+                    if (indices[highlight] < 0) return Finish(word);
                     var trimmed = OfflineTools.Trim(word, preedit, key == ']');
                     return Finish(trimmed.Text, true, key == ']' ? "last" : "first", word);
                 }
@@ -313,6 +314,8 @@ public sealed partial class TsfIpcServer
             highlight = 0;
             if (page == 0 && OfflineTools.Calendar(preedit.Replace(" ", ""), DateTime.Now) is string date)
             { choices = [date, .. choices.Take(8)]; indices = [-1, .. indices.Take(8)]; }
+            if (page == 0 && settings.EnableEmojiSuggestions)
+                (choices, indices) = EmojiSuggester.Inject(choices, indices, preedit, enabled: true);
             if (page == 0 && choices.Length is > 0 and < 9 &&
                 hints?.Complete(learningCategory, previous, preedit) is { } next &&
                 !choices.Contains(next.Word) && !ranker.IsBlocked(next.Code, next.Word) &&

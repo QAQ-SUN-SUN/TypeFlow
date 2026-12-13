@@ -54,6 +54,42 @@ public static class HotkeyOptionExtensions
     };
 }
 
+public static class PinyinSchemes
+{
+    public const string Quanpin = "quanpin";
+    public const string Flypy = "flypy";
+    public const string Ziranma = "ziranma";
+    public const string Mspy = "mspy";
+    public const string Sogou = "sogou";
+
+    public static readonly IReadOnlyList<KeyValuePair<string, string>> All =
+    [
+        new KeyValuePair<string, string>(Quanpin, "全拼"),
+        new KeyValuePair<string, string>(Flypy, "小鹤双拼"),
+        new KeyValuePair<string, string>(Ziranma, "自然码双拼"),
+        new KeyValuePair<string, string>(Mspy, "微软双拼"),
+        new KeyValuePair<string, string>(Sogou, "搜狗双拼")
+    ];
+
+    public static string Normalize(string? scheme) => (scheme ?? "").Trim().ToLowerInvariant() switch
+    {
+        Flypy => Flypy,
+        Ziranma => Ziranma,
+        Mspy => Mspy,
+        Sogou => Sogou,
+        _ => Quanpin
+    };
+
+    public static string GetDisplayName(string? scheme) => Normalize(scheme) switch
+    {
+        Flypy => "小鹤双拼",
+        Ziranma => "自然码双拼",
+        Mspy => "微软双拼",
+        Sogou => "搜狗双拼",
+        _ => "全拼"
+    };
+}
+
 public sealed class RemoteProfileInfo
 {
     [JsonPropertyName("id")]
@@ -86,7 +122,15 @@ public sealed class TypeFlowConfig
     public bool EnableCapsLockDoubleTapAction { get; set; } = false;
     public bool EnableDoubleTapRightShift { get; set; } = true;
     public bool EnableLocalRime { get; set; } = true;
+    public string PinyinScheme { get; set; } = PinyinSchemes.Quanpin;
     public bool StrictPinyin { get; set; }
+    public bool FuzzyZhChSh { get; set; } = true;
+    public bool FuzzyNasal { get; set; } = true;
+    public bool FuzzyLN { get; set; } = false;
+    public bool FuzzyFH { get; set; } = false;
+    public bool FuzzyRL { get; set; } = false;
+    public bool FuzzyIangUang { get; set; } = false;
+    public bool EnableEmojiSuggestions { get; set; } = true;
     public bool ProgrammerPunctuation { get; set; }
     // Existing EnableLearning represented combined consent. Keep local learning only
     // on upgrade. Upload now includes new correction signals and needs an explicit opt-in.
@@ -108,6 +152,7 @@ public sealed class TypeFlowConfig
     public bool EnableAutoPauseTrigger { get; set; } = false;
     public int AutoPauseDelayMs { get; set; } = 500;
     public bool EnableAutoBoundaryTrigger { get; set; } = false;
+    public bool PreserveColloquial { get; set; } = true;
     public bool SuppressTrailingPeriod { get; set; } = true;
     public bool AddCjkSpacing { get; set; } = true;
     public bool EnableMultiCandidates { get; set; } = true;
@@ -137,9 +182,20 @@ public sealed class TypeFlowConfig
         EnableCapsLockTrigger = true,
         EnableCapsLockDoubleTapAction = false,
         EnableDoubleTapRightShift = true,
+        EnableLocalRime = true,
+        PinyinScheme = PinyinSchemes.Quanpin,
+        StrictPinyin = false,
+        FuzzyZhChSh = true,
+        FuzzyNasal = true,
+        FuzzyLN = false,
+        FuzzyFH = false,
+        FuzzyRL = false,
+        FuzzyIangUang = false,
+        EnableEmojiSuggestions = true,
         EnableAutoPauseTrigger = false,
         AutoPauseDelayMs = 500,
         EnableAutoBoundaryTrigger = false,
+        PreserveColloquial = true,
         SuppressTrailingPeriod = true,
         AddCjkSpacing = true,
         EnableMultiCandidates = true,
@@ -169,7 +225,15 @@ public sealed class TypeFlowConfig
         EnableCapsLockDoubleTapAction = EnableCapsLockDoubleTapAction,
         EnableDoubleTapRightShift = EnableDoubleTapRightShift,
         EnableLocalRime = EnableLocalRime,
+        PinyinScheme = PinyinSchemes.Normalize(PinyinScheme),
         StrictPinyin = StrictPinyin,
+        FuzzyZhChSh = FuzzyZhChSh,
+        FuzzyNasal = FuzzyNasal,
+        FuzzyLN = FuzzyLN,
+        FuzzyFH = FuzzyFH,
+        FuzzyRL = FuzzyRL,
+        FuzzyIangUang = FuzzyIangUang,
+        EnableEmojiSuggestions = EnableEmojiSuggestions,
         ProgrammerPunctuation = ProgrammerPunctuation,
         EnableLearning = EnableLearning,
         EnableLearningUpload = EnableLearningUpload,
@@ -186,6 +250,7 @@ public sealed class TypeFlowConfig
         EnableAutoPauseTrigger = EnableAutoPauseTrigger,
         AutoPauseDelayMs = Math.Clamp(AutoPauseDelayMs, 250, 1500),
         EnableAutoBoundaryTrigger = EnableAutoBoundaryTrigger,
+        PreserveColloquial = PreserveColloquial,
         SuppressTrailingPeriod = SuppressTrailingPeriod,
         AddCjkSpacing = AddCjkSpacing,
         EnableMultiCandidates = EnableMultiCandidates,
@@ -243,6 +308,7 @@ public sealed class ConfigStore
                 {
                     decoded.ProtectedTerms ??= TypeFlowConfig.DefaultProtectedTerms();
                     decoded.CachedProfiles ??= [];
+                    decoded.PinyinScheme = PinyinSchemes.Normalize(decoded.PinyinScheme);
                     decoded.AutoPauseDelayMs = Math.Clamp(decoded.AutoPauseDelayMs, 250, 1500);
                     return decoded;
                 }

@@ -1,6 +1,7 @@
 # TypeFlow 项目现状与功能路线图
 
-> 文档更新日期：2026-12-11  
+> 文档更新日期：2026-12-13  
+> 当前版本：`v0.9.0`（Windows / macOS / iOS / Server 三端功能同步）  
 > 适用范围：`server/`、`rime/`、macOS（`Sources/`）、Windows（`windows/`）、iOS（`ios/`）及 CI/CD
 
 ---
@@ -95,14 +96,14 @@ TypeFlow/
 
 - **服务端（统一主机中转服务 `server/`）**：基于纯 Python 3 标准库零依赖实现，已完整上线多协议 LLM 流式转发（OpenAI 兼容 / Gemini / Anthropic）、Keep-Alive 连接池、`TCP_NODELAY`、盲打容错与口语保留 Prompt、个人记忆库（`pinned` / `learned`）、跨端词库同步（`lexicon_sync`）与 90 天删词屏蔽（Tombstone）、延迟统计（TTFT / P50 / P90 / P99，排除 `win-diagnostics` / `macos-diagnostics` 探针）、单元测试与主机自动热更新；待完善项：可视化准确率/模型对比看板。
 - **原生系统级输入法框架**：macOS（IMK）、Windows（TSF COM DLL + WPF）、iOS（Keyboard Extension）均已跑通；Android 尚未开始。
-- **本地 `librime` 离线打字（<10 ms）**：macOS 与 Windows（TSF 模式，支持动态加载 `rime.dll`、缺失优雅降级与离线工具）均已接入；iOS、Android 尚未接入。
-- **中英混输与盲打错拼容错**：macOS 与 Windows 均已具备本地 Rime + AI 双层能力；iOS 与主机端具备 AI 层能力。
+- **本地离线打字（<10 ms）**：macOS 与 Windows（TSF 模式，支持动态加载 `rime.dll`、缺失优雅降级与离线工具）已接入 `librime`，并统一支持 **5 套拼音方案（全拼 / 小鹤双拼 / 自然码 / 微软双拼 / 搜狗双拼）**、**6 组细分模糊音开关**与 **Emoji 候选联想**；iOS 已全面重构为纯 UIKit 120Hz 零死区键盘，内置扩充版雾凇核心词典（6.3 万中文词条 + 6,000 英文混输词条 + 26 键一级简码）、同等 5 套拼音方案与 6 组模糊音、九宫格 T9、原生双层符号页与长按变体、展开全部候选网格（`⌄`）、上下文下一词联想以及 `rq`/`sj`/`xq` 离线快捷工具。
+- **中英混输与盲打错拼容错**：macOS、Windows 与 iOS 均已具备本地离线中英混输 + 细分模糊音/盲打容错 + 主机 AI（含三端统一 `preserve_colloquial` 口语保留）双层能力。
 - **开发工具自动切换英文直通**：macOS 与 Windows 均已实现（支持自定义开发工具列表、左 Shift 按应用记忆中英模式及光标旁 `中`/`En` 切换气泡）。
 - **按需 AI 转换 / 润色 / 翻译与停顿预计算**：主机服务（多协议 SSE）与 macOS、Windows、iOS 均已接入，支持长拼音停顿预计算与结果复用。
 - **候选浮窗与光标精准定位**：macOS 已实现横排下置候选窗；Windows 已实现无焦点显式置顶悬浮窗（`WS_EX_TOPMOST` + `SetWindowPos(HWND_TOPMOST)`），同时支持本地横排组字候选与 AI 候选鼠标/数字选词及还原。
 - **显性中/英文状态显示**：macOS 支持顶部菜单栏 `[中]` / `[En]` 模板徽标与光标切换气泡；Windows 支持托盘状态与切换时悬浮模式气泡。
-- **跨端个人词库同步与持续学习**：主机端、macOS、Windows 均已打通（`/v1/lexicon/*`、`/v1/learning/*`、`/v1/memory`、`/v1/feedback`、隐私门控及设置页查删管理）；iOS 待接入。
-- **延迟统计与诊断（TTFT / P50 / P90 / P99）**：主机端、Windows、macOS 均已实现直连/系统代理路由诊断与客户端三段耗时埋点。
+- **跨端个人词库同步与持续学习**：主机端、macOS、Windows 与 iOS 均已打通（`/v1/lexicon/*`、`/v1/learning/*`、`/v1/memory`、`/v1/feedback`、隐私门控及设置页/学习中心查删管理）。
+- **延迟统计与诊断（TTFT / P50 / P90 / P99）**：主机端、Windows、macOS 与 iOS 均已实现直连/系统代理路由诊断与客户端三段耗时埋点。
 - **自动更新机制**：主机热更新、Windows 退出时静默更新、macOS 分阶段更新与 iOS `UpdateClient` 均已就绪。
 - **CI 自动构建与发布**：已支持主机单元测试/热更、Windows EXE + TSF DLL（含 `rime/` 模板）、macOS 通用安装包（内置 `librime` 与雾凇词库）及 iOS 未签名 IPA，打 Tag 自动生成 `SHA256SUMS` 与 `update-manifest.json` 发布 GitHub Release。
 
@@ -151,7 +152,7 @@ TypeFlow/
 - **跨端词库、持续学习与交互诊断**：接入 `/v1/lexicon/*`、`/v1/learning/*`、`/v1/memory`、`/v1/feedback` 与隐私门控（`LearningSyncManager.cs`、`LocalPrivacyGate.cs`），提供偏好设置「词库与学习」管理页、开发工具自动英文与模式气泡、显式置顶无焦点悬浮候选窗（支持点击选词与还原）、停顿预计算复用、延迟诊断及退出时静默更新。
 
 ### 4.5 iOS 端（`ios/`）
-- 包含宿主 App（`TypeFlowApp`）与自定义键盘扩展（`TypeFlowKeyboard`）工程、App Group / 剪贴板配置同步、停顿预计算与 `UpdateClient.swift`。
+- 包含宿主 App（`TypeFlowApp`）与自定义键盘扩展（`TypeFlowKeyboard`）工程（对齐 `0.8.1`）、轻量级雾凇离线拼音引擎（26 键与九宫格 T9）、长按连删/左滑清词/长按空格滑移光标/按键气泡/双击 Shift 大写锁定、App Group 与自签剪贴板同步、停顿预计算与自动转换、`/v1/feedback` 上报、跨端个人词库与 7 分区「个人学习中心」、一键延迟诊断及软件更新检查 UI。
 
 ### 4.6 CI / CD（`ci/`）
 - [版本标签自动发布](../使用说明.md#tag-release)由 Windows 计划任务与 Mac LaunchAgent 协作执行。GCP Cloud Build 运行服务端和 Rime 测试，Windows 和 Mac 分别完成原生打包。
