@@ -16,7 +16,7 @@ enum AppEnvironment {
             let app = URL(fileURLWithPath: directory).appendingPathComponent("TypeFlow.app")
             guard let installed = version(app) else { continue }
             // An older user installation takes priority over a system-wide copy.
-            return MacUpdateFiles.newer("0.8.1", than: installed) ? nil : app
+            return MacUpdateFiles.newer("0.9.0", than: installed) ? nil : app
         }
         return nil
     }

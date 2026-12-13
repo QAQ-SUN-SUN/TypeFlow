@@ -4,6 +4,37 @@ using System.Text.RegularExpressions;
 
 namespace TypeFlow.Core;
 
+internal readonly record struct RimeSchemaOptions(
+    string PinyinScheme,
+    bool StrictPinyin,
+    bool FuzzyZhChSh,
+    bool FuzzyNasal,
+    bool FuzzyLN,
+    bool FuzzyFH,
+    bool FuzzyRL,
+    bool FuzzyIangUang)
+{
+    internal static RimeSchemaOptions Default => new(
+        PinyinSchemes.Quanpin,
+        false,
+        FuzzyZhChSh: true,
+        FuzzyNasal: true,
+        FuzzyLN: false,
+        FuzzyFH: false,
+        FuzzyRL: false,
+        FuzzyIangUang: false);
+
+    internal static RimeSchemaOptions FromConfig(TypeFlowConfig c) => new(
+        PinyinSchemes.Normalize(c.PinyinScheme),
+        c.StrictPinyin,
+        c.FuzzyZhChSh,
+        c.FuzzyNasal,
+        c.FuzzyLN,
+        c.FuzzyFH,
+        c.FuzzyRL,
+        c.FuzzyIangUang);
+}
+
 internal sealed class RimeEngine : IDisposable
 {
     internal static readonly RimeEngine Shared = new();
@@ -11,10 +42,13 @@ internal sealed class RimeEngine : IDisposable
     private readonly object gate = new();
     private readonly string[] roots;
     private readonly string templates, user;
-    private readonly Func<bool> strictPinyin;
-    internal RimeEngine(string[]? roots = null, string? user = null, string? templates = null, Func<bool>? strictPinyin = null)
+    private readonly Func<RimeSchemaOptions> schemaOptions;
+    internal RimeEngine(string[]? roots = null, string? user = null, string? templates = null,
+        Func<bool>? strictPinyin = null, Func<RimeSchemaOptions>? schemaOptions = null)
     {
-        this.strictPinyin = strictPinyin ?? (() => ConfigStore.Shared.Config.StrictPinyin);
+        if (schemaOptions != null) this.schemaOptions = schemaOptions;
+        else if (strictPinyin != null) this.schemaOptions = () => RimeSchemaOptions.Default with { StrictPinyin = strictPinyin() };
+        else this.schemaOptions = () => RimeSchemaOptions.FromConfig(ConfigStore.Shared.Config);
         var app = AppContext.BaseDirectory;
         this.roots = roots ?? [app, Path.Combine(app, "rime"), Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TypeFlow", "rime"),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "TypeFlow")];
@@ -74,15 +108,226 @@ internal sealed class RimeEngine : IDisposable
         functions.Add(slot, result);
         return result;
     }
-    internal static string PrepareSchema(string schema, bool strict, string patch)
+    internal static string PrepareSchema(string schema, bool strict, string patch) =>
+        PrepareSchema(schema, RimeSchemaOptions.Default with { StrictPinyin = strict }, patch);
+
+    internal static string PrepareSchema(string schema, RimeSchemaOptions options, string patch)
     {
-        int start = schema.IndexOf("    # 常见盲打", StringComparison.Ordinal);
+        string scheme = PinyinSchemes.Normalize(options.PinyinScheme);
         int end = schema.IndexOf("# 主翻译器", StringComparison.Ordinal);
+        if (end < 0) return schema;
+
+        if (scheme != PinyinSchemes.Quanpin)
+        {
+            int algebraStart = schema.IndexOf("  algebra:", StringComparison.Ordinal);
+            if (algebraStart < 0 || algebraStart > end) return schema;
+            string prefix = schema[..algebraStart];
+            if (scheme is PinyinSchemes.Mspy or PinyinSchemes.Sogou)
+            {
+                prefix = Regex.Replace(
+                    prefix,
+                    @"(?m)^(  alphabet:[ \t]*[^\r\n;\s]+)([ \t]*\r?)$",
+                    "$1;$2");
+            }
+            var rules = DoublePinyinAlgebra(scheme);
+            var block = "  algebra:\n" + string.Join("\n", rules.Select(r => "    - " + r)) + "\n\n";
+            return prefix + block + schema[end..];
+        }
+
+        int start = schema.IndexOf("    # 常见盲打", StringComparison.Ordinal);
         if (start < 0 || end < start) return schema;
-        if (strict) return schema.Remove(start, end - start);
-        var rules = patch.Split('\n').Select(x => x.TrimEnd('\r')).Where(x => Regex.IsMatch(x, @"^    - derive/[a-z]+\$?/[a-z]+/$"));
-        return schema.Insert(end, string.Join("\n", rules) + "\n");
+        if (options.StrictPinyin) return schema.Remove(start, end - start);
+
+        int fuzzyStart = schema.IndexOf("    # 常见前后鼻音", start, StringComparison.Ordinal);
+        if (fuzzyStart < 0 || fuzzyStart > end) fuzzyStart = end;
+
+        string head = schema[..fuzzyStart];
+        if (!options.FuzzyNasal)
+        {
+            head = Regex.Replace(head, @"(?m)^    - derive/ong\$/on/[ \t]*\r?\n?", "");
+        }
+
+        var extra = new List<string>();
+        if (options.FuzzyZhChSh)
+        {
+            extra.Add("    - derive/^([zcs])h/$1/");
+            extra.Add("    - derive/^([zcs])([^h])/$1h$2/");
+        }
+        if (options.FuzzyNasal)
+        {
+            extra.Add("    - derive/([ei])n$/$1ng/");
+            extra.Add("    - derive/([ei])ng$/$1n/");
+            extra.Add("    - derive/^an$/ang/");
+            extra.Add("    - derive/^ang$/an/");
+            extra.Add("    - derive/([^iu])an$/$1ang/");
+            extra.Add("    - derive/([^iu])ang$/$1an/");
+            if (!head.Contains("derive/ong$/on/", StringComparison.Ordinal))
+                extra.Add("    - derive/ong$/on/");
+        }
+        if (options.FuzzyLN)
+        {
+            extra.Add("    - derive/^l/n/");
+            extra.Add("    - derive/^n/l/");
+        }
+        if (options.FuzzyFH)
+        {
+            extra.Add("    - derive/^f/h/");
+            extra.Add("    - derive/^h/f/");
+        }
+        if (options.FuzzyRL)
+        {
+            extra.Add("    - derive/^r/l/");
+            extra.Add("    - derive/^l/r/");
+        }
+        if (options.FuzzyIangUang)
+        {
+            extra.Add("    - derive/([iu])an$/$1ang/");
+            extra.Add("    - derive/([iu])ang$/$1an/");
+        }
+
+        var patchRules = patch.Split('\n')
+            .Select(x => x.TrimEnd('\r'))
+            .Where(x => Regex.IsMatch(x, @"^    - derive/[a-z]+\$?/[a-z]+/$"));
+        extra.AddRange(patchRules);
+
+        string injected = extra.Count > 0 ? string.Join("\n", extra) + "\n\n" : "\n";
+        return head + injected + schema[end..];
     }
+
+    private static string[] DoublePinyinAlgebra(string scheme) => scheme switch
+    {
+        PinyinSchemes.Flypy =>
+        [
+            "erase/^xx$/",
+            "derive/^([jqxy])u$/$1v/",
+            "xform/^([aoe])(ng)?$/$1$1$2/",
+            "xform/iu$/Q/",
+            "xform/(.)ei$/$1W/",
+            "xform/uan$/R/",
+            "xform/[uv]e$/T/",
+            "xform/un$/Y/",
+            "xform/^sh/U/",
+            "xform/^ch/I/",
+            "xform/^zh/V/",
+            "xform/uo$/O/",
+            "xform/ie$/P/",
+            "xform/(.)i?ong$/$1S/",
+            "xform/ing$|uai$/K/",
+            "xform/(.)ai$/$1D/",
+            "xform/(.)en$/$1F/",
+            "xform/(.)eng$/$1G/",
+            "xform/[iu]ang$/L/",
+            "xform/(.)ang$/$1H/",
+            "xform/ian$/M/",
+            "xform/(.)an$/$1J/",
+            "xform/(.)ou$/$1Z/",
+            "xform/[iu]a$/X/",
+            "xform/iao$/N/",
+            "xform/(.)ao$/$1C/",
+            "xform/ui$/V/",
+            "xform/in$/B/",
+            "xlit/QWRTYUIOPSDFGHJKLZXCVBNM/qwrtyuiopsdfghjklzxcvbnm/"
+        ],
+        PinyinSchemes.Ziranma =>
+        [
+            "erase/^xx$/",
+            "derive/^([jqxy])u$/$1v/",
+            "xform/^([aoe])(ng)?$/$1$1$2/",
+            "xform/iu$/Q/",
+            "xform/[iu]a$/W/",
+            "xform/[uv]an$/R/",
+            "xform/[uv]e$/T/",
+            "xform/ing$|uai$/Y/",
+            "xform/^sh/U/",
+            "xform/^ch/I/",
+            "xform/^zh/V/",
+            "xform/uo$/O/",
+            "xform/[uv]n$/P/",
+            "xform/(.)i?ong$/$1S/",
+            "xform/[iu]ang$/D/",
+            "xform/(.)en$/$1F/",
+            "xform/(.)eng$/$1G/",
+            "xform/(.)ang$/$1H/",
+            "xform/ian$/M/",
+            "xform/(.)an$/$1J/",
+            "xform/iao$/C/",
+            "xform/(.)ao$/$1K/",
+            "xform/(.)ai$/$1L/",
+            "xform/(.)ei$/$1Z/",
+            "xform/ie$/X/",
+            "xform/ui$/V/",
+            "xform/(.)ou$/$1B/",
+            "xform/in$/N/",
+            "xlit/QWRTYUIOPSDFGHJKLZXCVBNM/qwrtyuiopsdfghjklzxcvbnm/"
+        ],
+        PinyinSchemes.Mspy =>
+        [
+            "erase/^xx$/",
+            "xform/^([aoe])(.*)$/O$1$2/",
+            "xform/iu$/Q/",
+            "xform/[iu]a$/W/",
+            "xform/er$|[uv]an$/R/",
+            "derive/^([nl])ve$/$1V/",
+            "xform/[uv]e$/T/",
+            "xform/v$|uai$/Y/",
+            "xform/^sh/U/",
+            "xform/^ch/I/",
+            "xform/^zh/V/",
+            "xform/uo$/O/",
+            "xform/[uv]n$/P/",
+            "xform/i?ong$/S/",
+            "xform/[iu]ang$/D/",
+            "xform/(.)en$/$1F/",
+            "xform/(.)eng$/$1G/",
+            "xform/(.)ang$/$1H/",
+            "xform/ian$/M/",
+            "xform/(.)an$/$1J/",
+            "xform/iao$/C/",
+            "xform/(.)ao$/$1K/",
+            "xform/(.)ai$/$1L/",
+            "xform/(.)ei$/$1Z/",
+            "xform/ie$/X/",
+            "xform/ui$/V/",
+            "xform/(.)ou$/$1B/",
+            "xform/in$/N/",
+            "xform/ing$/;/",
+            "xlit/QWRTYUIOPSDFGHJKLZXCVBNM/qwrtyuiopsdfghjklzxcvbnm/"
+        ],
+        PinyinSchemes.Sogou =>
+        [
+            "erase/^xx$/",
+            "xform/^([aoe])(.*)$/O$1$2/",
+            "xform/iu$/Q/",
+            "xform/[iu]a$/W/",
+            "xform/er$|[uv]an$/R/",
+            "xform/[uv]e$/T/",
+            "derive/^([nl])v$/$1V/",
+            "xform/v$|uai$/Y/",
+            "xform/^sh/U/",
+            "xform/^ch/I/",
+            "xform/^zh/V/",
+            "xform/uo$/O/",
+            "xform/[uv]n$/P/",
+            "xform/i?ong$/S/",
+            "xform/[iu]ang$/D/",
+            "xform/(.)en$/$1F/",
+            "xform/(.)eng$/$1G/",
+            "xform/(.)ang$/$1H/",
+            "xform/ian$/M/",
+            "xform/(.)an$/$1J/",
+            "xform/iao$/C/",
+            "xform/(.)ao$/$1K/",
+            "xform/(.)ai$/$1L/",
+            "xform/(.)ei$/$1Z/",
+            "xform/ie$/X/",
+            "xform/ui$/V/",
+            "xform/(.)ou$/$1B/",
+            "xform/in$/N/",
+            "xform/ing$/;/",
+            "xlit/QWRTYUIOPSDFGHJKLZXCVBNM/qwrtyuiopsdfghjklzxcvbnm/"
+        ],
+        _ => []
+    };
 
     internal static string? FindLibrary(IEnumerable<string> roots) =>
         roots.SelectMany(root => new[] { "rime.dll", "librime.dll" }.Select(name => Path.Combine(root, name))).FirstOrDefault(File.Exists);
@@ -122,7 +367,7 @@ internal sealed class RimeEngine : IDisposable
                 var dictionary = Path.Combine(user, "typeflow_user.dict.yaml");
                 usePersonal = File.Exists(dictionary) && HasUserEntries(File.ReadLines(dictionary));
                 var patch = Path.Combine(user, "typeflow_typo.custom.yaml");
-                var schema = PrepareSchema(File.ReadAllText(src), strictPinyin(), File.Exists(patch) ? File.ReadAllText(patch) : "");
+                var schema = PrepareSchema(File.ReadAllText(src), schemaOptions(), File.Exists(patch) ? File.ReadAllText(patch) : "");
                 // Synced dictionaries encode phrases with space-separated syllables.
                 schema = schema.Replace("table_translator@typeflow_user", "script_translator@typeflow_user");
                 // Detach both references so a previous host's compiled table cannot reappear.
@@ -137,6 +382,8 @@ internal sealed class RimeEngine : IDisposable
                 {
                     var compiled = Path.Combine(user, "build", name);
                     if (File.Exists(compiled)) File.Delete(compiled);
+                    var prism = Path.Combine(user, "build", "typeflow_pinyin.prism.bin");
+                    if (File.Exists(prism)) File.Delete(prism);
                     File.WriteAllText(dst, schema);
                 }
             }

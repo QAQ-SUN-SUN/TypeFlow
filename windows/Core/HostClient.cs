@@ -161,6 +161,7 @@ public sealed partial class HostClient
                 ["suppress_trailing_period"] = config.SuppressTrailingPeriod,
                 ["add_cjk_spacing"] = config.AddCjkSpacing,
                 ["enable_multi_candidates"] = config.EnableMultiCandidates,
+                ["preserve_colloquial"] = config.PreserveColloquial,
                 ["protected_terms"] = config.ProtectedTerms
             }
         };

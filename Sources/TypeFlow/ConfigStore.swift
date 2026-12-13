@@ -116,6 +116,70 @@ public enum HotkeyOption: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+public enum PinyinScheme: String, CaseIterable, Codable, Identifiable {
+    case quanpin
+    case flypy
+    case ziranma
+    case mspy
+    case sogou
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .quanpin: return "全拼"
+        case .flypy: return "小鹤双拼"
+        case .ziranma: return "自然码双拼"
+        case .mspy: return "微软双拼"
+        case .sogou: return "搜狗双拼"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .quanpin: return "全拼"
+        case .flypy: return "小鹤"
+        case .ziranma: return "自然码"
+        case .mspy: return "微软"
+        case .sogou: return "搜狗"
+        }
+    }
+}
+
+public struct FuzzyPinyinOptions: Equatable, Codable {
+    public var zhChSh: Bool
+    public var nasal: Bool
+    public var ln: Bool
+    public var fh: Bool
+    public var rl: Bool
+    public var iangUang: Bool
+
+    public static let `default` = FuzzyPinyinOptions(
+        zhChSh: true,
+        nasal: true,
+        ln: false,
+        fh: false,
+        rl: false,
+        iangUang: false
+    )
+
+    public init(
+        zhChSh: Bool = true,
+        nasal: Bool = true,
+        ln: Bool = false,
+        fh: Bool = false,
+        rl: Bool = false,
+        iangUang: Bool = false
+    ) {
+        self.zhChSh = zhChSh
+        self.nasal = nasal
+        self.ln = ln
+        self.fh = fh
+        self.rl = rl
+        self.iangUang = iangUang
+    }
+}
+
 public struct HostProfile: Codable, Identifiable, Equatable {
     public let id: String
     public let name: String
@@ -141,6 +205,14 @@ public struct TypeFlowConfig: Codable, Equatable {
 
     // Stage 2: Local Rime engine + App-Aware Auto-ASCII + Host Sync
     public var enableLocalRime: Bool
+    public var pinyinScheme: PinyinScheme = .quanpin
+    public var fuzzyZhChSh = true
+    public var fuzzyNasal = true
+    public var fuzzyLN = false
+    public var fuzzyFH = false
+    public var fuzzyRL = false
+    public var fuzzyIangUang = false
+    public var enableEmojiSuggestions = true
     public var enableProgrammerPunctuation: Bool
     public var enableShiftSpaceFullShape: Bool
     public var enableAutoAsciiForDevApps: Bool
@@ -168,6 +240,17 @@ public struct TypeFlowConfig: Codable, Equatable {
 
     public var activeProfile: ModelProfile {
         profiles.first(where: { $0.id == activeProfileID }) ?? profiles.first ?? ModelProfile.defaults[0]
+    }
+
+    public var fuzzyPinyinOptions: FuzzyPinyinOptions {
+        FuzzyPinyinOptions(
+            zhChSh: fuzzyZhChSh,
+            nasal: fuzzyNasal,
+            ln: fuzzyLN,
+            fh: fuzzyFH,
+            rl: fuzzyRL,
+            iangUang: fuzzyIangUang
+        )
     }
 
     public static var defaultAsciiAppBundleIDs: [String] {
@@ -297,6 +380,14 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.candidateAutoHideSeconds = try c.decodeIfPresent(Double.self, forKey: .candidateAutoHideSeconds) ?? def.candidateAutoHideSeconds
         self.protectedTerms = try c.decodeIfPresent([String].self, forKey: .protectedTerms) ?? def.protectedTerms
         self.enableLocalRime = try c.decodeIfPresent(Bool.self, forKey: .enableLocalRime) ?? def.enableLocalRime
+        self.pinyinScheme = try c.decodeIfPresent(PinyinScheme.self, forKey: .pinyinScheme) ?? .quanpin
+        self.fuzzyZhChSh = try c.decodeIfPresent(Bool.self, forKey: .fuzzyZhChSh) ?? true
+        self.fuzzyNasal = try c.decodeIfPresent(Bool.self, forKey: .fuzzyNasal) ?? true
+        self.fuzzyLN = try c.decodeIfPresent(Bool.self, forKey: .fuzzyLN) ?? false
+        self.fuzzyFH = try c.decodeIfPresent(Bool.self, forKey: .fuzzyFH) ?? false
+        self.fuzzyRL = try c.decodeIfPresent(Bool.self, forKey: .fuzzyRL) ?? false
+        self.fuzzyIangUang = try c.decodeIfPresent(Bool.self, forKey: .fuzzyIangUang) ?? false
+        self.enableEmojiSuggestions = try c.decodeIfPresent(Bool.self, forKey: .enableEmojiSuggestions) ?? true
         self.enableProgrammerPunctuation = try c.decodeIfPresent(Bool.self, forKey: .enableProgrammerPunctuation) ?? def.enableProgrammerPunctuation
         self.enableShiftSpaceFullShape = try c.decodeIfPresent(Bool.self, forKey: .enableShiftSpaceFullShape) ?? def.enableShiftSpaceFullShape
         self.enableAutoAsciiForDevApps = try c.decodeIfPresent(Bool.self, forKey: .enableAutoAsciiForDevApps) ?? def.enableAutoAsciiForDevApps

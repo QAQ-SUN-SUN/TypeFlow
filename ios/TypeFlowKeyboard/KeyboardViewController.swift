@@ -1,120 +1,1189 @@
-import SwiftUI
+import AudioToolbox
 import UIKit
 
+enum KeySoundKind {
+    case letter
+    case delete
+    case modifier
+}
+
+private final class AudibleInputView: UIInputView, UIInputViewAudioFeedback {
+    var enableInputClicksWhenVisible: Bool { true }
+}
+
+/// 100% UIKit high-frequency keyboard extension controller (no SwiftUI hosting overhead).
+/// Runs pinyin lookup on a dedicated serial background queue and caches document context
+/// so rapid two-thumb typing never blocks the main thread on XPC or view diffing.
 final class KeyboardViewController: UIInputViewController {
-    private let viewModel = KeyboardViewModel()
+    private let rootView = KeyboardRootView()
+    private var heightConstraint: NSLayoutConstraint?
+
+    // Dedicated background queues for zero-hitch local pinyin lookup and audio clicks
+    private let pinyinQueue = DispatchQueue(label: "com.typeflow.ios.pinyin", qos: .userInteractive)
+    private let audioQueue = DispatchQueue(label: "com.typeflow.ios.audio", qos: .userInteractive)
+    private var queryGeneration: UInt64 = 0
+    private var predictionGeneration: UInt64 = 0
+    private var nextWordPredictions: [String] = []
+
+    // Pre-warmed haptic engines (never re-instantiated per keystroke)
+    private let lightFeedback = UIImpactFeedbackGenerator(style: .light)
+    private let mediumFeedback = UIImpactFeedbackGenerator(style: .medium)
+
+    // Keyboard state
+    private var barState: KeyboardBarState = .idle
+    private var previewEnabled = false
+    private var isShifted = false
+    private var isCapsLocked = false
+    private var keyboardPage: KeyboardPage = .letters
+    private var isChineseMode = true
+    private var layoutMode: KeyboardLayoutMode = .qwerty26
+    private var composingRaw = ""
+    private var lastResolvedComposingRaw = ""
+    private var lastResolvedT9Syllable: String?
+    private var inlineDocumentPinyin = ""
+    private var cachedPrevCJKContext = ""
+    private var lastDirectInsertedChar: Character?
+    private var t9Syllables: [String] = []
+    private var selectedT9Syllable: String?
+    private var lastShiftTapTime: TimeInterval = 0
+
+    // AI & Feedback tracking
+    private var originalText = ""
+    private var currentInsertedLength = 0
+    private var activeTask: Task<Void, Never>?
     private var previewDocument: UUID?
     private var preview: (text: String, config: TypeFlowConfig, task: Task<HostStreamResult, Error>)?
-    private var hostingController: UIHostingController<KeyboardView>?
+    private var autoPauseTask: Task<Void, Never>?
+    private var activeAIResult: HostStreamResult?
+    private var activeAISelectedIndex = 0
+    private var feedbackSentForCurrentAI = false
 
-    private var privateField: Bool {
+    private var returnKeyTitle = "换行"
+    private var returnKeyProminent = false
+    private var cachedIsPrivateField = false
+
+    private var privateField: Bool { cachedIsPrivateField }
+
+    private func refreshPrivateFieldCache() {
         let trait = textDocumentProxy.textContentType
-        return textDocumentProxy.isSecureTextEntry == true || trait == .password || trait == .newPassword ||
-            trait == .oneTimeCode || trait == .creditCardNumber
+        cachedIsPrivateField = textDocumentProxy.isSecureTextEntry == true
+            || trait == .password
+            || trait == .newPassword
+            || trait == .oneTimeCode
+            || trait == .creditCardNumber
+    }
+
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
+        [.left, .right, .bottom]
+    }
+
+    override func loadView() {
+        let audible = AudibleInputView(frame: .zero, inputViewStyle: .keyboard)
+        audible.allowsSelfSizing = true
+        audible.isMultipleTouchEnabled = true
+        audible.backgroundColor = .clear
+        self.inputView = audible
     }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        viewModel.controller = self
+        view.backgroundColor = .clear
 
-        let host = UIHostingController(rootView: KeyboardView(vm: viewModel))
-        host.view.translatesAutoresizingMaskIntoConstraints = false
-        host.view.backgroundColor = .clear
+        // Warm up lightweight offline pinyin engine in background
+        pinyinQueue.async {
+            LocalPinyinEngine.shared.ensureLoaded()
+        }
 
-        addChild(host)
-        view.addSubview(host.view)
+        rootView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(rootView)
         NSLayoutConstraint.activate([
-            host.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            host.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            host.view.topAnchor.constraint(equalTo: view.topAnchor),
-            host.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            rootView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            rootView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            rootView.topAnchor.constraint(equalTo: view.topAnchor),
+            rootView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
-        host.didMove(toParent: self)
-        self.hostingController = host
+
+        let hc = view.heightAnchor.constraint(equalToConstant: 276)
+        hc.priority = UILayoutPriority(999)
+        hc.isActive = true
+        self.heightConstraint = hc
+
+        wireRootViewCallbacks()
+        syncConfigFromStore()
+        refreshPrivateFieldCache()
+        updateReturnKeyMetadata()
+        render()
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        viewModel.refreshConfig()
+        syncConfigFromStore()
+        refreshPrivateFieldCache()
+        LocalLearningStore.shared.reloadIfChanged()
+        if ConfigStore.shared.config.enableHaptics {
+            lightFeedback.prepare()
+            mediumFeedback.prepare()
+        }
+        updateReturnKeyMetadata()
+        if ConfigStore.shared.config.enablePausePreview && hasFullAccess && !privateField && !previewEnabled {
+            previewDocument = textDocumentProxy.documentIdentifier
+            previewEnabled = true
+        }
+        if hasFullAccess && ConfigStore.shared.config.enableAutoLexiconSync {
+            let cfg = ConfigStore.shared.config
+            Task { @MainActor in
+                await LearningSyncManager.shared.syncNow(config: cfg, silent: true)
+            }
+        }
+        render()
+        syncInlineDocumentCandidatesIfNeeded()
+        if composingRaw.isEmpty && inlineDocumentPinyin.isEmpty {
+            scheduleNextWordPredictions()
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // Mitigate iOS UISystemGateGestureRecognizer eating rapid taps near left/right/bottom edges
+        disableWindowSystemGestureTouchDelay()
+    }
+
+    private func disableWindowSystemGestureTouchDelay() {
+        guard let recognizers = view.window?.gestureRecognizers else { return }
+        for recognizer in recognizers {
+            recognizer.delaysTouchesBegan = false
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        finalizeActiveAIFeedbackIfNeeded()
         stopPreview()
-        viewModel.cancel()
+        autoPauseTask?.cancel()
+        autoPauseTask = nil
+        cancelActiveAI()
+        if !composingRaw.isEmpty {
+            commitRawComposing()
+        }
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
-        if let previewDocument, previewDocument != textDocumentProxy.documentIdentifier { stopPreview() }
+        refreshPrivateFieldCache()
+        updateReturnKeyMetadata()
+        if let previewDocument, previewDocument != textDocumentProxy.documentIdentifier {
+            stopPreview()
+        }
+        // Only inspect document text when not actively composing on the soft keyboard
+        if composingRaw.isEmpty {
+            syncInlineDocumentCandidatesIfNeeded()
+            if inlineDocumentPinyin.isEmpty {
+                scheduleNextWordPredictions()
+            }
+        }
     }
+
+    // MARK: - Wiring
+
+    private func wireRootViewCallbacks() {
+        rootView.onLetterDownFeedback = { [weak self] in
+            self?.playKeySound(.letter)
+            self?.hapticLight()
+        }
+        rootView.onCommitLetter = { [weak self] key in
+            self?.handleLetterInput(key)
+        }
+        rootView.onCommitSymbol = { [weak self] sym, needsFeedback in
+            if needsFeedback {
+                self?.playKeySound(.letter)
+                self?.hapticLight()
+            }
+            self?.insertDirectText(sym)
+        }
+        rootView.onT9Digit = { [weak self] digit in
+            self?.playKeySound(.letter)
+            self?.hapticLight()
+            self?.handleT9DigitInput(digit)
+        }
+        rootView.onSelectT9Syllable = { [weak self] syl in
+            self?.playKeySound(.letter)
+            self?.hapticLight()
+            self?.selectT9Syllable(syl)
+        }
+        rootView.onShiftOrPunctToggle = { [weak self] in
+            guard let self else { return }
+            switch self.keyboardPage {
+            case .letters:
+                self.tapShift()
+            case .numbers:
+                self.playKeySound(.modifier)
+                self.hapticLight()
+                self.keyboardPage = .symbols
+                self.render()
+            case .symbols:
+                self.playKeySound(.modifier)
+                self.hapticLight()
+                self.keyboardPage = .numbers
+                self.render()
+            }
+        }
+        rootView.onDeleteOne = { [weak self] in
+            self?.playKeySound(.delete)
+            self?.hapticLight()
+            self?.handleDeleteBackward()
+        }
+        rootView.onDeleteWordSwipe = { [weak self] in
+            self?.playKeySound(.delete)
+            self?.hapticMedium()
+            self?.handleDeleteWordSwipe()
+        }
+        rootView.onClearOrPeriod = { [weak self] in
+            guard let self else { return }
+            if !self.composingRaw.isEmpty {
+                self.playKeySound(.delete)
+                self.hapticLight()
+                self.clearComposing()
+            } else {
+                self.playKeySound(.letter)
+                self.hapticLight()
+                self.insertDirectText(self.useChinesePunctuation ? "。" : ".")
+            }
+        }
+        rootView.onToggleSymbols = { [weak self] in
+            guard let self else { return }
+            self.playKeySound(.modifier)
+            self.hapticLight()
+            self.keyboardPage = (self.keyboardPage == .letters) ? .numbers : .letters
+            self.render()
+        }
+        rootView.onToggleChineseEnglish = { [weak self] in
+            self?.toggleChineseEnglish()
+        }
+        rootView.onNextKeyboard = { [weak self] in
+            self?.playKeySound(.modifier)
+            self?.advanceToNextInputMode()
+        }
+        rootView.onSpaceTap = { [weak self] in
+            self?.playKeySound(.modifier)
+            self?.hapticLight()
+            self?.handleSpaceKey()
+        }
+        rootView.onSpaceMoveCursor = { [weak self] delta in
+            self?.moveCursor(by: delta)
+        }
+        rootView.onSpaceStartTrackpad = { [weak self] in
+            self?.hapticMedium()
+        }
+        rootView.onReturnTap = { [weak self] in
+            self?.playKeySound(.modifier)
+            self?.hapticLight()
+            self?.handleReturnKey()
+        }
+        rootView.onTriggerAction = { [weak self] action in
+            self?.playKeySound(.modifier)
+            self?.hapticMedium()
+            self?.triggerTransform(action: action)
+        }
+        rootView.onTogglePreview = { [weak self] in
+            self?.playKeySound(.modifier)
+            self?.togglePreview()
+        }
+        rootView.onToggleLayout = { [weak self] in
+            self?.toggleLayoutMode()
+        }
+        rootView.onCycleScheme = { [weak self] in
+            self?.cyclePinyinScheme()
+        }
+        rootView.onCycleModel = { [weak self] in
+            self?.cycleModel()
+        }
+        rootView.onImportConfig = { [weak self] in
+            self?.importConfigFromPasteboard()
+        }
+        rootView.onSelectPrediction = { [weak self] word in
+            self?.commitNextWordPrediction(word)
+        }
+        rootView.onSelectLocalCandidate = { [weak self] idx in
+            self?.playKeySound(.letter)
+            self?.hapticLight()
+            self?.commitLocalCandidate(at: idx)
+        }
+        rootView.onSelectAICandidate = { [weak self] idx in
+            self?.playKeySound(.letter)
+            self?.hapticLight()
+            self?.switchCandidate(to: idx)
+        }
+        rootView.onClearComposing = { [weak self] in
+            self?.playKeySound(.delete)
+            self?.clearComposing()
+        }
+        rootView.onRevertAI = { [weak self] in
+            self?.playKeySound(.modifier)
+            self?.hapticLight()
+            self?.revertActiveReplacement()
+        }
+        rootView.onCancelAI = { [weak self] in
+            self?.cancelActiveAI()
+        }
+        rootView.onDismissError = { [weak self] in
+            self?.barState = .idle
+            self?.render()
+        }
+    }
+
+    // MARK: - Audio, Haptics & Config
+
+    private var useChinesePunctuation: Bool {
+        isChineseMode && !ConfigStore.shared.config.enableProgrammerPunctuation
+    }
+
+    func playKeySound(_ kind: KeySoundKind) {
+        guard ConfigStore.shared.config.enableKeyClicks else { return }
+        let soundID: SystemSoundID
+        switch kind {
+        case .letter: soundID = 1123
+        case .delete: soundID = 1155
+        case .modifier: soundID = 1156
+        }
+        audioQueue.async {
+            AudioServicesPlaySystemSound(soundID)
+        }
+    }
+
+    private func hapticLight() {
+        guard ConfigStore.shared.config.enableHaptics else { return }
+        lightFeedback.impactOccurred()
+        lightFeedback.prepare()
+    }
+
+    private func hapticMedium() {
+        guard ConfigStore.shared.config.enableHaptics else { return }
+        mediumFeedback.impactOccurred()
+        mediumFeedback.prepare()
+    }
+
+    private func syncConfigFromStore() {
+        ConfigStore.shared.reload()
+        let cfg = ConfigStore.shared.config
+        layoutMode = cfg.keyboardLayout
+        if !cfg.enableLocalPinyin {
+            isChineseMode = false
+        }
+    }
+
+    private func updateReturnKeyMetadata() {
+        switch textDocumentProxy.returnKeyType ?? .default {
+        case .search: returnKeyTitle = "搜索"; returnKeyProminent = true
+        case .send: returnKeyTitle = "发送"; returnKeyProminent = true
+        case .go: returnKeyTitle = "前往"; returnKeyProminent = true
+        case .done: returnKeyTitle = "完成"; returnKeyProminent = true
+        case .join: returnKeyTitle = "加入"; returnKeyProminent = true
+        case .next: returnKeyTitle = "下一项"; returnKeyProminent = true
+        case .route: returnKeyTitle = "路线"; returnKeyProminent = true
+        case .continue: returnKeyTitle = "继续"; returnKeyProminent = true
+        default: returnKeyTitle = "换行"; returnKeyProminent = false
+        }
+    }
+
+    private func render() {
+        let cfg = ConfigStore.shared.config
+        rootView.applyState(
+            barState: barState,
+            keyboardPage: keyboardPage,
+            isShifted: isShifted,
+            isCapsLocked: isCapsLocked,
+            isChineseMode: isChineseMode,
+            useChinesePunct: useChinesePunctuation,
+            layoutMode: layoutMode,
+            pinyinScheme: cfg.pinyinScheme,
+            previewEnabled: previewEnabled,
+            activeModelName: cfg.activeProfileDisplayName,
+            isUsingAppGroup: ConfigStore.shared.isUsingAppGroup,
+            hasActiveComposing: !composingRaw.isEmpty || !inlineDocumentPinyin.isEmpty,
+            needsGlobeKey: needsInputModeSwitchKey,
+            returnKeyTitle: returnKeyTitle,
+            returnKeyProminent: returnKeyProminent,
+            t9Syllables: t9Syllables,
+            selectedT9Syllable: selectedT9Syllable,
+            nextWordPredictions: nextWordPredictions
+        )
+    }
+
+    private func tapShift() {
+        playKeySound(.modifier)
+        hapticLight()
+        let now = ProcessInfo.processInfo.systemUptime
+        if isCapsLocked {
+            isCapsLocked = false
+            isShifted = false
+        } else if isShifted && (now - lastShiftTapTime) < 0.35 {
+            isCapsLocked = true
+            isShifted = true
+        } else {
+            isShifted.toggle()
+        }
+        lastShiftTapTime = now
+        render()
+    }
+
+    private func toggleChineseEnglish() {
+        playKeySound(.modifier)
+        hapticLight()
+        if !composingRaw.isEmpty { commitRawComposing() }
+        isChineseMode.toggle()
+        isShifted = false
+        isCapsLocked = false
+        if !isChineseMode {
+            nextWordPredictions = []
+        }
+        render()
+        if isChineseMode {
+            scheduleNextWordPredictions()
+        }
+    }
+
+    private func toggleLayoutMode() {
+        playKeySound(.modifier)
+        hapticLight()
+        if !composingRaw.isEmpty { clearComposing() }
+        layoutMode = layoutMode == .qwerty26 ? .t9 : .qwerty26
+        ConfigStore.shared.config.keyboardLayout = layoutMode
+        keyboardPage = .letters
+        render()
+    }
+
+    private func cyclePinyinScheme() {
+        playKeySound(.modifier)
+        hapticLight()
+        if !composingRaw.isEmpty { clearComposing() }
+        let all = PinyinScheme.allCases
+        let current = ConfigStore.shared.config.pinyinScheme
+        let nextIndex = ((all.firstIndex(of: current) ?? -1) + 1) % all.count
+        let nextScheme = all[nextIndex]
+        ConfigStore.shared.config.pinyinScheme = nextScheme
+        if nextScheme != .quanpin && layoutMode == .t9 {
+            layoutMode = .qwerty26
+            ConfigStore.shared.config.keyboardLayout = .qwerty26
+            keyboardPage = .letters
+        }
+        render()
+    }
+
+    private func cycleModel() {
+        playKeySound(.modifier)
+        hapticLight()
+        let profiles = ConfigStore.shared.config.cachedProfiles
+        guard !profiles.isEmpty else {
+            barState = .error(message: "请先在 TypeFlow 主 App 拉取主机模型")
+            render()
+            return
+        }
+        let currentID = ConfigStore.shared.config.selectedProfileID
+        let nextID: String
+        if currentID.isEmpty {
+            nextID = profiles[0].id
+        } else if let idx = profiles.firstIndex(where: { $0.id == currentID }) {
+            nextID = idx + 1 < profiles.count ? profiles[idx + 1].id : ""
+        } else {
+            nextID = ""
+        }
+        ConfigStore.shared.config.selectedProfileID = nextID
+        render()
+    }
+
+    private func importConfigFromPasteboard() {
+        playKeySound(.modifier)
+        guard let str = UIPasteboard.general.string, !str.isEmpty else {
+            barState = .error(message: "剪贴板为空，请先在主 App 复制配置 JSON")
+            render()
+            return
+        }
+        if ConfigStore.shared.importJSON(str) {
+            syncConfigFromStore()
+            barState = .error(message: "已导入主机配置（\(ConfigStore.shared.config.activeProfileDisplayName)）")
+            render()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                guard let self else { return }
+                if case .error(let msg) = self.barState, msg.hasPrefix("已导入") {
+                    self.barState = .idle
+                    self.render()
+                }
+            }
+        } else {
+            barState = .error(message: "剪贴板不是有效的 TypeFlow 配置 JSON")
+            render()
+        }
+    }
+
+    // MARK: - High-Speed Asynchronous Local Composing
+
+    private func handleLetterInput(_ ch: String) {
+        finalizeActiveAIFeedbackIfNeeded()
+        inlineDocumentPinyin = ""
+        if case .ready = barState { barState = .idle }
+
+        let config = ConfigStore.shared.config
+        let shouldCompose = isChineseMode && config.enableLocalPinyin && !privateField && !isCapsLocked && !isShifted
+        if shouldCompose, ch.count == 1, let scalar = ch.lowercased().unicodeScalars.first, (97...122).contains(scalar.value) {
+            // Only perform ONE XPC context read when starting a new composing word!
+            if composingRaw.isEmpty {
+                cachedPrevCJKContext = trailingCJKContext(maxChars: 6)
+            }
+            composingRaw.append(ch.lowercased())
+            selectedT9Syllable = nil
+            // Immediate 0.01ms visual echo of typed pinyin while candidates compute async
+            rootView.updateComposingDisplayImmediately(composingRaw)
+            scheduleAsyncLocalQuery()
+            scheduleBackgroundAIHelpers()
+        } else {
+            if !composingRaw.isEmpty {
+                commitBestOrRawBeforePunctuation()
+            }
+            textDocumentProxy.insertText(ch)
+            if isShifted && !isCapsLocked && keyboardPage == .letters {
+                isShifted = false
+                render()
+            }
+            didEditText()
+        }
+    }
+
+    private func handleT9DigitInput(_ digit: String) {
+        finalizeActiveAIFeedbackIfNeeded()
+        inlineDocumentPinyin = ""
+        if case .ready = barState { barState = .idle }
+        let config = ConfigStore.shared.config
+        if isChineseMode && config.enableLocalPinyin && !privateField {
+            if composingRaw.isEmpty {
+                cachedPrevCJKContext = trailingCJKContext(maxChars: 6)
+            }
+            composingRaw.append(digit)
+            selectedT9Syllable = nil
+            rootView.updateComposingDisplayImmediately(composingRaw)
+            scheduleAsyncLocalQuery()
+            scheduleBackgroundAIHelpers()
+        } else {
+            textDocumentProxy.insertText(digit)
+            didEditText()
+        }
+    }
+
+    private func selectT9Syllable(_ syllable: String) {
+        selectedT9Syllable = (selectedT9Syllable == syllable) ? nil : syllable
+        scheduleAsyncLocalQuery()
+    }
+
+    private func scheduleAsyncLocalQuery() {
+        let raw = composingRaw
+        guard !raw.isEmpty else {
+            queryGeneration &+= 1
+            t9Syllables = []
+            selectedT9Syllable = nil
+            if case .localComposing = barState { barState = .idle }
+            render()
+            return
+        }
+
+        queryGeneration &+= 1
+        let gen = queryGeneration
+        let isT9 = layoutMode == .t9 && raw.allSatisfy { $0 >= "2" && $0 <= "9" }
+        let pinnedSyl = selectedT9Syllable
+        let prev = cachedPrevCJKContext
+        let cfg = ConfigStore.shared.config
+        let scheme = cfg.pinyinScheme
+        let fuzzyOptions = cfg.fuzzyPinyinOptions
+
+        pinyinQueue.async { [weak self] in
+            let result: PinyinQueryResult
+            if isT9 {
+                result = LocalPinyinEngine.shared.queryT9(digits: raw, selectedSyllable: pinnedSyl, prevText: prev)
+            } else {
+                result = LocalPinyinEngine.shared.query(rawInput: raw, prevText: prev, scheme: scheme, fuzzyOptions: fuzzyOptions)
+            }
+            DispatchQueue.main.async {
+                guard let self, self.queryGeneration == gen, self.composingRaw == raw else { return }
+                self.t9Syllables = result.t9Syllables
+                self.lastResolvedComposingRaw = raw
+                self.lastResolvedT9Syllable = pinnedSyl
+                self.barState = .localComposing(display: result.segmentedDisplay, candidates: result.candidates)
+                self.render()
+            }
+        }
+    }
+
+    private func commitLocalCandidate(at index: Int) {
+        guard case .localComposing(_, let candidates) = barState,
+              candidates.indices.contains(index) else { return }
+
+        let chosen = candidates[index]
+        let top1 = candidates.first?.text ?? ""
+
+        // Case A: Hardware keyboard inline pinyin
+        if composingRaw.isEmpty && !inlineDocumentPinyin.isEmpty {
+            let inline = inlineDocumentPinyin
+            let consume = min(inline.count, max(1, chosen.consumedCount))
+            let consumedCode = String(inline.prefix(consume))
+            let remaining = String(inline.dropFirst(consume))
+            let prevText = trailingCJKBefore(asciiTailLength: inline.count, maxChars: 6)
+
+            replaceInDocument(deleteCount: inline.count, newText: chosen.text + remaining)
+            if !privateField {
+                let cfg = ConfigStore.shared.config
+                Task { @MainActor in
+                    LearningSyncManager.shared.recordCommit(code: consumedCode, text: chosen.text, rank: index + 1, top1: top1, prevText: prevText, config: cfg)
+                }
+            }
+            if remaining.isEmpty {
+                inlineDocumentPinyin = ""
+                cachedPrevCJKContext = String((prevText + chosen.text).suffix(6))
+                barState = .idle
+                render()
+                scheduleNextWordPredictions(context: cachedPrevCJKContext)
+            } else {
+                inlineDocumentPinyin = remaining
+                cachedPrevCJKContext = String(chosen.text.suffix(6))
+                queryGeneration &+= 1
+                let gen = queryGeneration
+                let prev = cachedPrevCJKContext
+                let cfg = ConfigStore.shared.config
+                let scheme = cfg.pinyinScheme
+                let fuzzyOptions = cfg.fuzzyPinyinOptions
+                pinyinQueue.async { [weak self] in
+                    let nextRes = LocalPinyinEngine.shared.query(rawInput: remaining, prevText: prev, scheme: scheme, fuzzyOptions: fuzzyOptions)
+                    DispatchQueue.main.async {
+                        guard let self, self.queryGeneration == gen else { return }
+                        self.barState = nextRes.candidates.isEmpty ? .idle : .localComposing(display: nextRes.segmentedDisplay, candidates: nextRes.candidates)
+                        self.render()
+                    }
+                }
+            }
+            return
+        }
+
+        // Case B: Soft keyboard composing buffer
+        let prevText = cachedPrevCJKContext
+        let raw = composingRaw
+        let consume = min(raw.count, max(1, chosen.consumedCount))
+        let consumedCode = String(raw.prefix(consume))
+        let remaining = String(raw.dropFirst(consume))
+
+        textDocumentProxy.insertText(chosen.text)
+        // Update cached context in memory without doing an XPC roundtrip!
+        cachedPrevCJKContext = String((prevText + chosen.text).suffix(6))
+
+        let learningCode: String? = {
+            if consumedCode.allSatisfy({ $0 >= "a" && $0 <= "z" }) { return consumedCode }
+            if let syl = selectedT9Syllable, syl.count == consume { return syl }
+            return nil
+        }()
+        if !privateField, let code = learningCode {
+            let cfg = ConfigStore.shared.config
+            Task { @MainActor in
+                LearningSyncManager.shared.recordCommit(code: code, text: chosen.text, rank: index + 1, top1: top1, prevText: prevText, config: cfg)
+            }
+        }
+
+        composingRaw = remaining
+        lastResolvedComposingRaw = ""
+        lastResolvedT9Syllable = nil
+        selectedT9Syllable = nil
+        if remaining.isEmpty {
+            queryGeneration &+= 1
+            t9Syllables = []
+            barState = .idle
+            autoPauseTask?.cancel()
+            preview?.task.cancel()
+            preview = nil
+            render()
+            scheduleNextWordPredictions(context: cachedPrevCJKContext)
+        } else {
+            rootView.updateComposingDisplayImmediately(remaining)
+            scheduleAsyncLocalQuery()
+            scheduleBackgroundAIHelpers()
+        }
+    }
+
+    private func commitRawComposing() {
+        let raw = composingRaw
+        guard !raw.isEmpty else { return }
+        let textToInsert = (layoutMode == .t9 && raw.allSatisfy { $0 >= "2" && $0 <= "9" })
+            ? (selectedT9Syllable ?? raw)
+            : raw
+        clearComposing()
+        textDocumentProxy.insertText(textToInsert)
+        didEditText()
+    }
+
+    private func ensureComposingCandidatesUpToDate() {
+        guard !composingRaw.isEmpty else { return }
+        if lastResolvedComposingRaw == composingRaw && lastResolvedT9Syllable == selectedT9Syllable,
+           case .localComposing = barState {
+            return
+        }
+        let raw = composingRaw
+        let isT9 = layoutMode == .t9 && raw.allSatisfy { $0 >= "2" && $0 <= "9" }
+        let cfg = ConfigStore.shared.config
+        let result: PinyinQueryResult
+        if isT9 {
+            result = LocalPinyinEngine.shared.queryT9(digits: raw, selectedSyllable: selectedT9Syllable, prevText: cachedPrevCJKContext)
+        } else {
+            result = LocalPinyinEngine.shared.query(rawInput: raw, prevText: cachedPrevCJKContext, scheme: cfg.pinyinScheme, fuzzyOptions: cfg.fuzzyPinyinOptions)
+        }
+        queryGeneration &+= 1
+        t9Syllables = result.t9Syllables
+        lastResolvedComposingRaw = raw
+        lastResolvedT9Syllable = selectedT9Syllable
+        barState = .localComposing(display: result.segmentedDisplay, candidates: result.candidates)
+    }
+
+    private func commitBestOrRawBeforePunctuation() {
+        guard !composingRaw.isEmpty else { return }
+        ensureComposingCandidatesUpToDate()
+        if case .localComposing(_, let cands) = barState, !cands.isEmpty {
+            commitLocalCandidate(at: 0)
+            if !composingRaw.isEmpty { commitRawComposing() }
+        } else {
+            commitRawComposing()
+        }
+    }
+
+    private func clearComposing() {
+        queryGeneration &+= 1
+        composingRaw = ""
+        lastResolvedComposingRaw = ""
+        lastResolvedT9Syllable = nil
+        inlineDocumentPinyin = ""
+        t9Syllables = []
+        selectedT9Syllable = nil
+        if case .localComposing = barState { barState = .idle }
+        autoPauseTask?.cancel()
+        preview?.task.cancel()
+        preview = nil
+        render()
+    }
+
+    private func handleSpaceKey() {
+        finalizeActiveAIFeedbackIfNeeded()
+        if !composingRaw.isEmpty || !inlineDocumentPinyin.isEmpty {
+            if !composingRaw.isEmpty {
+                ensureComposingCandidatesUpToDate()
+            }
+            if case .localComposing(_, let cands) = barState, !cands.isEmpty {
+                commitLocalCandidate(at: 0)
+            } else if !composingRaw.isEmpty {
+                commitRawComposing()
+            } else {
+                clearInlineDocumentCandidates()
+                textDocumentProxy.insertText(" ")
+            }
+            return
+        }
+        if case .ready = barState { barState = .idle; render() }
+        if !nextWordPredictions.isEmpty { nextWordPredictions = []; render() }
+        textDocumentProxy.insertText(" ")
+        // Native iOS behavior: Space on 123 / #+= auto-returns to letters
+        if keyboardPage != .letters {
+            keyboardPage = .letters
+            render()
+        }
+        didEditText()
+    }
+
+    private func handleReturnKey() {
+        finalizeActiveAIFeedbackIfNeeded()
+        if !composingRaw.isEmpty {
+            commitRawComposing()
+            return
+        }
+        clearInlineDocumentCandidates()
+        if case .ready = barState { barState = .idle; render() }
+        if !nextWordPredictions.isEmpty { nextWordPredictions = []; render() }
+        textDocumentProxy.insertText("\n")
+        if keyboardPage != .letters {
+            keyboardPage = .letters
+            render()
+        }
+        didEditText()
+    }
+
+    private func handleDeleteBackward() {
+        finalizeActiveAIFeedbackIfNeeded()
+        if !composingRaw.isEmpty {
+            composingRaw.removeLast()
+            selectedT9Syllable = nil
+            if composingRaw.isEmpty {
+                clearComposing()
+            } else {
+                rootView.updateComposingDisplayImmediately(composingRaw)
+                scheduleAsyncLocalQuery()
+                scheduleBackgroundAIHelpers()
+            }
+            return
+        }
+        if case .ready = barState { barState = .idle; render() }
+        textDocumentProxy.deleteBackward()
+        didEditText()
+    }
+
+    private func handleDeleteWordSwipe() {
+        finalizeActiveAIFeedbackIfNeeded()
+        if !composingRaw.isEmpty {
+            clearComposing()
+            return
+        }
+        clearInlineDocumentCandidates()
+        if case .ready = barState { barState = .idle; render() }
+        guard let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty else {
+            textDocumentProxy.deleteBackward()
+            return
+        }
+        var count = 0
+        var sawNonSpace = false
+        for ch in before.reversed() {
+            if ch == "\n" || ch == "\r" { break }
+            if ch.isWhitespace {
+                if sawNonSpace { break }
+            } else {
+                sawNonSpace = true
+            }
+            count += 1
+            if count >= 16 { break }
+        }
+        for _ in 0..<max(1, count) {
+            textDocumentProxy.deleteBackward()
+        }
+        didEditText()
+    }
+
+    private func moveCursor(by offset: Int) {
+        guard offset != 0, composingRaw.isEmpty else { return }
+        textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
+    }
+
+    private static let autoReturnPunctuations: Set<String> = [
+        "，", "。", "？", "！", "、", "；", "：", "“", "”", "（", "）", "【", "】", "《", "》",
+        "……", "…", "—", "「", "」", "『", "』",
+        ",", "?", "!", ";", "'", "\"", "’", "‘"
+    ]
+
+    private func shouldAutoReturnToLetters(after symbol: String) -> Bool {
+        guard keyboardPage != .letters else { return false }
+        // Digits 0-9 always stay on the 123 page so multi-digit numbers can be typed continuously
+        if symbol.count == 1, let ch = symbol.first, ch >= "0" && ch <= "9" {
+            return false
+        }
+        if Self.autoReturnPunctuations.contains(symbol) {
+            return true
+        }
+        // English "." and ":" stay after digits (e.g. 3.14, 12:30), otherwise snap back to letters
+        if symbol == "." || symbol == ":" {
+            if let prev = lastDirectInsertedChar, prev >= "0" && prev <= "9" {
+                return false
+            }
+            return true
+        }
+        return false
+    }
+
+    private func insertDirectText(_ text: String) {
+        finalizeActiveAIFeedbackIfNeeded()
+        if !composingRaw.isEmpty { commitBestOrRawBeforePunctuation() }
+        clearInlineDocumentCandidates()
+        if case .ready = barState { barState = .idle; render() }
+        let shouldClearPreds = !nextWordPredictions.isEmpty
+        if shouldClearPreds { nextWordPredictions = [] }
+        let shouldReturn = shouldAutoReturnToLetters(after: text)
+        textDocumentProxy.insertText(text)
+        lastDirectInsertedChar = text.last
+        if shouldReturn {
+            keyboardPage = .letters
+            render()
+        } else if shouldClearPreds {
+            render()
+        }
+        didEditText()
+    }
+
+    // MARK: - Hardware-Keyboard Inline Pinyin Support
+
+    private func syncInlineDocumentCandidatesIfNeeded() {
+        guard composingRaw.isEmpty else { return }
+        if case .loading = barState { return }
+        if case .ready = barState { return }
+
+        let config = ConfigStore.shared.config
+        guard isChineseMode && config.enableLocalPinyin && !privateField else {
+            clearInlineDocumentCandidates()
+            return
+        }
+        guard let tail = trailingLowercasePinyinInDocument(), !tail.isEmpty else {
+            clearInlineDocumentCandidates()
+            return
+        }
+        let prev = trailingCJKBefore(asciiTailLength: tail.count, maxChars: 6)
+        let scheme = config.pinyinScheme
+        let fuzzyOptions = config.fuzzyPinyinOptions
+        queryGeneration &+= 1
+        let gen = queryGeneration
+        pinyinQueue.async { [weak self] in
+            let res = LocalPinyinEngine.shared.query(rawInput: tail, prevText: prev, scheme: scheme, fuzzyOptions: fuzzyOptions)
+            DispatchQueue.main.async {
+                guard let self, self.queryGeneration == gen, self.composingRaw.isEmpty else { return }
+                if res.candidates.isEmpty {
+                    self.clearInlineDocumentCandidates()
+                } else {
+                    self.inlineDocumentPinyin = tail
+                    self.barState = .localComposing(display: res.segmentedDisplay, candidates: res.candidates)
+                    self.render()
+                }
+            }
+        }
+    }
+
+    private func clearInlineDocumentCandidates() {
+        if !inlineDocumentPinyin.isEmpty {
+            inlineDocumentPinyin = ""
+            if case .localComposing = barState, composingRaw.isEmpty {
+                barState = .idle
+                render()
+            }
+        }
+    }
+
+    private func trailingLowercasePinyinInDocument() -> String? {
+        guard textDocumentProxy.selectedText == nil,
+              let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty else {
+            return nil
+        }
+        var letters: [Character] = []
+        for ch in before.reversed() {
+            if ch >= "a" && ch <= "z" {
+                letters.append(ch)
+                if letters.count >= 32 { break }
+            } else {
+                break
+            }
+        }
+        return letters.isEmpty ? nil : String(letters.reversed())
+    }
+
+    private func trailingCJKBefore(asciiTailLength: Int, maxChars: Int) -> String {
+        guard let before = textDocumentProxy.documentContextBeforeInput, before.count > asciiTailLength else {
+            return ""
+        }
+        let prefix = before.dropLast(asciiTailLength)
+        var chars: [Character] = []
+        for ch in prefix.reversed() {
+            if isCJKCharacter(ch) {
+                chars.append(ch)
+                if chars.count >= maxChars { break }
+            } else {
+                break
+            }
+        }
+        return String(chars.reversed())
+    }
+
+    // MARK: - Contextual Next-Word Prediction (Native iOS-style 联想候选)
+
+    private func scheduleNextWordPredictions(context: String? = nil) {
+        let cfg = ConfigStore.shared.config
+        guard isChineseMode && cfg.enableLocalPinyin && !privateField && composingRaw.isEmpty && inlineDocumentPinyin.isEmpty else {
+            predictionGeneration &+= 1
+            if !nextWordPredictions.isEmpty {
+                nextWordPredictions = []
+                render()
+            }
+            return
+        }
+        if case .loading = barState { return }
+        if case .ready = barState { return }
+
+        let ctx = context ?? trailingCJKContext(maxChars: 6)
+        guard !ctx.isEmpty else {
+            predictionGeneration &+= 1
+            if !nextWordPredictions.isEmpty {
+                nextWordPredictions = []
+                render()
+            }
+            return
+        }
+
+        predictionGeneration &+= 1
+        let gen = predictionGeneration
+        pinyinQueue.async { [weak self] in
+            let preds = LocalPinyinEngine.shared.predictNextWords(after: ctx, limit: 8)
+            DispatchQueue.main.async {
+                guard let self,
+                      self.predictionGeneration == gen,
+                      self.composingRaw.isEmpty,
+                      self.inlineDocumentPinyin.isEmpty else { return }
+                if self.nextWordPredictions != preds {
+                    self.nextWordPredictions = preds
+                    self.render()
+                }
+            }
+        }
+    }
+
+    private func commitNextWordPrediction(_ word: String) {
+        finalizeActiveAIFeedbackIfNeeded()
+        playKeySound(.letter)
+        hapticLight()
+
+        let prevCtx = cachedPrevCJKContext.isEmpty ? trailingCJKContext(maxChars: 6) : cachedPrevCJKContext
+        textDocumentProxy.insertText(word)
+
+        let cfg = ConfigStore.shared.config
+        if !privateField && cfg.enableLocalLearning && cfg.permitsLearning([word], context: prevCtx) {
+            LocalLearningStore.shared.recordLocalCommit(code: "", text: word, rank: 1, prevText: prevCtx)
+        }
+
+        cachedPrevCJKContext = String((prevCtx + word).suffix(6))
+        scheduleNextWordPredictions(context: cachedPrevCJKContext)
+        didEditText()
+    }
+
+    // MARK: - Background Precompute & Auto Pause
 
     private func stopPreview() {
         preview?.task.cancel()
         preview = nil
         previewDocument = nil
-        viewModel.previewEnabled = false
+        previewEnabled = false
+        render()
     }
 
-    func togglePreview() {
-        if viewModel.previewEnabled {
+    private func togglePreview() {
+        if previewEnabled {
             stopPreview()
         } else if hasFullAccess && !privateField {
             previewDocument = textDocumentProxy.documentIdentifier
-            viewModel.previewEnabled = true
-            didEditText()
+            previewEnabled = true
+            render()
+            scheduleBackgroundAIHelpers()
         }
     }
 
-    func didEditText() {
-        if viewModel.activeTask != nil { viewModel.cancel() }
+    private func didEditText() {
+        if activeTask != nil { cancelActiveAI() }
+        scheduleBackgroundAIHelpers()
+    }
+
+    private func scheduleBackgroundAIHelpers() {
         preview?.task.cancel()
         preview = nil
-        let document = textDocumentProxy.documentIdentifier
-        guard previewDocument == document, viewModel.previewEnabled else { stopPreview(); return }
-        guard hasFullAccess, !privateField, textDocumentProxy.selectedText == nil,
-              let segment = grabSegment(for: .convert), (6...128).contains(segment.text.count),
-              segment.text.utf8.allSatisfy({ (97...122).contains($0) }) else { return }
+        autoPauseTask?.cancel()
+        autoPauseTask = nil
+
         let config = ConfigStore.shared.config
-        let task = Task { @MainActor [weak self] in
-            try await Task.sleep(nanoseconds: 600_000_000)
-            guard let self, self.hasFullAccess, self.textDocumentProxy.documentIdentifier == document,
-                  !self.privateField, self.grabSegment(for: .convert)?.text == segment.text,
-                  !LocalPrivacyRedactor.isSensitive(text: segment.text, contextHint: self.textDocumentProxy.documentContextBeforeInput ?? "")
-            else { throw CancellationError() }
-            return try await HostClient.shared.streamTransform(input: segment.text, action: .convert, config: config) { _ in }
+        let needPreview = previewEnabled && previewDocument == textDocumentProxy.documentIdentifier
+        let needAutoPause = config.enableAutoPauseTrigger
+        // Zero overhead when both background AI helpers are off!
+        guard (needPreview || needAutoPause), hasFullAccess, !privateField else { return }
+
+        let targetText: String?
+        if !composingRaw.isEmpty, composingRaw.allSatisfy({ $0 >= "a" && $0 <= "z" }) {
+            targetText = composingRaw
+        } else if textDocumentProxy.selectedText == nil,
+                  let seg = grabSegment(for: .convert),
+                  seg.text.utf8.allSatisfy({ (97...122).contains($0) }) {
+            targetText = seg.text
+        } else {
+            targetText = nil
         }
-        preview = (segment.text, config, task)
+
+        guard let text = targetText, (6...128).contains(text.count) else { return }
+        let document = textDocumentProxy.documentIdentifier
+
+        if needPreview {
+            let task = Task { @MainActor [weak self] in
+                try await Task.sleep(nanoseconds: 600_000_000)
+                guard let self, self.hasFullAccess, self.textDocumentProxy.documentIdentifier == document,
+                      !self.privateField,
+                      self.currentConvertCandidateText() == text,
+                      !LocalPrivacyRedactor.isSensitive(text: text, contextHint: self.textDocumentProxy.documentContextBeforeInput ?? "")
+                else { throw CancellationError() }
+                return try await HostClient.shared.streamTransform(input: text, action: .convert, config: config, client: "ios-keyboard") { _ in }
+            }
+            preview = (text, config, task)
+        }
+
+        if needAutoPause {
+            let delayNs = UInt64(max(250, min(1500, config.autoPauseDelayMs)) * 1_000_000)
+            autoPauseTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard !Task.isCancelled, let self, self.hasFullAccess, !self.privateField,
+                      self.textDocumentProxy.documentIdentifier == document,
+                      self.currentConvertCandidateText() == text else { return }
+                self.triggerTransform(action: .convert)
+            }
+        }
+    }
+
+    private func currentConvertCandidateText() -> String? {
+        if !composingRaw.isEmpty { return composingRaw }
+        return grabSegment(for: .convert)?.text
+    }
+
+    // MARK: - AI Transform & Feedback Loop
+
+    private func cancelActiveAI() {
+        activeTask?.cancel()
+        activeTask = nil
+        barState = .idle
+        render()
     }
 
     @MainActor
-    func triggerTransform(action: TransformAction) {
+    private func triggerTransform(action: TransformAction) {
+        finalizeActiveAIFeedbackIfNeeded()
+        autoPauseTask?.cancel()
+        autoPauseTask = nil
+
         guard !privateField else { return }
         guard hasFullAccess else {
-            viewModel.barState = .error(message: "请在系统设置中为 TypeFlow 开启「允许完全访问」")
+            barState = .error(message: "请在系统设置中为 TypeFlow 开启「允许完全访问」")
+            render()
             return
         }
 
-        viewModel.activeTask?.cancel()
-        viewModel.refreshConfig()
+        activeTask?.cancel()
+        syncConfigFromStore()
 
-        guard let grabbed = grabSegment(for: action) else {
-            viewModel.barState = .error(message: "未检测到可转换文本，请先输入拼音或选中文字")
+        let fromComposing: Bool
+        let grabbed: GrabbedSegment
+        if action == .convert, !composingRaw.isEmpty {
+            let text = (layoutMode == .t9 && composingRaw.allSatisfy { $0 >= "2" && $0 <= "9" })
+                ? (selectedT9Syllable ?? composingRaw)
+                : composingRaw
+            fromComposing = true
+            grabbed = GrabbedSegment(text: text, deleteCount: 0)
+        } else if let seg = grabSegment(for: action) {
+            fromComposing = false
+            grabbed = seg
+        } else {
+            barState = .error(message: "未检测到可转换文本，请先输入拼音或选中文字")
+            render()
             return
         }
 
         if LocalPrivacyRedactor.isSensitive(text: grabbed.text, contextHint: textDocumentProxy.documentContextBeforeInput ?? "") {
-            viewModel.barState = .error(message: "内容受本地隐私保护")
+            barState = .error(message: "内容受本地隐私保护")
+            render()
             return
         }
+
         let config = ConfigStore.shared.config
         let document = textDocumentProxy.documentIdentifier
+        let triggerTime = ProcessInfo.processInfo.systemUptime
         let reusable = action == .convert && previewDocument == document && preview?.text == grabbed.text && preview?.config == config ? preview?.task : nil
         if reusable == nil { preview?.task.cancel() }
         preview = nil
-        viewModel.barState = .loading(action: action, preview: "")
+        barState = .loading(action: action, preview: "")
+        render()
 
-        viewModel.activeTask = Task { [weak self] in
+        activeTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let result: HostStreamResult
@@ -124,63 +1193,118 @@ final class KeyboardViewController: UIInputViewController {
                     result = try await HostClient.shared.streamTransform(
                         input: grabbed.text,
                         action: action,
-                        config: config
+                        config: config,
+                        client: "ios-keyboard",
+                        trigger: triggerTime
                     ) { partials in
                         let first = partials.first ?? ""
                         Task { @MainActor in
                             guard !Task.isCancelled else { return }
-                            self.viewModel.barState = .loading(action: action, preview: first)
+                            self.barState = .loading(action: action, preview: first)
+                            self.render()
                         }
                     }
-
                 }
                 guard !Task.isCancelled, self.textDocumentProxy.documentIdentifier == document,
-                      self.grabSegment(for: action)?.text == grabbed.text, let primary = result.candidates.first else { return }
+                      let primary = result.candidates.first else { return }
+
+                let stillMatches = fromComposing ? !self.composingRaw.isEmpty : (self.grabSegment(for: action)?.text == grabbed.text)
+                guard stillMatches else { return }
+
                 await MainActor.run {
-                    self.replaceInDocument(deleteCount: grabbed.deleteCount, newText: primary)
-                    self.viewModel.originalText = grabbed.text
-                    self.viewModel.currentInsertedLength = primary.count
-                    self.viewModel.barState = .ready(
-                        candidates: result.candidates,
-                        selectedIndex: 0,
-                        latencyMs: result.totalMs
-                    )
-                    self.viewModel.activeTask = nil
+                    if fromComposing {
+                        self.queryGeneration &+= 1
+                        self.composingRaw = ""
+                        self.t9Syllables = []
+                        self.selectedT9Syllable = nil
+                        self.textDocumentProxy.insertText(primary)
+                    } else {
+                        self.inlineDocumentPinyin = ""
+                        self.replaceInDocument(deleteCount: grabbed.deleteCount, newText: primary)
+                    }
+                    self.originalText = grabbed.text
+                    self.currentInsertedLength = primary.count
+                    self.activeAIResult = result
+                    self.activeAISelectedIndex = 0
+                    self.feedbackSentForCurrentAI = false
+                    self.barState = .ready(candidates: result.candidates, selectedIndex: 0, latencyMs: result.totalMs)
+                    self.activeTask = nil
+                    self.render()
                 }
             } catch is CancellationError {
                 return
             } catch {
                 await MainActor.run {
                     guard !Task.isCancelled else { return }
-                    self.viewModel.activeTask = nil
-                    self.viewModel.barState = .error(message: error.localizedDescription)
+                    self.activeTask = nil
+                    self.barState = .error(message: error.localizedDescription)
+                    self.render()
                 }
             }
         }
     }
 
     @MainActor
-    func switchCandidate(to index: Int) {
-        guard case .ready(let candidates, let currentIdx, let ms) = viewModel.barState,
+    private func switchCandidate(to index: Int) {
+        guard case .ready(let candidates, let currentIdx, let ms) = barState,
               index >= 0 && index < candidates.count,
-              index != currentIdx else {
-            return
-        }
+              index != currentIdx else { return }
 
         let chosen = candidates[index]
-        replaceInDocument(deleteCount: viewModel.currentInsertedLength, newText: chosen)
-        viewModel.currentInsertedLength = chosen.count
-        viewModel.barState = .ready(candidates: candidates, selectedIndex: index, latencyMs: ms)
+        replaceInDocument(deleteCount: currentInsertedLength, newText: chosen)
+        currentInsertedLength = chosen.count
+        activeAISelectedIndex = index
+        barState = .ready(candidates: candidates, selectedIndex: index, latencyMs: ms)
+        render()
     }
 
     @MainActor
-    func revertActiveReplacement() {
-        guard !viewModel.originalText.isEmpty else { return }
-        replaceInDocument(deleteCount: viewModel.currentInsertedLength, newText: viewModel.originalText)
-        viewModel.originalText = ""
-        viewModel.currentInsertedLength = 0
-        viewModel.barState = .idle
+    private func revertActiveReplacement() {
+        guard !originalText.isEmpty else { return }
+        let original = originalText
+        let result = activeAIResult
+        let selectedIdx = activeAISelectedIndex
+        let shouldReport = !feedbackSentForCurrentAI
+
+        replaceInDocument(deleteCount: currentInsertedLength, newText: original)
+        originalText = ""
+        currentInsertedLength = 0
+        barState = .idle
+        activeAIResult = nil
+        feedbackSentForCurrentAI = true
+        render()
+
+        if shouldReport, let result, hasFullAccess, !privateField {
+            let committedAt = ProcessInfo.processInfo.systemUptime
+            let cfg = ConfigStore.shared.config
+            Task { @MainActor in
+                await LearningSyncManager.shared.sendFeedback(
+                    result: result, original: original, index: selectedIdx,
+                    reverted: true, committedAt: committedAt, config: cfg
+                )
+            }
+        }
     }
+
+    private func finalizeActiveAIFeedbackIfNeeded() {
+        guard !feedbackSentForCurrentAI, let result = activeAIResult, !originalText.isEmpty else { return }
+        let original = originalText
+        let selectedIdx = activeAISelectedIndex
+        feedbackSentForCurrentAI = true
+        activeAIResult = nil
+
+        guard hasFullAccess, !privateField else { return }
+        let committedAt = ProcessInfo.processInfo.systemUptime
+        let cfg = ConfigStore.shared.config
+        Task { @MainActor in
+            await LearningSyncManager.shared.sendFeedback(
+                result: result, original: original, index: selectedIdx,
+                reverted: false, committedAt: committedAt, config: cfg
+            )
+        }
+    }
+
+    // MARK: - Document Helpers
 
     private func replaceInDocument(deleteCount: Int, newText: String) {
         for _ in 0..<deleteCount {
@@ -189,31 +1313,37 @@ final class KeyboardViewController: UIInputViewController {
         textDocumentProxy.insertText(newText)
     }
 
+    private func trailingCJKContext(maxChars: Int) -> String {
+        guard let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty else { return "" }
+        var chars: [Character] = []
+        for ch in before.reversed() {
+            if isCJKCharacter(ch) {
+                chars.append(ch)
+                if chars.count >= maxChars { break }
+            } else {
+                break
+            }
+        }
+        return String(chars.reversed())
+    }
+
     private struct GrabbedSegment {
         let text: String
         let deleteCount: Int
     }
 
     private func grabSegment(for action: TransformAction) -> GrabbedSegment? {
-        // 1. Selected text takes priority (iOS 16+)
         if let selected = textDocumentProxy.selectedText,
            !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            // insertText automatically replaces active selection
             return GrabbedSegment(text: selected, deleteCount: 0)
         }
-
-        // 2. Context before cursor
-        guard let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty else {
-            return nil
-        }
-
+        guard let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty else { return nil }
         let lineTail: String
         if let nl = before.lastIndex(where: { $0 == "\n" || $0 == "\r" }) {
             lineTail = String(before[before.index(after: nl)...])
         } else {
             lineTail = before
         }
-
         if action == .convert {
             if let lastCJK = lineTail.lastIndex(where: { isCJKOrChinesePunct($0) }) {
                 let tail = String(lineTail[lineTail.index(after: lastCJK)...])
@@ -222,11 +1352,12 @@ final class KeyboardViewController: UIInputViewController {
                 }
             }
         }
-
-        guard !lineTail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return nil
-        }
+        guard !lineTail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return GrabbedSegment(text: lineTail, deleteCount: lineTail.count)
+    }
+
+    private func isCJKCharacter(_ ch: Character) -> Bool {
+        ch.unicodeScalars.allSatisfy { (0x4E00...0x9FFF).contains($0.value) }
     }
 
     private func isCJKOrChinesePunct(_ ch: Character) -> Bool {

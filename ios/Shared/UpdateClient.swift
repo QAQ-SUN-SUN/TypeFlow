@@ -63,11 +63,11 @@ public final class UpdateClient {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 30
-        self.session = URLSession(configuration: cfg)
+        self.session = URLSession(configuration: cfg, delegate: HostRedirectPolicy(), delegateQueue: nil)
     }
 
     public static var currentAppVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.4.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.9.0"
     }
 
     public func checkForUpdates(
@@ -77,13 +77,11 @@ public final class UpdateClient {
         channel: String = "stable",
         force: Bool = false
     ) async throws -> TypeFlowUpdateCheckResult {
-        let trimmed = hostURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !trimmed.isEmpty else {
+        guard let base = HostEndpoint.base(hostURL) else {
             throw HostClientError.invalidHostURL
         }
-        let base = (trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")) ? trimmed : "http://\(trimmed)"
 
-        var components = URLComponents(string: "\(base)/v1/updates/check")
+        var components = URLComponents(url: base.appendingPathComponent("v1/updates/check"), resolvingAgainstBaseURL: false)
         components?.queryItems = [
             URLQueryItem(name: "platform", value: "ios"),
             URLQueryItem(name: "arch", value: "arm64"),
@@ -98,6 +96,7 @@ public final class UpdateClient {
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        request.setValue("ios-app", forHTTPHeaderField: "X-TypeFlow-Client")
         let token = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
         if !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")

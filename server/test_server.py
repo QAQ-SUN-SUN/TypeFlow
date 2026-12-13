@@ -443,7 +443,8 @@ class TypeFlowServerTests(unittest.TestCase):
                 probe = do_transform("wangluozhenduan", client="win-diagnostics")
 
                 mac_probe = do_transform("jin tian tian qi hen hao", client="macos-diagnostics")
-                for d in (d1, d2, d3, d4, probe, mac_probe):
+                ios_probe = do_transform("jin tian tian qi hen hao", client="ios-diagnostics")
+                for d in (d1, d2, d3, d4, probe, mac_probe, ios_probe):
                     self.assertTrue(d.get("request_id", "").startswith("tf_"))
 
                 timing1 = {"request_sent_ms": 15, "first_token_ms": 70, "committed_ms": 100}

@@ -16,6 +16,11 @@ struct ContentView: View {
                     Label("键盘与行为", systemImage: "keyboard")
                 }
 
+            LearningSettingsView(store: store)
+                .tabItem {
+                    Label("词库与学习", systemImage: "brain.head.profile")
+                }
+
             TermsSettingsView(store: store)
                 .tabItem {
                     Label("保护词表", systemImage: "shield.lefthalf.filled")
@@ -23,7 +28,7 @@ struct ContentView: View {
 
             PlaygroundView(store: store)
                 .tabItem {
-                    Label("实时测试", systemImage: "bolt.horizontal.circle")
+                    Label("测试与诊断", systemImage: "bolt.horizontal.circle")
                 }
         }
     }
@@ -35,11 +40,16 @@ private struct HostSettingsView: View {
     @State private var isSyncing = false
     @State private var copiedTip = false
 
+    @State private var checkingUpdate = false
+    @State private var updateResult: TypeFlowUpdateCheckResult?
+    @State private var updateMessage = ""
+    @State private var copiedAltStoreTip = false
+
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("主机地址（如 http://192.168.1.10:8765）", text: $store.config.hostURL)
+                    TextField("主机地址（默认 https://，如 ime.example.com）", text: $store.config.hostURL)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -48,6 +58,8 @@ private struct HostSettingsView: View {
                     SecureField("访问令牌（主机未设置可留空）", text: $store.config.accessToken)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+
+                    Toggle("主机转换时保留口语表达", isOn: $store.config.preserveColloquial)
 
                     Button {
                         syncProfiles()
@@ -68,35 +80,80 @@ private struct HostSettingsView: View {
                 } header: {
                     Text("TypeFlow 统一主机服务")
                 } footer: {
-                    Text("所有模型调用均由主机处理，iOS 端不存储任何模型 API Key。")
+                    Text("所有模型调用均由主机处理，iOS 端不存储任何模型 API Key。裸域名默认走 HTTPS 且禁止自动重定向泄露令牌。")
                 }
 
-                Section("主机预留模型接口") {
+                Section("可用模型（\(store.config.cachedProfiles.count)）") {
+                    modelSelectionRow(id: "", name: "跟随主机默认", subtitle: "使用主机当前默认模型")
+
                     if store.config.cachedProfiles.isEmpty {
                         Text("尚未同步，请先点击上方拉取列表")
+                            .font(.footnote)
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(store.config.cachedProfiles) { profile in
+                            modelSelectionRow(
+                                id: profile.id,
+                                name: profile.name,
+                                subtitle: "\(profile.provider) · \(profile.model)"
+                            )
+                        }
+                    }
+                }
+
+                Section {
+                    HStack {
+                        Text("当前版本")
+                        Spacer()
+                        Text("v\(UpdateClient.currentAppVersion)")
+                            .font(.footnote.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Button {
+                        checkUpdates()
+                    } label: {
+                        HStack {
+                            Text(checkingUpdate ? "正在检查更新…" : "检查新版本 IPA")
+                            Spacer()
+                            if checkingUpdate { ProgressView() }
+                        }
+                    }
+                    .disabled(checkingUpdate)
+
+                    if !updateMessage.isEmpty {
+                        Text(updateMessage)
+                            .font(.footnote)
+                            .foregroundStyle(updateResult?.hasUpdate == true ? .blue : .secondary)
+                    }
+
+                    if let res = updateResult, res.hasUpdate {
+                        if let notes = res.releaseNotes, !notes.isEmpty {
+                            Text(notes)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(5)
+                        }
+                        if let dl = res.downloadURL ?? res.releaseURL, let url = URL(string: dl) {
+                            Link("打开下载 / Release 页面", destination: url)
+                        }
+                        if let alt = res.altstoreSourceURL, !alt.isEmpty {
                             Button {
-                                store.config.selectedProfileID = profile.id
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(profile.name)
-                                            .foregroundStyle(.primary)
-                                        Text("\(profile.provider) · \(profile.model)")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    if store.config.selectedProfileID == profile.id {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .foregroundStyle(.blue)
-                                    }
+                                UIPasteboard.general.string = alt
+                                copiedAltStoreTip = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                                    copiedAltStoreTip = false
                                 }
+                            } label: {
+                                Label(
+                                    copiedAltStoreTip ? "已复制 AltStore / SideStore 源地址" : "复制 AltStore / SideStore 更新源",
+                                    systemImage: copiedAltStoreTip ? "checkmark" : "link"
+                                )
                             }
                         }
                     }
+                } header: {
+                    Text("软件更新")
                 }
 
                 Section {
@@ -130,7 +187,32 @@ private struct HostSettingsView: View {
         }
     }
 
+    private func modelSelectionRow(id: String, name: String, subtitle: String) -> some View {
+        Button {
+            store.config.selectedProfileID = id
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name).foregroundStyle(.primary)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if store.config.selectedProfileID == id {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.blue)
+                }
+            }
+        }
+    }
+
     private func syncProfiles() {
+        guard let normalized = HostEndpoint.base(store.config.hostURL) else {
+            syncStatus = "失败：\(HostClientError.invalidHostURL.localizedDescription)"
+            return
+        }
+        store.config.hostURL = normalized.absoluteString
         isSyncing = true
         syncStatus = ""
         let url = store.config.hostURL
@@ -141,9 +223,9 @@ private struct HostSettingsView: View {
                 let resp = try await HostClient.shared.fetchProfiles(hostURL: url, accessToken: token)
                 await MainActor.run {
                     store.config.cachedProfiles = resp.profiles
-                    if store.config.selectedProfileID.isEmpty ||
-                        !resp.profiles.contains(where: { $0.id == store.config.selectedProfileID }) {
-                        store.config.selectedProfileID = resp.active_profile_id
+                    if !store.config.selectedProfileID.isEmpty,
+                       !resp.profiles.contains(where: { $0.id == store.config.selectedProfileID }) {
+                        store.config.selectedProfileID = ""
                     }
                     syncStatus = "已连接，同步到 \(resp.profiles.count) 个预留模型接口"
                     isSyncing = false
@@ -156,6 +238,35 @@ private struct HostSettingsView: View {
             }
         }
     }
+
+    private func checkUpdates() {
+        checkingUpdate = true
+        updateMessage = ""
+        let url = store.config.hostURL
+        let token = store.config.accessToken
+
+        Task {
+            do {
+                let res = try await UpdateClient.shared.checkForUpdates(hostURL: url, accessToken: token, force: true)
+                await MainActor.run {
+                    updateResult = res
+                    if !res.enabled {
+                        updateMessage = "主机未启用更新检查服务。"
+                    } else if res.hasUpdate {
+                        updateMessage = "发现新版本 v\(res.latestVersion)（当前 v\(res.currentVersion)）"
+                    } else {
+                        updateMessage = "已是最新版本（v\(res.currentVersion)）。"
+                    }
+                    checkingUpdate = false
+                }
+            } catch {
+                await MainActor.run {
+                    updateMessage = "检查更新失败：\(error.localizedDescription)"
+                    checkingUpdate = false
+                }
+            }
+        }
+    }
 }
 
 private struct BehaviorSettingsView: View {
@@ -164,17 +275,76 @@ private struct BehaviorSettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Toggle("启用本地离线中文拼音引擎", isOn: $store.config.enableLocalPinyin)
+                    Toggle("候选栏 Emoji 表情联想", isOn: $store.config.enableEmojiSuggestions)
+
+                    Picker("默认键盘布局", selection: $store.config.keyboardLayout) {
+                        ForEach(KeyboardLayoutMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+
+                    Picker("拼音方案", selection: $store.config.pinyinScheme) {
+                        ForEach(PinyinScheme.allCases) { scheme in
+                            Text(scheme.title).tag(scheme)
+                        }
+                    }
+
+                    if store.config.pinyinScheme == .quanpin {
+                        Toggle("模糊音与盲打纠错（如 tin→ting）", isOn: $store.config.enableFuzzyPinyin)
+                        if store.config.enableFuzzyPinyin {
+                            Toggle("平翘舌 z/c/s ↔ zh/ch/sh", isOn: $store.config.fuzzyZhChSh)
+                            Toggle("前后鼻音 in/en/an/on ↔ ing/eng/ang/ong", isOn: $store.config.fuzzyNasal)
+                            Toggle("边鼻音 l ↔ n", isOn: $store.config.fuzzyLN)
+                            Toggle("唇齿音 f ↔ h", isOn: $store.config.fuzzyFH)
+                            Toggle("边卷舌 r ↔ l", isOn: $store.config.fuzzyRL)
+                            Toggle("韵母 ian↔iang / uan↔uang", isOn: $store.config.fuzzyIangUang)
+                        }
+                    }
+
+                    Toggle("程序员半角标点", isOn: $store.config.enableProgrammerPunctuation)
+                    Toggle("按键音效（原生键盘声）", isOn: $store.config.enableKeyClicks)
+                    Toggle("按键触感反馈 (Haptics)", isOn: $store.config.enableHaptics)
+                } header: {
+                    Text("本地离线输入与键盘")
+                } footer: {
+                    Text("开启本地拼音后，断网也能毫秒级打出中文并融合个人词库；键盘顶部可随时切换 26 键 / 九宫格，或点「AI 整句」交由大模型长句纠偏。")
+                }
+
+                Section {
+                    Toggle("默认开启 600ms 主机长拼音预计算", isOn: $store.config.enablePausePreview)
+                    Toggle("输入停顿自动触发 AI 拼音转换", isOn: $store.config.enableAutoPauseTrigger)
+                    if store.config.enableAutoPauseTrigger {
+                        VStack(alignment: .leading) {
+                            Text("停顿延迟：\(Int(store.config.autoPauseDelayMs)) ms")
+                                .font(.footnote)
+                            Slider(value: $store.config.autoPauseDelayMs, in: 250...1500, step: 50)
+                        }
+                    }
+                } header: {
+                    Text("自动触发与预计算")
+                }
+
                 Section("输出与标点规则") {
                     Toggle("禁止句尾自动加句号（。 / .）", isOn: $store.config.suppressTrailingPeriod)
                     Toggle("中英文与数字间自动加空格", isOn: $store.config.addCJKSpacing)
                     Toggle("存在歧义时显示多候选切换条", isOn: $store.config.enableMultiCandidates)
-                    Toggle("按键触感反馈 (Haptics)", isOn: $store.config.enableHaptics)
                 }
+
+                Section("手势与快捷操作") {
+                    LabeledContent("长按空格左右滑", value: "精准移动光标")
+                    LabeledContent("长按退格键", value: "连续快速删除")
+                    LabeledContent("左滑退格键", value: "清空拼音 / 删整词")
+                    LabeledContent("双击 Shift", value: "大写锁定")
+                    LabeledContent("组字时按空格 / 回车", value: "选首词 / 上屏英文")
+                }
+                .font(.footnote)
 
                 Section("启用键盘步骤") {
                     Text("1. 打开系统「设置」→「通用」→「键盘」→「键盘」→「添加新键盘…」→ 选择 TypeFlow")
-                    Text("2. 点进「TypeFlow」开启「允许完全访问」（键盘连接主机必需）")
-                    Text("3. 打字时切到 TypeFlow，直接盲打英文拼音，点顶部「转」即可流式原地变中文")
+                    Text("2. 点进「TypeFlow」开启「允许完全访问」（AI 转换与跨端词库同步必需；离线拼音无需完全访问）")
+                    Text("3. 打字时切到 TypeFlow，可离线直接打中文，或点「AI 转 / 润 / 译」调用主机大模型")
                 }
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -204,11 +374,7 @@ private struct TermsSettingsView: View {
                         rawText = store.config.protectedTerms.joined(separator: ", ")
                     }
                     .onChange(of: rawText) { newValue in
-                        let parsed = newValue
-                            .components(separatedBy: CharacterSet(charactersIn: ",，\n"))
-                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                            .filter { !$0.isEmpty }
-                        store.config.protectedTerms = parsed
+                        store.config.protectedTerms = TypeFlowConfig.parseList(newValue)
                     }
 
                 HStack {
@@ -231,6 +397,9 @@ private struct TermsSettingsView: View {
 
 private struct PlaygroundView: View {
     @ObservedObject var store: ConfigStore
+    @State private var localProbe = "jintian tianqi zhenhao"
+    @State private var localResult: PinyinQueryResult?
+
     @State private var sample = "jintian zai iOS shang ceshi TypeFlow, zou zhuji zhongzhuan zhen kuai"
     @State private var action: TransformAction = .convert
     @State private var candidates: [String] = []
@@ -241,7 +410,54 @@ private struct PlaygroundView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("模式与输入") {
+                Section {
+                    NavigationLink {
+                        LatencyDiagnosticsView(store: store)
+                    } label: {
+                        Label("一键延迟诊断（直连 / 系统默认双路径）", systemImage: "waveform.path.ecg")
+                    }
+                } header: {
+                    Text("连接诊断")
+                }
+
+                Section {
+                    TextField("输入拼音验证本地离线词库", text: $localProbe)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.body, design: .monospaced))
+                        .onChange(of: localProbe) { val in
+                            refreshLocalProbe(val)
+                        }
+                        .onAppear {
+                            refreshLocalProbe(localProbe)
+                        }
+
+                    if let res = localResult, !res.candidates.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("切分：\(res.segmentedDisplay)")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.blue)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(Array(res.candidates.prefix(10).enumerated()), id: \.offset) { idx, item in
+                                        Text("\(idx + 1). \(item.text)")
+                                            .font(.subheadline)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(idx == 0 ? Color.blue.opacity(0.15) : Color(.secondarySystemBackground))
+                                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("离线拼音引擎即时验证")
+                } footer: {
+                    Text("无需联网，直接验证内置雾凇精简词库与跨端个人词库重排效果。")
+                }
+
+                Section("主机 AI 转换测试") {
                     Picker("模式", selection: $action) {
                         ForEach(TransformAction.allCases) { act in
                             Text(act.title).tag(act)
@@ -292,8 +508,21 @@ private struct PlaygroundView: View {
                     }
                 }
             }
-            .navigationTitle("实时测试台")
+            .navigationTitle("测试与诊断")
         }
+    }
+
+    private func refreshLocalProbe(_ input: String) {
+        let compact = input.lowercased().filter { ($0 >= "a" && $0 <= "z") || $0 == "'" }
+        guard !compact.isEmpty else {
+            localResult = nil
+            return
+        }
+        localResult = LocalPinyinEngine.shared.query(
+            rawInput: compact,
+            scheme: store.config.pinyinScheme,
+            fuzzyOptions: store.config.fuzzyPinyinOptions
+        )
     }
 
     private func runTest() {
@@ -311,7 +540,8 @@ private struct PlaygroundView: View {
                 let res = try await HostClient.shared.streamTransform(
                     input: txt,
                     action: act,
-                    config: cfg
+                    config: cfg,
+                    client: "ios-app"
                 ) { partials in
                     Task { @MainActor in
                         candidates = partials
@@ -319,7 +549,7 @@ private struct PlaygroundView: View {
                 }
                 await MainActor.run {
                     candidates = res.candidates
-                    metrics = "模型：\(res.profileID) · 首字 \(res.ttftMs)ms · 总耗时 \(res.totalMs)ms"
+                    metrics = "模型：\(res.profileID.isEmpty ? "主机默认" : res.profileID) · 首字 \(res.ttftMs)ms · 总耗时 \(res.totalMs)ms"
                     isRunning = false
                 }
             } catch {

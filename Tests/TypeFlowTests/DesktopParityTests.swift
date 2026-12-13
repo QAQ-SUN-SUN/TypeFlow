@@ -37,9 +37,9 @@ struct DesktopParityTests {
         let personal = NSHomeDirectory() + "/Library/Input Methods/TypeFlow.app"
         let system = "/Library/Input Methods/TypeFlow.app"
         #expect(AppEnvironment.settingsTarget(version: { _ in nil }) == nil)
-        #expect(AppEnvironment.settingsTarget(version: { _ in "0.8.1" })?.path == personal)
-        #expect(AppEnvironment.settingsTarget(version: { $0.path == system ? "0.9.0" : nil })?.path == system)
-        #expect(AppEnvironment.settingsTarget(version: { $0.path == personal ? "0.1.0" : "0.8.1" }) == nil)
+        #expect(AppEnvironment.settingsTarget(version: { _ in "0.9.0" })?.path == personal)
+        #expect(AppEnvironment.settingsTarget(version: { $0.path == system ? "0.9.1" : nil })?.path == system)
+        #expect(AppEnvironment.settingsTarget(version: { $0.path == personal ? "0.8.1" : "0.9.0" }) == nil)
     }
 
     @Test func inputSourceRequiresInstallation() {

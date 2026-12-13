@@ -84,6 +84,21 @@ public partial class PreferencesWindow : Window
             .ToList();
         HotkeyComboBox.DisplayMemberPath = "Value";
         HotkeyComboBox.SelectedValuePath = "Key";
+
+        PinyinSchemeComboBox.ItemsSource = PinyinSchemes.All;
+        PinyinSchemeComboBox.DisplayMemberPath = "Value";
+        PinyinSchemeComboBox.SelectedValuePath = "Key";
+    }
+
+    private void UpdateFuzzyControlsEnabled(string scheme, bool strict)
+    {
+        bool enabled = !strict && PinyinSchemes.Normalize(scheme) == PinyinSchemes.Quanpin;
+        FuzzyZhChShCheck.IsEnabled = enabled;
+        FuzzyNasalCheck.IsEnabled = enabled;
+        FuzzyLNCheck.IsEnabled = enabled;
+        FuzzyFHCheck.IsEnabled = enabled;
+        FuzzyRLCheck.IsEnabled = enabled;
+        FuzzyIangUangCheck.IsEnabled = enabled;
     }
 
     public void LoadFromStore()
@@ -94,6 +109,7 @@ public partial class PreferencesWindow : Window
             var cfg = ConfigStore.Shared.Config;
             HostUrlBox.Text = cfg.HostUrl;
             AccessTokenBox.Password = cfg.AccessToken;
+            PreserveColloquialCheck.IsChecked = cfg.PreserveColloquial;
 
             ProfilesListBox.ItemsSource = cfg.CachedProfiles.ToList();
             if (!string.IsNullOrEmpty(cfg.SelectedProfileId))
@@ -111,7 +127,17 @@ public partial class PreferencesWindow : Window
             int autoPauseMs = Math.Clamp(cfg.AutoPauseDelayMs, 250, 1500);
             SyncEnabled.IsChecked = cfg.EnableAutoLexiconSync;
             LocalRime.IsChecked = cfg.EnableLocalRime;
+            string scheme = PinyinSchemes.Normalize(cfg.PinyinScheme);
+            PinyinSchemeComboBox.SelectedValue = scheme;
             Strict.IsChecked = cfg.StrictPinyin;
+            FuzzyZhChShCheck.IsChecked = cfg.FuzzyZhChSh;
+            FuzzyNasalCheck.IsChecked = cfg.FuzzyNasal;
+            FuzzyLNCheck.IsChecked = cfg.FuzzyLN;
+            FuzzyFHCheck.IsChecked = cfg.FuzzyFH;
+            FuzzyRLCheck.IsChecked = cfg.FuzzyRL;
+            FuzzyIangUangCheck.IsChecked = cfg.FuzzyIangUang;
+            UpdateFuzzyControlsEnabled(scheme, cfg.StrictPinyin);
+            EmojiSuggestionsCheck.IsChecked = cfg.EnableEmojiSuggestions;
             Programmer.IsChecked = cfg.ProgrammerPunctuation;
             RefreshRime();
             LearningEnabled.IsChecked = cfg.EnableLearning;
@@ -246,16 +272,29 @@ public partial class PreferencesWindow : Window
         bool autoPauseEnabled = AutoPauseTriggerCheck.IsChecked == true;
         AutoPauseDelaySlider.IsEnabled = autoPauseEnabled;
 
+        string scheme = PinyinSchemes.Normalize(PinyinSchemeComboBox.SelectedValue as string);
+        bool strict = Strict.IsChecked == true;
+        UpdateFuzzyControlsEnabled(scheme, strict);
+
         ConfigStore.Shared.Update(cfg =>
         {
             if (HotkeyComboBox.SelectedValue is HotkeyOption opt)
                 cfg.ConvertHotkey = opt;
+            cfg.PreserveColloquial = PreserveColloquialCheck.IsChecked == true;
             cfg.EnableDoubleTapRightShift = DoubleRightShiftCheck.IsChecked == true;
             cfg.EnableCapsLockTrigger = capsEnabled;
             cfg.EnableCapsLockDoubleTapAction = CapsLockDoubleTapCheck.IsChecked == true;
             cfg.EnableAutoLexiconSync = SyncEnabled.IsChecked == true;
             cfg.EnableLocalRime = LocalRime.IsChecked == true;
-            cfg.StrictPinyin = Strict.IsChecked == true;
+            cfg.PinyinScheme = scheme;
+            cfg.StrictPinyin = strict;
+            cfg.FuzzyZhChSh = FuzzyZhChShCheck.IsChecked == true;
+            cfg.FuzzyNasal = FuzzyNasalCheck.IsChecked == true;
+            cfg.FuzzyLN = FuzzyLNCheck.IsChecked == true;
+            cfg.FuzzyFH = FuzzyFHCheck.IsChecked == true;
+            cfg.FuzzyRL = FuzzyRLCheck.IsChecked == true;
+            cfg.FuzzyIangUang = FuzzyIangUangCheck.IsChecked == true;
+            cfg.EnableEmojiSuggestions = EmojiSuggestionsCheck.IsChecked == true;
             cfg.ProgrammerPunctuation = Programmer.IsChecked == true;
             cfg.EnableLearning = LearningEnabled.IsChecked == true;
             cfg.EnableLearningUpload = UploadEnabled.IsChecked == true;

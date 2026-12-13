@@ -55,12 +55,45 @@ struct LearningSettings: View {
 
     private var local: some View {
         SettingsCard("本地输入") {
-            Toggle("启用本地 Rime 全拼引擎", isOn: $store.config.enableLocalRime)
+            Toggle("启用本地 Rime 拼音引擎", isOn: $store.config.enableLocalRime)
                 .onChange(of: store.config.enableLocalRime) {
                     if store.config.enableLocalRime { prepareEngine(redeploy: false) }
                 }
-            Toggle("严格拼音", isOn: $strict)
+            HStack {
+                Text("拼音方案")
+                Spacer()
+                Picker("拼音方案", selection: $store.config.pinyinScheme) {
+                    ForEach(PinyinScheme.allCases) { Text($0.displayName).tag($0) }
+                }.labelsHidden().frame(width: 190)
+            }
+            .onChange(of: store.config.pinyinScheme) { sync.scheduleIdleRedeploy() }
+            Toggle("严格拼音（关闭模糊音与错拼容错）", isOn: $strict)
                 .onChange(of: strict) { sync.scheduleIdleRedeploy() }
+            if store.config.pinyinScheme == .quanpin {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("模糊音设置").font(.caption).foregroundStyle(DesktopStyle.muted)
+                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                        GridRow {
+                            Toggle("平翘舌（z↔zh / c↔ch / s↔sh）", isOn: $store.config.fuzzyZhChSh)
+                            Toggle("前后鼻音（in/en/an/on）", isOn: $store.config.fuzzyNasal)
+                        }
+                        GridRow {
+                            Toggle("边鼻音（l ↔ n）", isOn: $store.config.fuzzyLN)
+                            Toggle("唇齿音（f ↔ h）", isOn: $store.config.fuzzyFH)
+                        }
+                        GridRow {
+                            Toggle("r ↔ l 模糊", isOn: $store.config.fuzzyRL)
+                            Toggle("ian↔iang / uan↔uang", isOn: $store.config.fuzzyIangUang)
+                        }
+                    }
+                }
+                .disabled(strict)
+                .onChange(of: store.config.fuzzyPinyinOptions) { sync.scheduleIdleRedeploy() }
+            } else {
+                Text("当前使用 \(store.config.pinyinScheme.displayName)，切换方案后将自动重新部署 Rime 词库。")
+                    .font(.caption).foregroundStyle(DesktopStyle.muted)
+            }
+            Toggle("候选栏显示 Emoji 表情联想", isOn: $store.config.enableEmojiSuggestions)
             Toggle("程序员半角标点", isOn: $store.config.enableProgrammerPunctuation)
             Toggle("允许 Shift + 空格切换全角", isOn: $store.config.enableShiftSpaceFullShape)
             HStack {

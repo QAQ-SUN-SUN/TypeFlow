@@ -574,8 +574,9 @@ public final class TypeFlowInputController: IMKInputController {
                         if origIdx == -1 {
                             let text = currentDisplayedCandidates[choice].text
                             flushRimeCompositionIfNeeded(client: client, commit: false)
+                            clearCompositionUI(client: client, clearMarkedText: false)
+                            shadowBuffer = ""
                             client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
-                            Task { @MainActor in FloatingCandidatePanel.shared.hide() }
                             return true
                         }
                         pendingSelectedRank = displayedRank(choice)
@@ -667,6 +668,15 @@ public final class TypeFlowInputController: IMKInputController {
     ) {
         guard let character = edge.character(in: candidate.text) else { return }
         let text = String(character)
+        let isSynthetic = currentRerankedIndexMap.indices.contains(currentHighlightedDisplayIndex)
+            && currentRerankedIndexMap[currentHighlightedDisplayIndex] == -1
+        if isSynthetic {
+            flushRimeCompositionIfNeeded(client: client, commit: false)
+            clearCompositionUI(client: client, clearMarkedText: false)
+            shadowBuffer = ""
+            client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+            return
+        }
         let code = activePreeditCode
         let prev = lastCommittedWord
         let top1 = activeOriginalTop1
@@ -723,7 +733,18 @@ public final class TypeFlowInputController: IMKInputController {
         )
         currentDisplayedCandidates = reranked.items
         currentRerankedIndexMap = reranked.indexMap
-        currentHighlightedDisplayIndex = min(currentHighlightedDisplayIndex, max(0, reranked.items.count - 1))
+        if lastRimeSnapshot.pageNo == 0 {
+            let injected = EmojiSuggester.inject(
+                into: currentDisplayedCandidates,
+                indexMap: currentRerankedIndexMap,
+                compactCode: activePreeditCode,
+                enabled: ConfigStore.shared.config.enableEmojiSuggestions,
+                isBlocked: { LocalCandidateReranker.shared.isBlocked(code: self.activePreeditCode, text: $0) }
+            )
+            currentDisplayedCandidates = injected.items
+            currentRerankedIndexMap = injected.indexMap
+        }
+        currentHighlightedDisplayIndex = min(currentHighlightedDisplayIndex, max(0, currentDisplayedCandidates.count - 1))
         refreshComposingHUD(client: client)
     }
 
@@ -964,6 +985,17 @@ public final class TypeFlowInputController: IMKInputController {
                 currentDisplayedCandidates.insert(RimeCandidateItem(id: -1, text: value, comment: ""), at: 0)
                 currentRerankedIndexMap.insert(-1, at: 0)
             }
+            if snap.pageNo == 0 {
+                let injected = EmojiSuggester.inject(
+                    into: currentDisplayedCandidates,
+                    indexMap: currentRerankedIndexMap,
+                    compactCode: snap.preedit,
+                    enabled: settings.enableEmojiSuggestions,
+                    isBlocked: { LocalCandidateReranker.shared.isBlocked(code: snap.preedit, text: $0) }
+                )
+                currentDisplayedCandidates = injected.items
+                currentRerankedIndexMap = injected.indexMap
+            }
             if useHints, snap.pageNo == 0, (1...8).contains(currentDisplayedCandidates.count),
                let next = hints.complete(category: category, previous: lastCommittedWord, prefix: snap.preedit),
                !currentDisplayedCandidates.contains(where: { $0.text == next.word }),
@@ -1087,9 +1119,11 @@ public final class TypeFlowInputController: IMKInputController {
                 }
                 let origIdx = idxMap[displayIdx]
                 if origIdx == -1, displayItems.indices.contains(displayIdx) {
+                    let text = displayItems[displayIdx].text
                     self.flushRimeCompositionIfNeeded(client: client, commit: false)
-                    client.insertText(displayItems[displayIdx].text, replacementRange: NSRange(location: NSNotFound, length: 0))
-                    hud.hide()
+                    self.clearCompositionUI(client: client, clearMarkedText: false)
+                    self.shadowBuffer = ""
+                    client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
                     return
                 }
                 self.updateRimePrivacy(client)
@@ -1752,7 +1786,7 @@ public final class TypeFlowInputController: IMKInputController {
         let config = ConfigStore.shared.config
 
         let rimeStatusTitle = RimeEngine.shared.isAvailable
-            ? "本地引擎：Rime 已就绪 (<10ms)"
+            ? "本地引擎：Rime 已就绪（\(config.pinyinScheme.shortTitle)）"
             : "本地引擎：未加载 librime"
         let rimeHeader = NSMenuItem(title: rimeStatusTitle, action: nil, keyEquivalent: "")
         rimeHeader.isEnabled = false

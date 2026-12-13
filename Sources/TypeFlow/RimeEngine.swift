@@ -462,6 +462,269 @@ public final class RimeEngine {
         }.joined(separator: "\n")
     }
 
+    static func spellerAlphabet(for scheme: PinyinScheme) -> String {
+        switch scheme {
+        case .quanpin, .flypy, .ziranma:
+            return "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA"
+        case .mspy, .sogou:
+            return "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA;"
+        }
+    }
+
+    static func spellerAlgebra(
+        scheme: PinyinScheme,
+        strictPinyin: Bool,
+        fuzzy: FuzzyPinyinOptions = .default,
+        typoPatch: String? = nil
+    ) -> [String] {
+        switch scheme {
+        case .quanpin:
+            var rules = [
+                // 兼容 v/u 互换（如 lv -> lu）
+                "derive/^([nl])ve$/$1ue/",
+                "derive/^([jqxy])u/$1v/",
+                // 简拼（声母缩写）
+                "abbrev/^([a-z]).+$/$1/",
+                "abbrev/^([zcs]h).+$/$1/"
+            ]
+            if !strictPinyin {
+                // 常见盲打顺手错拼纠错
+                rules.append(contentsOf: [
+                    "derive/([aeiou])ng$/$1gn/",
+                    "derive/([dtngkhrzcs])o(u|ng)$/$1o/",
+                    "derive/ao$/oa/",
+                    "derive/([iu])a(o|ng?)$/a$1$2/",
+                    "derive/([a-z])ing$/$1ign/",
+                    "derive/([a-z])ian$/$1ain/",
+                    "derive/([a-z])uan$/$1aun/",
+                    "derive/([a-z])ang$/$1agn/"
+                ])
+                // 细分模糊音容错
+                if fuzzy.zhChSh {
+                    rules.append(contentsOf: [
+                        "derive/^([zcs])h/$1/",
+                        "derive/^([zcs])([^h])/$1h$2/"
+                    ])
+                }
+                if fuzzy.nasal {
+                    rules.append(contentsOf: [
+                        "derive/([aei])n$/$1ng/",
+                        "derive/([aei])ng$/$1n/",
+                        "derive/ong$/on/"
+                    ])
+                }
+                if fuzzy.ln {
+                    rules.append(contentsOf: [
+                        "derive/^l/n/",
+                        "derive/^n/l/"
+                    ])
+                }
+                if fuzzy.fh {
+                    rules.append(contentsOf: [
+                        "derive/^f/h/",
+                        "derive/^h/f/"
+                    ])
+                }
+                if fuzzy.rl {
+                    rules.append(contentsOf: [
+                        "derive/^r/l/",
+                        "derive/^l/r/"
+                    ])
+                }
+                if fuzzy.iangUang {
+                    rules.append(contentsOf: [
+                        "derive/([iu])an$/$1ang/",
+                        "derive/([iu])ang$/$1an/"
+                    ])
+                }
+                if let patch = typoPatch {
+                    let learned = patch.components(separatedBy: .newlines).compactMap { line -> String? in
+                        guard line.range(of: #"^    - derive/[a-z]+\$?/[a-z]+/$"#, options: .regularExpression) != nil else {
+                            return nil
+                        }
+                        return String(line.dropFirst(6))
+                    }
+                    rules.append(contentsOf: learned)
+                }
+            }
+            return rules
+
+        case .flypy:
+            // 小鹤双拼（基于 rime-ice double_pinyin_flypy 标准代数规则）
+            return [
+                "erase/^xx$/",
+                "derive/^([jqxy])u$/$1v/",
+                "xform/^([aoe])(ng)?$/$1$1$2/",
+                "xform/^sh/U/",
+                "xform/^ch/I/",
+                "xform/^zh/V/",
+                "xform/iu$/Q/",
+                "xform/(.)ei$/$1W/",
+                "xform/uan$/R/",
+                "xform/[uv]e$/T/",
+                "xform/un$/Y/",
+                "xform/uo$/O/",
+                "xform/ie$/P/",
+                "xform/(.)i?ong$/$1S/",
+                "xform/ing$|uai$/K/",
+                "xform/(.)ai$/$1D/",
+                "xform/(.)en$/$1F/",
+                "xform/(.)eng$/$1G/",
+                "xform/[iu]ang$/L/",
+                "xform/(.)ang$/$1H/",
+                "xform/ian$/M/",
+                "xform/(.)an$/$1J/",
+                "xform/(.)ou$/$1Z/",
+                "xform/[iu]a$/X/",
+                "xform/iao$/N/",
+                "xform/(.)ao$/$1C/",
+                "xform/ui$/V/",
+                "xform/in$/B/",
+                "xlit/QWRTYUIOPSDFGHJKLZXCVBNM/qwrtyuiopsdfghjklzxcvbnm/"
+            ]
+
+        case .ziranma:
+            // 自然码双拼（基于 rime-ice double_pinyin 标准代数规则）
+            return [
+                "erase/^xx$/",
+                "derive/^([jqxy])u$/$1v/",
+                "xform/^([aoe])(ng)?$/$1$1$2/",
+                "xform/^sh/U/",
+                "xform/^ch/I/",
+                "xform/^zh/V/",
+                "xform/iu$/Q/",
+                "xform/[iu]a$/W/",
+                "xform/uan$/R/",
+                "xform/[uv]e$/T/",
+                "xform/ing$|uai$/Y/",
+                "xform/uo$/O/",
+                "xform/un$/P/",
+                "xform/(.)i?ong$/$1S/",
+                "xform/[iu]ang$/D/",
+                "xform/(.)en$/$1F/",
+                "xform/(.)eng$/$1G/",
+                "xform/(.)ang$/$1H/",
+                "xform/ian$/M/",
+                "xform/(.)an$/$1J/",
+                "xform/iao$/C/",
+                "xform/(.)ao$/$1K/",
+                "xform/(.)ai$/$1L/",
+                "xform/(.)ei$/$1Z/",
+                "xform/ie$/X/",
+                "xform/ui$/V/",
+                "xform/(.)ou$/$1B/",
+                "xform/in$/N/",
+                "xlit/QWRTYUIOPSDFGHJKLZXCVBNM/qwrtyuiopsdfghjklzxcvbnm/"
+            ]
+
+        case .mspy:
+            // 微软双拼（基于 rime-ice double_pinyin_mspy 标准代数规则）
+            return [
+                "erase/^xx$/",
+                "derive/^([nl])ve$/$1ue/",
+                "xform/^([aoe].*)$/O$1/",
+                "xform/^sh/U/",
+                "xform/^ch/I/",
+                "xform/^zh/V/",
+                "xform/iu$/Q/",
+                "xform/[iu]a$/W/",
+                "xform/er$|uan$/R/",
+                "xform/ue$/T/",
+                "xform/uai$|v$/Y/",
+                "xform/uo$/O/",
+                "xform/un$/P/",
+                "xform/i?ong$/S/",
+                "xform/[iu]ang$/D/",
+                "xform/en$/F/",
+                "xform/eng$/G/",
+                "xform/ang$/H/",
+                "xform/ian$/M/",
+                "xform/an$/J/",
+                "xform/iao$/C/",
+                "xform/ao$/K/",
+                "xform/ai$/L/",
+                "xform/ei$/Z/",
+                "xform/ie$/X/",
+                "xform/ui$|ve$/V/",
+                "xform/ou$/B/",
+                "xform/in$/N/",
+                "xform/ing$/;/",
+                "xlit/QWRTYUIOPSDFGHJKLZXCVBNM/qwrtyuiopsdfghjklzxcvbnm/"
+            ]
+
+        case .sogou:
+            // 搜狗双拼（基于标准搜狗双拼代数规则）
+            return [
+                "erase/^xx$/",
+                "derive/^([nl])v$/$1Y/",
+                "xform/^([aoe].*)$/O$1/",
+                "xform/^sh/U/",
+                "xform/^ch/I/",
+                "xform/^zh/V/",
+                "xform/iu$/Q/",
+                "xform/[iu]a$/W/",
+                "xform/er$|uan$/R/",
+                "xform/[uv]e$/T/",
+                "xform/uai$/Y/",
+                "xform/uo$/O/",
+                "xform/un$/P/",
+                "xform/i?ong$/S/",
+                "xform/[iu]ang$/D/",
+                "xform/en$/F/",
+                "xform/eng$/G/",
+                "xform/ang$/H/",
+                "xform/ian$/M/",
+                "xform/an$/J/",
+                "xform/iao$/C/",
+                "xform/ao$/K/",
+                "xform/ai$/L/",
+                "xform/ei$/Z/",
+                "xform/ie$/X/",
+                "xform/ui$/V/",
+                "xform/ou$/B/",
+                "xform/in$/N/",
+                "xform/ing$/;/",
+                "xlit/QWRTYUIOPSDFGHJKLZXCVBNM/qwrtyuiopsdfghjklzxcvbnm/"
+            ]
+        }
+    }
+
+    static func prepareSchema(
+        _ baseSchema: String,
+        scheme: PinyinScheme,
+        strictPinyin: Bool,
+        fuzzy: FuzzyPinyinOptions = .default,
+        typoPatch: String? = nil,
+        usePersonal: Bool = true
+    ) -> String {
+        var schema = baseSchema
+        if let nameRange = schema.range(of: "  name: TypeFlow 全拼") {
+            schema.replaceSubrange(nameRange, with: "  name: TypeFlow \(scheme.displayName)")
+        }
+        if let spellerStart = schema.range(of: "speller:\n"),
+           let translatorStart = schema.range(of: "# 主翻译器") {
+            let alphabet = spellerAlphabet(for: scheme)
+            let algebraLines = spellerAlgebra(
+                scheme: scheme,
+                strictPinyin: strictPinyin,
+                fuzzy: fuzzy,
+                typoPatch: typoPatch
+            ).map { "    - \($0)" }.joined(separator: "\n")
+            let spellerSection = """
+            speller:
+              alphabet: \(alphabet)
+              initials: zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA
+              delimiter: " '"
+              algebra:
+            \(algebraLines)
+
+
+            """
+            schema.replaceSubrange(spellerStart.lowerBound..<translatorStart.lowerBound, with: spellerSection)
+        }
+        return preparePersonalSchema(schema, usePersonal: usePersonal)
+    }
+
     private func prepareDirectoriesAndConfigs() -> Bool {
         let fm = FileManager.default
         try? fm.createDirectory(at: userDataDir, withIntermediateDirectories: true)
@@ -485,22 +748,24 @@ public final class RimeEngine {
             let src = bundledRime.appendingPathComponent(name)
             let dst = userDataDir.appendingPathComponent(name)
             guard fm.fileExists(atPath: src.path) else { continue }
-            if name == "typeflow_pinyin.schema.yaml", var schema = try? String(contentsOf: src, encoding: .utf8),
-               let start = schema.range(of: "    # 常见盲打"), let end = schema.range(of: "# 主翻译器") {
-                if AppEnvironment.defaults.bool(forKey: "typeflow.strictPinyin") {
-                    schema.removeSubrange(start.lowerBound..<end.lowerBound)
-                } else if let patch = try? String(contentsOf: userDataDir.appendingPathComponent("typeflow_typo.custom.yaml"), encoding: .utf8) {
-                    let rules = patch.components(separatedBy: .newlines).filter {
-                        $0.range(of: #"^    - derive/[a-z]+\$?/[a-z]+/$"#, options: .regularExpression) != nil
-                    }
-                    schema.insert(contentsOf: rules.joined(separator: "\n") + "\n", at: end.lowerBound)
-                }
+            if name == "typeflow_pinyin.schema.yaml", let baseSchema = try? String(contentsOf: src, encoding: .utf8) {
+                let config = ConfigStore.shared.config
+                let strict = AppEnvironment.defaults.bool(forKey: "typeflow.strictPinyin")
+                let typoPatch = try? String(contentsOf: userDataDir.appendingPathComponent("typeflow_typo.custom.yaml"), encoding: .utf8)
                 let dictionary = userDataDir.appendingPathComponent("typeflow_user.dict.yaml")
                 usePersonal = (try? String(contentsOf: dictionary, encoding: .utf8)).map(Self.hasUserEntries) ?? false
-                schema = Self.preparePersonalSchema(schema, usePersonal: usePersonal)
+                let schema = Self.prepareSchema(
+                    baseSchema,
+                    scheme: config.pinyinScheme,
+                    strictPinyin: strict,
+                    fuzzy: config.fuzzyPinyinOptions,
+                    typoPatch: typoPatch,
+                    usePersonal: usePersonal
+                )
                 if (try? String(contentsOf: dst, encoding: .utf8)) != schema {
-                    // Rime compares seconds. A rapid delete and re-add must invalidate the last generated schema.
+                    // Rime compares seconds. A rapid delete and re-add must invalidate the last generated schema & prism.
                     try? fm.removeItem(at: userDataDir.appendingPathComponent("build/" + name))
+                    try? fm.removeItem(at: userDataDir.appendingPathComponent("build/typeflow_pinyin.prism.bin"))
                     try? schema.write(to: dst, atomically: true, encoding: .utf8)
                 }
                 continue
