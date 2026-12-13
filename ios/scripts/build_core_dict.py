@@ -831,6 +831,24 @@ def main() -> int:
     repo = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--format",
+        choices=("binary", "tsv"),
+        default="binary",
+        help="Output format: 'binary' (mmap typeflow_dict.bin + typeflow_bigram.bin) or legacy 'tsv'",
+    )
+    parser.add_argument(
+        "--rime-assets-dir",
+        type=Path,
+        default=repo / "build/rime-assets",
+        help="Root directory of rime-assets (used by --format binary)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=repo / "ios/Shared/Resources",
+        help="Output directory for binary dictionaries (used by --format binary)",
+    )
+    parser.add_argument(
         "--char-dict",
         type=Path,
         default=repo / "build/rime-assets/cn_dicts/8105.dict.yaml",
@@ -868,6 +886,18 @@ def main() -> int:
     )
     parser.add_argument("--max-en-words", type=int, default=6000)
     args = parser.parse_args()
+
+    if args.format == "binary":
+        from build_ios_binary_dicts import main as build_binary_main
+
+        return build_binary_main(
+            [
+                "--rime-assets-dir",
+                str(args.rime_assets_dir),
+                "--output-dir",
+                str(args.output_dir),
+            ]
+        )
 
     if not args.char_dict.exists() or not args.base_dict.exists():
         print(
