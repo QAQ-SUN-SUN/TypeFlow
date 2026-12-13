@@ -36,8 +36,74 @@ internal sealed record SyncedClipboardItem(
     public string DisplayMeta => $"{DisplaySource} · {DisplayTime}";
 }
 
+internal static class ClipboardCrypto
+{
+    private const int NonceSize = 12;
+    private const int TagSize = 16;
+
+    internal static byte[] DeriveKey(string? token)
+    {
+        var secret = (token ?? "").Trim();
+        var seed = "typeflow-clipboard-e2ee-v1\n" + (secret.Length == 0 ? "local-default" : secret);
+        return SHA256.HashData(Encoding.UTF8.GetBytes(seed));
+    }
+
+    internal static string HmacHex(string text, string? token)
+    {
+        var key = DeriveKey(token);
+        var plain = Encoding.UTF8.GetBytes(text);
+        return Convert.ToHexString(HMACSHA256.HashData(key, plain)).ToLowerInvariant();
+    }
+
+    internal static string Encrypt(string text, string? token)
+    {
+        var key = DeriveKey(token);
+        var plain = Encoding.UTF8.GetBytes(text);
+        var nonce = RandomNumberGenerator.GetBytes(NonceSize);
+        var ct = new byte[plain.Length];
+        var tag = new byte[TagSize];
+        using (var aes = new AesGcm(key, TagSize))
+        {
+            aes.Encrypt(nonce, plain, ct, tag);
+        }
+
+        var combined = new byte[NonceSize + ct.Length + TagSize];
+        Buffer.BlockCopy(nonce, 0, combined, 0, NonceSize);
+        Buffer.BlockCopy(ct, 0, combined, NonceSize, ct.Length);
+        Buffer.BlockCopy(tag, 0, combined, NonceSize + ct.Length, TagSize);
+        return Convert.ToBase64String(combined);
+    }
+
+    internal static string? Decrypt(string? ciphertext, string? token)
+    {
+        if (string.IsNullOrWhiteSpace(ciphertext)) return null;
+        try
+        {
+            var raw = Convert.FromBase64String(ciphertext);
+            if (raw.Length < NonceSize + TagSize) return null;
+            var key = DeriveKey(token);
+            ReadOnlySpan<byte> nonce = raw.AsSpan(0, NonceSize);
+            ReadOnlySpan<byte> ct = raw.AsSpan(NonceSize, raw.Length - NonceSize - TagSize);
+            ReadOnlySpan<byte> tag = raw.AsSpan(raw.Length - TagSize, TagSize);
+            var plain = new byte[ct.Length];
+            using var aes = new AesGcm(key, TagSize);
+            aes.Decrypt(nonce, ct, tag, plain);
+            return Encoding.UTF8.GetString(plain);
+        }
+        catch (CryptographicException)
+        {
+            return null;
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
+    }
+}
+
 internal sealed class ClipboardSyncManager
 {
+    private const int EncryptionVersion = 1;
     private const int MaxClipboardLength = 4000;
     private const int InitialAutoApplyWindowSeconds = 120;
     private const int MaxItems = 20;
@@ -281,7 +347,7 @@ internal sealed class ClipboardSyncManager
     internal void CopyToLocalClipboard(string text)
     {
         if (string.IsNullOrEmpty(text)) return;
-        var hash = ComputeSha256(text);
+        var hash = ClipboardCrypto.HmacHex(text, _configProvider().AccessToken);
         var dispatcher = System.Windows.Application.Current?.Dispatcher;
         if (dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
         {
@@ -430,6 +496,8 @@ internal sealed class ClipboardSyncManager
 
     internal async Task UploadTextAsync(TypeFlowConfig cfg, string? text, bool explicitPush, CancellationToken ct = default)
     {
+        if (EnsureDestination(cfg)) RaiseItemsChanged();
+
         if (string.IsNullOrEmpty(text))
         {
             if (explicitPush)
@@ -450,14 +518,7 @@ internal sealed class ClipboardSyncManager
             return;
         }
 
-        if (LocalPrivacyGate.IsSensitive(text) || !LearningPolicy.AllowsText(cfg, text))
-        {
-            SetStatus("已拦截敏感或禁学剪贴板内容（未同步）");
-            RaiseItemsChanged();
-            return;
-        }
-
-        var hash = ComputeSha256(text);
+        var hash = ClipboardCrypto.HmacHex(text, cfg.AccessToken);
         if (!explicitPush)
         {
             lock (_gate)
@@ -481,9 +542,12 @@ internal sealed class ClipboardSyncManager
         try
         {
             var dest = LearningSyncManager.Destination(cfg);
+            var ciphertext = ClipboardCrypto.Encrypt(text, cfg.AccessToken);
             var payload = new
             {
-                text,
+                enc_v = EncryptionVersion,
+                ciphertext,
+                hash,
                 device_id = _deviceIdProvider(cfg),
                 device_name = GetDeviceName()
             };
@@ -500,37 +564,27 @@ internal sealed class ClipboardSyncManager
 
             using var doc = JsonDocument.Parse(body);
             var root = doc.RootElement;
-            bool droppedSensitive = root.TryGetProperty("dropped_sensitive", out var droppedProp) &&
-                droppedProp.ValueKind == JsonValueKind.True;
             long version = ReadInt64(root, "version");
             SyncedClipboardItem? uploaded = root.TryGetProperty("item", out var itemProp) &&
                 itemProp.ValueKind == JsonValueKind.Object
-                ? ParseItem(itemProp)
+                ? ParseItem(itemProp, cfg.AccessToken)
                 : null;
 
             lock (_gate)
             {
                 if (_destination != dest) return;
-                if (droppedSensitive)
+                _lastSyncedHash = !string.IsNullOrEmpty(uploaded?.Hash) ? uploaded.Hash : hash;
+                if (version > _serverVersion) _serverVersion = version;
+                if (uploaded != null)
                 {
-                    _lastSyncedHash = hash;
-                    _lastStatus = "主机已拦截敏感剪贴板内容（未保存）";
+                    _items.RemoveAll(existing =>
+                        string.Equals(existing.Id, uploaded.Id, StringComparison.Ordinal) ||
+                        (!string.IsNullOrEmpty(uploaded.Hash) &&
+                         string.Equals(existing.Hash, uploaded.Hash, StringComparison.OrdinalIgnoreCase)));
+                    _items.Insert(0, uploaded);
+                    if (_items.Count > MaxItems) _items.RemoveRange(MaxItems, _items.Count - MaxItems);
                 }
-                else
-                {
-                    _lastSyncedHash = !string.IsNullOrEmpty(uploaded?.Hash) ? uploaded.Hash : hash;
-                    if (version > _serverVersion) _serverVersion = version;
-                    if (uploaded != null)
-                    {
-                        _items.RemoveAll(existing =>
-                            string.Equals(existing.Id, uploaded.Id, StringComparison.Ordinal) ||
-                            (!string.IsNullOrEmpty(uploaded.Hash) &&
-                             string.Equals(existing.Hash, uploaded.Hash, StringComparison.OrdinalIgnoreCase)));
-                        _items.Insert(0, uploaded);
-                        if (_items.Count > MaxItems) _items.RemoveRange(MaxItems, _items.Count - MaxItems);
-                    }
-                    _lastStatus = $"已推送本机剪贴板 ({DateTime.Now:HH:mm:ss})";
-                }
+                _lastStatus = $"已加密推送本机剪贴板 ({DateTime.Now:HH:mm:ss})";
             }
             RaiseItemsChanged();
         }
@@ -609,7 +663,7 @@ internal sealed class ClipboardSyncManager
                 foreach (var entry in itemsEl.EnumerateArray())
                 {
                     if (entry.ValueKind != JsonValueKind.Object) continue;
-                    var item = ParseItem(entry);
+                    var item = ParseItem(entry, cfg.AccessToken);
                     if (item != null) parsed.Add(item);
                 }
             }
@@ -617,7 +671,7 @@ internal sealed class ClipboardSyncManager
             SyncedClipboardItem? latest = parsed.OrderByDescending(i => i.Ts).FirstOrDefault();
             var localDeviceId = _deviceIdProvider(cfg);
             string latestHash = latest != null
-                ? (!string.IsNullOrEmpty(latest.Hash) ? latest.Hash : ComputeSha256(latest.Text))
+                ? (!string.IsNullOrEmpty(latest.Hash) ? latest.Hash : ClipboardCrypto.HmacHex(latest.Text, cfg.AccessToken))
                 : "";
 
             bool shouldAutoApply = false;
@@ -625,8 +679,7 @@ internal sealed class ClipboardSyncManager
                 latest != null &&
                 !string.IsNullOrEmpty(latest.Text) &&
                 !string.Equals(latest.DeviceId, localDeviceId, StringComparison.Ordinal) &&
-                !string.Equals(latestHash, prevHash, StringComparison.OrdinalIgnoreCase) &&
-                !LocalPrivacyGate.IsSensitive(latest.Text))
+                !string.Equals(latestHash, prevHash, StringComparison.OrdinalIgnoreCase))
             {
                 if (!wasInitialFetch)
                 {
@@ -697,21 +750,32 @@ internal sealed class ClipboardSyncManager
     private static string GetDeviceName() =>
         string.IsNullOrWhiteSpace(Environment.MachineName) ? "Windows" : Environment.MachineName;
 
-    internal static string ComputeSha256(string text) =>
-        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+    private static string BuildPreview(string text)
+    {
+        var single = text.Replace("\r", " ").Replace("\n", " ").Trim();
+        return single.Length > 100 ? single[..100] + "…" : single;
+    }
 
-    private static SyncedClipboardItem? ParseItem(JsonElement el)
+    private static SyncedClipboardItem? ParseItem(JsonElement el, string? accessToken)
     {
         var id = ReadString(el, "id");
-        var text = ReadString(el, "text");
-        if (string.IsNullOrEmpty(id) && string.IsNullOrEmpty(text)) return null;
-        var preview = ReadString(el, "preview");
+        long encV = ReadInt64(el, "enc_v");
+        var ciphertext = ReadString(el, "ciphertext");
+        if (encV != EncryptionVersion || string.IsNullOrWhiteSpace(ciphertext))
+            return null;
+
+        var text = ClipboardCrypto.Decrypt(ciphertext, accessToken);
+        if (string.IsNullOrEmpty(text))
+            return null;
+
         var hash = ReadString(el, "hash");
+        if (string.IsNullOrEmpty(hash))
+            hash = ClipboardCrypto.HmacHex(text, accessToken);
         var deviceId = ReadString(el, "device_id");
         var deviceName = ReadString(el, "device_name");
         long ts = ReadInt64(el, "ts");
         long expiresAt = ReadInt64(el, "expires_at");
-        return new SyncedClipboardItem(id, text, preview, hash, deviceId, deviceName, ts, expiresAt);
+        return new SyncedClipboardItem(id, text, BuildPreview(text), hash, deviceId, deviceName, ts, expiresAt);
     }
 
     private static string ReadString(JsonElement el, string name) =>

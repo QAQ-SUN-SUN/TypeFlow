@@ -8,6 +8,7 @@ and atomic os.replace for Windows/macOS/Linux safety.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
@@ -19,7 +20,6 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-import privacy_redactor
 import transform_log
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -512,15 +512,16 @@ class LexiconSyncStore:
 
 CLIPBOARD_TTL_SECONDS = 24 * 3600
 CLIPBOARD_MAX_ITEMS = 20
-CLIPBOARD_MAX_CHARS = 4000
-_INLINE_OTP_RE = re.compile(
-    r"(?:(?:验证码|校验码|动态码|安全码|otp|verification\s*code)[^\dA-Za-z]{0,12}\d{4,8}|(?<!\d)\d{4,8}[^\dA-Za-z]{0,12}(?:验证码|校验码|动态码|安全码|otp))",
-    re.IGNORECASE,
-)
+CLIPBOARD_MAX_CIPHERTEXT_B64 = 32768
+_CLIPBOARD_HASH_RE = re.compile(r"^[0-9a-fA-F]{16,128}$")
 
 
 class ClipboardSyncStore:
-    """Privacy-guarded cross-device text clipboard ring buffer persisted as JSON."""
+    """End-to-end encrypted (enc_v=1, AES-256-GCM) cross-device clipboard ring buffer.
+
+    The server stores only opaque client-encrypted ciphertext and keyed HMAC dedup hashes;
+    no plaintext or preview is ever inspected, redacted, logged, or persisted on disk.
+    """
 
     def __init__(
         self,
@@ -534,13 +535,6 @@ class ClipboardSyncStore:
         self._version = 0
         self._items: List[Dict[str, Any]] = []
         self._load()
-
-    def _custom_sensitive_terms(self) -> List[str]:
-        if not self._config_getter:
-            return []
-        cfg = self._config_getter() or {}
-        raw = cfg.get("sensitive_terms") or cfg.get("privacy_blocked_terms") or []
-        return [str(x).strip() for x in raw if str(x).strip()] if isinstance(raw, list) else []
 
     def update_data_dir(self, data_dir: Path) -> None:
         with self._lock:
@@ -561,7 +555,14 @@ class ClipboardSyncStore:
                 if isinstance(raw, dict):
                     self._version = max(0, int(raw.get("version", 0)))
                     items = raw.get("items", [])
-                    self._items = [dict(x) for x in items if isinstance(x, dict) and x.get("id") and x.get("text")]
+                    self._items = [
+                        dict(x) for x in items
+                        if isinstance(x, dict)
+                        and x.get("id")
+                        and int(x.get("enc_v", 0)) == 1
+                        and isinstance(x.get("ciphertext"), str)
+                        and x.get("ciphertext")
+                    ]
                 else:
                     self._version = 0
                     self._items = []
@@ -577,11 +578,6 @@ class ClipboardSyncStore:
         before = len(self._items)
         self._items = [it for it in self._items if float(it.get("expires_at", 0)) > now]
         return len(self._items) != before
-
-    @staticmethod
-    def _make_preview(text: str) -> str:
-        single = " ".join(text.split())
-        return single if len(single) <= 80 else single[:80] + "…"
 
     def list_items(self, since: int = 0, limit: int = CLIPBOARD_MAX_ITEMS) -> Dict[str, Any]:
         now = time.time()
@@ -605,40 +601,46 @@ class ClipboardSyncStore:
                 "items": [dict(x) for x in self._items[:cap]],
             }
 
-    def push_text(
+    def push_encrypted(
         self,
-        text: str,
+        enc_v: Any,
+        ciphertext: Any,
+        item_hash: Any = "",
         device_id: str = "",
         device_name: str = "",
     ) -> Dict[str, Any]:
-        if not isinstance(text, str):
-            raise ValueError("剪贴板内容必须为字符串")
-        cleaned = text.strip()
-        if not cleaned:
-            raise ValueError("剪贴板内容不能为空")
-        if len(cleaned) > CLIPBOARD_MAX_CHARS:
-            raise ValueError(f"剪贴板文本过长（最多 {CLIPBOARD_MAX_CHARS} 字符）")
+        try:
+            ver_num = int(enc_v)
+        except (TypeError, ValueError):
+            raise ValueError("剪贴板必须使用端到端加密（enc_v=1）")
+        if ver_num != 1:
+            raise ValueError("不支持的剪贴板加密版本，仅支持 enc_v=1")
+        if not isinstance(ciphertext, str) or not ciphertext.strip():
+            raise ValueError("缺少加密密文 ciphertext")
+        b64 = ciphertext.strip()
+        if len(b64) > CLIPBOARD_MAX_CIPHERTEXT_B64:
+            raise ValueError("剪贴板密文过大")
+        try:
+            raw_bytes = base64.b64decode(b64, validate=True)
+        except Exception:
+            raise ValueError("剪贴板密文不是有效的 Base64")
+        # AES-256-GCM combined payload requires at least 12-byte nonce + 16-byte auth tag
+        if len(raw_bytes) < 28:
+            raise ValueError("剪贴板密文长度不合法")
 
-        sensitive, _ = privacy_redactor.is_event_sensitive(
-            {"text": cleaned},
-            custom_terms=self._custom_sensitive_terms(),
-        )
-        if not sensitive and _INLINE_OTP_RE.search(cleaned):
-            sensitive = True
+        digest = str(item_hash or "").strip().lower()
+        if digest:
+            if not _CLIPBOARD_HASH_RE.fullmatch(digest):
+                raise ValueError("剪贴板去重摘要格式无效")
+        else:
+            digest = hashlib.sha256(raw_bytes).hexdigest()
+
         now = time.time()
         with self._lock:
             if self._prune_expired_locked(now):
                 self._version += 1
                 self._save_locked()
-            if sensitive:
-                return {
-                    "ok": True,
-                    "dropped_sensitive": True,
-                    "version": self._version,
-                    "item": None,
-                }
 
-            digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
             dev_id = str(device_id or "").strip()[:80] or "unknown"
             dev_name = str(device_name or "").strip()[:60] or dev_id
             now_int = int(now)
@@ -654,8 +656,8 @@ class ClipboardSyncStore:
 
             item = {
                 "id": existing_id or f"cb_{uuid.uuid4().hex[:12]}",
-                "text": cleaned,
-                "preview": self._make_preview(cleaned),
+                "enc_v": 1,
+                "ciphertext": b64,
                 "hash": digest,
                 "device_id": dev_id,
                 "device_name": dev_name,
@@ -667,7 +669,6 @@ class ClipboardSyncStore:
             self._save_locked()
             return {
                 "ok": True,
-                "dropped_sensitive": False,
                 "version": self._version,
                 "item": dict(item),
             }

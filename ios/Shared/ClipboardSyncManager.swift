@@ -1,7 +1,59 @@
+import CryptoKit
 import Foundation
 #if canImport(UIKit)
 import UIKit
 #endif
+
+public enum ClipboardCryptoError: LocalizedError {
+    case sealFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .sealFailed:
+            return "剪贴板端到端加密失败"
+        }
+    }
+}
+
+public enum ClipboardCrypto {
+    public static func deriveKey(token: String) -> SymmetricKey {
+        let secret = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let seed = "typeflow-clipboard-e2ee-v1\n" + (secret.isEmpty ? "local-default" : secret)
+        let digest = SHA256.hash(data: Data(seed.utf8))
+        return SymmetricKey(data: digest)
+    }
+
+    public static func hmacHex(_ text: String, token: String) -> String {
+        let key = deriveKey(token: token)
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(text.utf8), using: key)
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func encrypt(_ text: String, token: String) throws -> (ciphertext: String, hash: String) {
+        let key = deriveKey(token: token)
+        let plainData = Data(text.utf8)
+        let sealed = try AES.GCM.seal(plainData, using: key)
+        guard let combined = sealed.combined else {
+            throw ClipboardCryptoError.sealFailed
+        }
+        let ciphertext = combined.base64EncodedString()
+        let mac = HMAC<SHA256>.authenticationCode(for: plainData, using: key)
+        let hash = mac.map { String(format: "%02x", $0) }.joined()
+        return (ciphertext, hash)
+    }
+
+    public static func decrypt(_ ciphertext: String, token: String) -> String? {
+        guard let raw = Data(base64Encoded: ciphertext), raw.count >= 28 else {
+            return nil
+        }
+        let key = deriveKey(token: token)
+        guard let box = try? AES.GCM.SealedBox(combined: raw),
+              let plain = try? AES.GCM.open(box, using: key) else {
+            return nil
+        }
+        return String(data: plain, encoding: .utf8)
+    }
+}
 
 public struct SyncedClipboardItem: Codable, Identifiable, Equatable {
     public let id: String
@@ -70,23 +122,77 @@ public struct SyncedClipboardItem: Codable, Identifiable, Equatable {
     }
 }
 
+private struct WireClipboardItem: Codable, Equatable {
+    let id: String
+    let enc_v: Int
+    let ciphertext: String
+    let hash: String
+    let device_id: String
+    let device_name: String
+    let ts: Int
+    let expires_at: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, enc_v, ciphertext, hash, device_id, device_name, ts, expires_at
+    }
+
+    init(
+        id: String,
+        enc_v: Int,
+        ciphertext: String,
+        hash: String,
+        device_id: String,
+        device_name: String,
+        ts: Int,
+        expires_at: Int
+    ) {
+        self.id = id
+        self.enc_v = enc_v
+        self.ciphertext = ciphertext
+        self.hash = hash
+        self.device_id = device_id
+        self.device_name = device_name
+        self.ts = ts
+        self.expires_at = expires_at
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.enc_v = try c.decodeIfPresent(Int.self, forKey: .enc_v) ?? 0
+        self.ciphertext = try c.decodeIfPresent(String.self, forKey: .ciphertext) ?? ""
+        self.hash = try c.decodeIfPresent(String.self, forKey: .hash) ?? ""
+        self.device_id = try c.decodeIfPresent(String.self, forKey: .device_id) ?? ""
+        self.device_name = try c.decodeIfPresent(String.self, forKey: .device_name) ?? ""
+        self.ts = try c.decodeIfPresent(Int.self, forKey: .ts) ?? 0
+        self.expires_at = try c.decodeIfPresent(Int.self, forKey: .expires_at) ?? 0
+    }
+}
+
 private struct ClipboardCachePayload: Codable {
     var version: Int
-    var items: [SyncedClipboardItem]
+    var items: [WireClipboardItem]
+}
+
+private struct ClipboardPushRequest: Encodable {
+    let enc_v: Int
+    let ciphertext: String
+    let hash: String
+    let device_id: String
+    let device_name: String
 }
 
 private struct ClipboardListResponse: Decodable {
     let ok: Bool?
     let not_modified: Bool?
     let version: Int?
-    let items: [SyncedClipboardItem]?
+    let items: [WireClipboardItem]?
 }
 
 private struct ClipboardPushResponse: Decodable {
     let ok: Bool?
-    let dropped_sensitive: Bool?
     let version: Int?
-    let item: SyncedClipboardItem?
+    let item: WireClipboardItem?
 }
 
 private struct ClipboardDeleteResponse: Decodable {
@@ -111,7 +217,9 @@ public final class ClipboardSyncManager: ObservableObject {
 
     private let session: URLSession
     private var scope: String
+    private var currentToken: String
     private var version: Int = 0
+    private var wireItems: [WireClipboardItem] = []
     private var lastLoadedModDate: Date?
 
     private var cacheURL: URL {
@@ -142,21 +250,26 @@ public final class ClipboardSyncManager: ObservableObject {
         cfg.timeoutIntervalForRequest = 10
         cfg.timeoutIntervalForResource = 15
         self.session = URLSession(configuration: cfg, delegate: HostRedirectPolicy(), delegateQueue: nil)
-        self.scope = ConfigStore.shared.config.learningScope
-        loadCache()
+        let initialConfig = ConfigStore.shared.config
+        self.scope = initialConfig.learningScope
+        self.currentToken = initialConfig.accessToken
+        loadCache(token: initialConfig.accessToken)
     }
 
     public func refreshScopeIfNeeded(config: TypeFlowConfig) {
         let nextScope = config.learningScope
-        if nextScope != scope {
+        let nextToken = config.accessToken
+        if nextScope != scope || nextToken != currentToken {
             scope = nextScope
+            currentToken = nextToken
             version = 0
+            wireItems = []
             items = []
             lastLoadedModDate = nil
             lastStatus = "未同步"
-            loadCache()
+            loadCache(token: nextToken)
         } else {
-            reloadCacheIfChanged()
+            reloadCacheIfChanged(token: nextToken)
         }
     }
 
@@ -174,6 +287,7 @@ public final class ClipboardSyncManager: ObservableObject {
         }
 
         let targetScope = scope
+        let token = config.accessToken
         isSyncing = true
         defer { isSyncing = false }
 
@@ -188,7 +302,7 @@ public final class ClipboardSyncManager: ObservableObject {
             return
         }
 
-        let req = authorizedRequest(url: url, method: "GET", token: config.accessToken, client: client)
+        let req = authorizedRequest(url: url, method: "GET", token: token, client: client)
         do {
             let (data, response) = try await session.data(for: req)
             guard scope == targetScope else { return }
@@ -197,7 +311,7 @@ public final class ClipboardSyncManager: ObservableObject {
                 return
             }
             if http.statusCode == 304 {
-                pruneExpiredLocalItems()
+                pruneExpiredLocalItems(token: token)
                 if !silent || lastStatus == "未同步" {
                     lastStatus = statusText(count: items.count)
                 }
@@ -216,9 +330,11 @@ public final class ClipboardSyncManager: ObservableObject {
                 version = max(force ? 0 : version, remoteVer)
             }
             if decoded.not_modified == true {
-                pruneExpiredLocalItems()
+                pruneExpiredLocalItems(token: token)
             } else if let remoteItems = decoded.items {
-                items = filterUnexpired(remoteItems)
+                let validWire = filterUnexpiredWire(remoteItems).filter { $0.enc_v == 1 && !$0.ciphertext.isEmpty }
+                wireItems = validWire
+                items = decryptItems(validWire, token: token)
                 saveCache()
             }
             lastStatus = statusText(count: items.count)
@@ -244,10 +360,6 @@ public final class ClipboardSyncManager: ObservableObject {
             lastStatus = "内容超过 4000 字，未上传"
             return (false, "内容超过 4000 字，未上传")
         }
-        if LocalPrivacyRedactor.shouldDropEvent(fields: [text]) || !config.permitsLearning([text]) {
-            lastStatus = "已拦截敏感内容"
-            return (false, "已拦截敏感内容")
-        }
         guard let base = HostEndpoint.base(config.hostURL) else {
             let msg = HostClientError.invalidHostURL.localizedDescription
             lastStatus = msg
@@ -255,18 +367,22 @@ public final class ClipboardSyncManager: ObservableObject {
         }
 
         let targetScope = scope
+        let token = config.accessToken
         var req = authorizedRequest(
             url: base.appendingPathComponent("v1/clipboard"),
             method: "POST",
-            token: config.accessToken,
+            token: token,
             client: client
         )
-        let payload: [String: String] = [
-            "text": text,
-            "device_id": deviceID,
-            "device_name": deviceName
-        ]
         do {
+            let encrypted = try ClipboardCrypto.encrypt(text, token: token)
+            let payload = ClipboardPushRequest(
+                enc_v: 1,
+                ciphertext: encrypted.ciphertext,
+                hash: encrypted.hash,
+                device_id: deviceID,
+                device_name: deviceName
+            )
             req.httpBody = try JSONEncoder().encode(payload)
             let (data, response) = try await session.data(for: req)
             guard scope == targetScope else { return (false, "主机已切换") }
@@ -283,21 +399,28 @@ public final class ClipboardSyncManager: ObservableObject {
             }
 
             let decoded = try JSONDecoder().decode(ClipboardPushResponse.self, from: data)
-            if decoded.dropped_sensitive == true {
-                lastStatus = "已拦截敏感内容"
-                return (false, "已拦截敏感内容")
-            }
             if let remoteVer = decoded.version {
                 version = max(version, remoteVer)
             }
             if let pushed = decoded.item {
-                var updated = items.filter { existing in
-                    if existing.id == pushed.id { return false }
-                    if !pushed.hash.isEmpty && existing.hash == pushed.hash { return false }
+                let normalizedWire = WireClipboardItem(
+                    id: pushed.id,
+                    enc_v: pushed.enc_v == 0 ? 1 : pushed.enc_v,
+                    ciphertext: pushed.ciphertext.isEmpty ? encrypted.ciphertext : pushed.ciphertext,
+                    hash: pushed.hash.isEmpty ? encrypted.hash : pushed.hash,
+                    device_id: pushed.device_id.isEmpty ? deviceID : pushed.device_id,
+                    device_name: pushed.device_name.isEmpty ? deviceName : pushed.device_name,
+                    ts: pushed.ts > 0 ? pushed.ts : Int(Date().timeIntervalSince1970),
+                    expires_at: pushed.expires_at
+                )
+                var updatedWire = wireItems.filter { existing in
+                    if existing.id == normalizedWire.id { return false }
+                    if !normalizedWire.hash.isEmpty && existing.hash == normalizedWire.hash { return false }
                     return true
                 }
-                updated.insert(pushed, at: 0)
-                items = Array(filterUnexpired(updated).prefix(20))
+                updatedWire.insert(normalizedWire, at: 0)
+                wireItems = Array(filterUnexpiredWire(updatedWire).prefix(20))
+                items = decryptItems(wireItems, token: token)
                 saveCache()
             } else {
                 await syncNow(config: config, force: true, silent: true, client: client)
@@ -331,6 +454,7 @@ public final class ClipboardSyncManager: ObservableObject {
                    let remoteVer = decoded.version {
                     version = max(version, remoteVer)
                 }
+                wireItems.removeAll { $0.id == id }
                 items.removeAll { $0.id == id }
                 saveCache()
                 lastStatus = "已删除"
@@ -370,6 +494,7 @@ public final class ClipboardSyncManager: ObservableObject {
                let remoteVer = decoded.version {
                 version = max(version, remoteVer)
             }
+            wireItems = []
             items = []
             saveCache()
             lastStatus = "已清空云端剪贴板"
@@ -378,7 +503,7 @@ public final class ClipboardSyncManager: ObservableObject {
         }
     }
 
-    // MARK: - Helpers & Local Cache
+    // MARK: - Helpers & Encrypted Local Cache
 
     private func authorizedRequest(url: URL, method: String, token: String, client: String) -> URLRequest {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
@@ -397,36 +522,69 @@ public final class ClipboardSyncManager: ObservableObject {
         return count == 0 ? "暂无跨端剪贴板内容（\(timeStr)）" : "已同步 \(count) 条（\(timeStr)）"
     }
 
-    private func filterUnexpired(_ list: [SyncedClipboardItem]) -> [SyncedClipboardItem] {
+    private static func makePreview(_ text: String, maxLength: Int = 120) -> String {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if normalized.count <= maxLength {
+            return normalized
+        }
+        return String(normalized.prefix(maxLength)) + "…"
+    }
+
+    private func filterUnexpiredWire(_ list: [WireClipboardItem]) -> [WireClipboardItem] {
         let now = Int(Date().timeIntervalSince1970)
         return list.filter { $0.expires_at <= 0 || $0.expires_at > now }
     }
 
-    private func pruneExpiredLocalItems() {
-        let filtered = filterUnexpired(items)
-        if filtered.count != items.count {
-            items = filtered
+    private func decryptItems(_ list: [WireClipboardItem], token: String) -> [SyncedClipboardItem] {
+        list.compactMap { wire in
+            guard wire.enc_v == 1, !wire.ciphertext.isEmpty else { return nil }
+            guard let plain = ClipboardCrypto.decrypt(wire.ciphertext, token: token) else { return nil }
+            return SyncedClipboardItem(
+                id: wire.id,
+                text: plain,
+                preview: Self.makePreview(plain),
+                hash: wire.hash,
+                device_id: wire.device_id,
+                device_name: wire.device_name,
+                ts: wire.ts,
+                expires_at: wire.expires_at
+            )
+        }
+    }
+
+    private func pruneExpiredLocalItems(token: String) {
+        let filtered = filterUnexpiredWire(wireItems)
+        if filtered.count != wireItems.count {
+            wireItems = filtered
+            items = decryptItems(filtered, token: token)
             saveCache()
         }
     }
 
-    private func reloadCacheIfChanged() {
+    private func reloadCacheIfChanged(token: String) {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: cacheURL.path),
               let modDate = attrs[.modificationDate] as? Date else {
             return
         }
         if lastLoadedModDate == nil || modDate > lastLoadedModDate! {
-            loadCache()
+            loadCache(token: token)
         }
     }
 
-    private func loadCache() {
+    private func loadCache(token: String) {
         guard let data = try? Data(contentsOf: cacheURL),
               let payload = try? JSONDecoder().decode(ClipboardCachePayload.self, from: data) else {
             return
         }
-        version = payload.version
-        items = filterUnexpired(payload.items)
+        let unexpired = filterUnexpiredWire(payload.items)
+        let validWire = unexpired.filter { $0.enc_v == 1 && !$0.ciphertext.isEmpty }
+        let hadLegacy = validWire.count != unexpired.count
+        version = hadLegacy ? 0 : payload.version
+        wireItems = validWire
+        items = decryptItems(validWire, token: token)
         if let attrs = try? FileManager.default.attributesOfItem(atPath: cacheURL.path),
            let modDate = attrs[.modificationDate] as? Date {
             lastLoadedModDate = modDate
@@ -436,7 +594,7 @@ public final class ClipboardSyncManager: ObservableObject {
     private func saveCache() {
         let dir = cacheURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let payload = ClipboardCachePayload(version: version, items: items)
+        let payload = ClipboardCachePayload(version: version, items: wireItems)
         if let data = try? JSONEncoder().encode(payload) {
             try? data.write(to: cacheURL, options: .atomic)
             if let attrs = try? FileManager.default.attributesOfItem(atPath: cacheURL.path),
