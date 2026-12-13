@@ -56,6 +56,16 @@ public final class LocalPinyinEngine {
     // Lightweight dictionary continuation index (1-char or 2-char Chinese prefix -> top 6 suffixes)
     private var nextWordContinuationMap: [String: [String]] = [:]
 
+    // Lightweight read-only next-letter transition tables for adaptive hit targets (< 300KB total)
+    private var pinyinNextCharWeights: [String: [Float]] = [:]
+    private var pinyinInitialFreq: [Float] = Array(repeating: 1.0 / 26.0, count: 26)
+    private var shuangpinInitialWeights: [PinyinScheme: [Float]] = [:]
+    private var shuangpinFinalWeights: [PinyinScheme: [Character: [Float]]] = [:]
+    private var englishPrefixNextChars: [String: [Float]] = [:]
+    private var englishBigramNextChars: [[Float]] = Array(repeating: Array(repeating: 1.0 / 26.0, count: 26), count: 26)
+
+    private static let uniformLetterProbs: [Float] = Array(repeating: 1.0 / 26.0, count: 26)
+
     // Exact 26 single-letter shortcodes from rime/typeflow_shortcodes.dict.yaml
     private static let singleLetterShortcodes: [String: String] = [
         "a": "啊", "b": "不", "c": "才", "d": "的", "e": "嗯",
@@ -80,14 +90,29 @@ public final class LocalPinyinEngine {
     private init() {}
 
     public func ensureLoaded() {
+        loadDictionaries(resourceDirectory: nil, forceReload: false)
+    }
+
+    public func loadFromResourceDirectory(_ directory: URL) {
+        loadDictionaries(resourceDirectory: directory, forceReload: true)
+    }
+
+    private func loadDictionaries(resourceDirectory: URL?, forceReload: Bool) {
         lock.lock()
-        if loaded {
+        if loaded && !forceReload {
             lock.unlock()
             return
         }
         lock.unlock()
 
-        guard let url = Self.locateDictionaryURL(),
+        let dictURL: URL?
+        if let dir = resourceDirectory {
+            dictURL = dir.appendingPathComponent("pinyin_core.tsv")
+        } else {
+            dictURL = Self.locateDictionaryURL()
+        }
+
+        guard let url = dictURL,
               let raw = try? String(contentsOf: url, encoding: .utf8) else {
             lock.lock()
             loaded = true
@@ -301,7 +326,17 @@ public final class LocalPinyinEngine {
         // Load compact mixed Chinese-English dictionary (en_core.tsv)
         var enExact: [String: [String]] = [:]
         var enPrefix: [String: [String]] = [:]
-        if let enURL = Self.locateResourceURL(name: "en_core", ext: "tsv"),
+        var enPrefixNext: [String: [Float]] = [:]
+        var enBigram: [[Float]] = Array(repeating: Array(repeating: 0, count: 26), count: 26)
+
+        let enURL: URL?
+        if let dir = resourceDirectory {
+            enURL = dir.appendingPathComponent("en_core.tsv")
+        } else {
+            enURL = Self.locateResourceURL(name: "en_core", ext: "tsv")
+        }
+
+        if let enURL,
            let enRaw = try? String(contentsOf: enURL, encoding: .utf8) {
             enExact.reserveCapacity(6400)
             var enKeysForPrefix: [(key: String, display: String, priority: Int)] = []
@@ -317,6 +352,33 @@ public final class LocalPinyinEngine {
                     let hasUpper = primary.contains(where: \.isUppercase)
                     let prio = hasUpper ? 0 : 1
                     enKeysForPrefix.append((key, primary, prio))
+                }
+
+                // Populate lightweight English prefix & 2-gram next-letter transition tables
+                let keyBytes = Array(key.utf8)
+                if keyBytes.allSatisfy({ $0 >= 97 && $0 <= 122 }) {
+                    let hasUpper = displays[0].contains(where: \.isUppercase)
+                    let wordWeight: Float = (hasUpper ? 1.4 : 1.0) * (keyBytes.count <= 6 ? 1.5 : 1.0)
+                    for i in 0..<(keyBytes.count - 1) {
+                        let a = Int(keyBytes[i] - 97)
+                        let b = Int(keyBytes[i + 1] - 97)
+                        enBigram[a][b] += wordWeight
+                    }
+                    let maxPre = min(3, keyBytes.count - 1)
+                    if maxPre >= 1 {
+                        for len in 1...maxPre {
+                            let pre = String(key.prefix(len))
+                            let nextIdx = Int(keyBytes[len] - 97)
+                            if var vec = enPrefixNext[pre] {
+                                vec[nextIdx] += wordWeight
+                                enPrefixNext[pre] = vec
+                            } else {
+                                var vec = Array(repeating: Float(0), count: 26)
+                                vec[nextIdx] = wordWeight
+                                enPrefixNext[pre] = vec
+                            }
+                        }
+                    }
                 }
             }
             enKeysForPrefix.sort { lhs, rhs in
@@ -339,6 +401,93 @@ public final class LocalPinyinEngine {
             }
         }
 
+        // Build lightweight read-only next-letter transition tables (Quanpin + 4 Shuangpin schemes)
+        var pyNextWeights: [String: [Float]] = [:]
+        pyNextWeights.reserveCapacity(600)
+        var pyInitFreq: [Float] = Array(repeating: 0, count: 26)
+        for syl in sortedSyllables {
+            let bytes = Array(syl.utf8)
+            guard !bytes.isEmpty, bytes.allSatisfy({ $0 >= 97 && $0 <= 122 }) else { continue }
+            let w = sqrt(Float(max(1, exact[syl]?.count ?? 1)))
+            pyInitFreq[Int(bytes[0] - 97)] += w
+            if bytes.count > 1 {
+                for len in 1..<bytes.count {
+                    let pre = String(syl.prefix(len))
+                    let nextIdx = Int(bytes[len] - 97)
+                    var vec = pyNextWeights[pre] ?? Array(repeating: Float(0), count: 26)
+                    vec[nextIdx] += w
+                    pyNextWeights[pre] = vec
+                }
+            }
+        }
+        Self.normalizeVectorInPlace(&pyInitFreq)
+        for key in Array(pyNextWeights.keys) {
+            if var vec = pyNextWeights[key] {
+                Self.normalizeVectorInPlace(&vec)
+                pyNextWeights[key] = vec
+            }
+        }
+
+        var spInitWeights: [PinyinScheme: [Float]] = [:]
+        var spFinalWeights: [PinyinScheme: [Character: [Float]]] = [:]
+        let alphabet: [Character] = Array("abcdefghijklmnopqrstuvwxyz")
+        for scheme in [PinyinScheme.flypy, .ziranma, .mspy, .sogou] {
+            var initVec = Array(repeating: Float(0), count: 26)
+            var finalMap: [Character: [Float]] = [:]
+            for (fi, first) in alphabet.enumerated() {
+                var finVec = Array(repeating: Float(0), count: 26)
+                var rowSum: Float = 0
+                for (si, second) in alphabet.enumerated() {
+                    let decoded = Self.decodeShuangpinPair(
+                        first: first,
+                        second: second,
+                        scheme: scheme,
+                        validSyllables: syllables
+                    )
+                    guard !decoded.isEmpty else { continue }
+                    var pairW: Float = 0
+                    for syl in decoded {
+                        pairW += sqrt(Float(max(1, exact[syl]?.count ?? 1)))
+                    }
+                    finVec[si] += pairW
+                    rowSum += pairW
+                }
+                if rowSum > 0 {
+                    initVec[fi] += rowSum
+                    Self.normalizeVectorInPlace(&finVec)
+                    finalMap[first] = finVec
+                }
+            }
+            Self.normalizeVectorInPlace(&initVec)
+            spInitWeights[scheme] = initVec
+            spFinalWeights[scheme] = finalMap
+        }
+
+        // Keep top 1600 highest-weight English prefixes so memory stays strictly < 300KB without alphabetical bias
+        if enPrefixNext.count > 1600 {
+            let ranked = enPrefixNext.map { (key: $0.key, total: $0.value.reduce(0, +)) }
+                .sorted { $0.total > $1.total }
+            var trimmed: [String: [Float]] = [:]
+            trimmed.reserveCapacity(1600)
+            for item in ranked.prefix(1600) {
+                if var vec = enPrefixNext[item.key] {
+                    Self.normalizeVectorInPlace(&vec)
+                    trimmed[item.key] = vec
+                }
+            }
+            enPrefixNext = trimmed
+        } else {
+            for key in Array(enPrefixNext.keys) {
+                if var vec = enPrefixNext[key] {
+                    Self.normalizeVectorInPlace(&vec)
+                    enPrefixNext[key] = vec
+                }
+            }
+        }
+        for i in 0..<26 {
+            Self.normalizeVectorInPlace(&enBigram[i])
+        }
+
         lock.lock()
         self.exactMap = exact
         self.exactRank = rankMap
@@ -352,6 +501,12 @@ public final class LocalPinyinEngine {
         self.englishExactMap = enExact
         self.englishPrefixMap = enPrefix
         self.nextWordContinuationMap = continuations
+        self.pinyinNextCharWeights = pyNextWeights
+        self.pinyinInitialFreq = pyInitFreq
+        self.shuangpinInitialWeights = spInitWeights
+        self.shuangpinFinalWeights = spFinalWeights
+        self.englishPrefixNextChars = enPrefixNext
+        self.englishBigramNextChars = enBigram
         self.loaded = true
         lock.unlock()
     }
@@ -450,6 +605,215 @@ public final class LocalPinyinEngine {
             if let d = t9Map[ch] { out.append(d) }
         }
         return out
+    }
+
+    // MARK: - Synchronous Microsecond Next-Letter Prediction (Adaptive Hit Targets)
+
+    private static func normalizeVectorInPlace(_ vec: inout [Float]) {
+        var sum: Float = 0
+        for v in vec { sum += v }
+        if sum > 1e-6 {
+            let inv = 1.0 / sum
+            for i in 0..<vec.count { vec[i] *= inv }
+        } else {
+            let u: Float = 1.0 / Float(max(1, vec.count))
+            for i in 0..<vec.count { vec[i] = u }
+        }
+    }
+
+    private static func finalizeWithFloor(_ raw: [Float], floor: Float = 0.008) -> [Float] {
+        var norm = raw
+        normalizeVectorInPlace(&norm)
+        let scale = max(0, 1.0 - floor * 26.0)
+        for i in 0..<26 {
+            norm[i] = floor + norm[i] * scale
+        }
+        return norm
+    }
+
+    private static func addWeighted(_ dst: inout [Float], _ src: [Float], weight: Float) {
+        guard src.count == 26, dst.count == 26 else { return }
+        for i in 0..<26 {
+            dst[i] += src[i] * weight
+        }
+    }
+
+    /// Non-blocking (< 0.05ms) synchronous next-letter probability predictor for the main thread.
+    /// Returns a 26-element normalized distribution (`a`...`z`, each >= 0.008) and context confidence in [0, 1].
+    public func predictNextLetterWeights(
+        composing: String,
+        isChineseMode: Bool,
+        scheme: PinyinScheme,
+        fuzzyOptions: FuzzyPinyinOptions
+    ) -> (probs: [Float], confidence: Float) {
+        guard lock.try() else {
+            return (Self.uniformLetterProbs, 0)
+        }
+        defer { lock.unlock() }
+
+        guard loaded else {
+            return (Self.uniformLetterProbs, 0)
+        }
+
+        let cleaned = composing.lowercased().filter { $0 >= "a" && $0 <= "z" }
+
+        // 1. Pure English mode
+        if !isChineseMode {
+            guard let lastChar = cleaned.last,
+                  let lastScalar = lastChar.unicodeScalars.first,
+                  lastScalar.value >= 97 && lastScalar.value <= 122 else {
+                return (Self.uniformLetterProbs, 0)
+            }
+            let lastIdx = Int(lastScalar.value - 97)
+            let bigram = englishBigramNextChars[lastIdx]
+            if cleaned.count <= 3, let preVec = englishPrefixNextChars[cleaned] {
+                var accum = Array(repeating: Float(0), count: 26)
+                Self.addWeighted(&accum, preVec, weight: 0.78)
+                Self.addWeighted(&accum, bigram, weight: 0.22)
+                return (Self.finalizeWithFloor(accum), 0.85)
+            }
+            // Longer English word: blend 3-char suffix if available, else bigram
+            if cleaned.count > 3 {
+                let tail3 = String(cleaned.suffix(3))
+                if let preVec = englishPrefixNextChars[tail3] {
+                    var accum = Array(repeating: Float(0), count: 26)
+                    Self.addWeighted(&accum, preVec, weight: 0.55)
+                    Self.addWeighted(&accum, bigram, weight: 0.45)
+                    return (Self.finalizeWithFloor(accum), 0.62)
+                }
+            }
+            return (Self.finalizeWithFloor(bigram), 0.48)
+        }
+
+        // 2. Chinese Shuangpin mode (strictly distinguishes initial slot vs final slot)
+        if scheme != .quanpin {
+            if cleaned.count % 2 == 0 {
+                let initVec = shuangpinInitialWeights[scheme] ?? Self.uniformLetterProbs
+                let conf: Float = cleaned.isEmpty ? 0.42 : 0.66
+                return (Self.finalizeWithFloor(initVec), conf)
+            } else if let initialKey = cleaned.last {
+                if let finVec = shuangpinFinalWeights[scheme]?[initialKey] {
+                    return (Self.finalizeWithFloor(finVec), 0.94)
+                }
+                // Fallback to English when typing non-shuangpin mixed English
+                if let preVec = englishPrefixNextChars[String(cleaned.suffix(min(4, cleaned.count)))] {
+                    return (Self.finalizeWithFloor(preVec), 0.50)
+                }
+                return (Self.uniformLetterProbs, 0.15)
+            }
+        }
+
+        // 3. Chinese Quanpin mode
+        if cleaned.isEmpty {
+            return (Self.finalizeWithFloor(pinyinInitialFreq), 0.40)
+        }
+
+        let chars = Array(cleaned)
+        let maxTail = min(6, chars.count)
+        var bestTail = ""
+        var bestTailHasNext = false
+        var bestTailIsComplete = false
+
+        for len in stride(from: maxTail, through: 1, by: -1) {
+            let slice = String(chars[(chars.count - len)...])
+            let hasNext = pinyinNextCharWeights[slice] != nil
+            let isComplete = validSyllables.contains(slice)
+            if hasNext || isComplete {
+                bestTail = slice
+                bestTailHasNext = hasNext
+                bestTailIsComplete = isComplete
+                break
+            }
+        }
+
+        // Seamless English fallback when composing is clearly a non-pinyin English prefix (e.g. "typ", "swi", "doc")
+        let isEntireCleanValidPrefixOrSyllable = (pinyinNextCharWeights[cleaned] != nil || validSyllables.contains(cleaned))
+        if bestTail.isEmpty || (cleaned.count >= 2 && cleaned.count <= 4 && !isEntireCleanValidPrefixOrSyllable && bestTail.count == 1 && englishPrefixNextChars[cleaned] != nil) {
+            let lookupKey = cleaned.count <= 4 ? cleaned : String(cleaned.suffix(4))
+            if let enPre = englishPrefixNextChars[lookupKey] {
+                var accum = Array(repeating: Float(0), count: 26)
+                Self.addWeighted(&accum, enPre, weight: 0.78)
+                if let lastVal = cleaned.last?.unicodeScalars.first?.value, lastVal >= 97 && lastVal <= 122 {
+                    Self.addWeighted(&accum, englishBigramNextChars[Int(lastVal - 97)], weight: 0.22)
+                }
+                return (Self.finalizeWithFloor(accum), 0.78)
+            }
+            if bestTail.isEmpty, let lastVal = cleaned.last?.unicodeScalars.first?.value, lastVal >= 97 && lastVal <= 122 {
+                return (Self.finalizeWithFloor(englishBigramNextChars[Int(lastVal - 97)]), 0.42)
+            }
+        }
+
+        var accum = Array(repeating: Float(0), count: 26)
+
+        // (a) Intra-syllable continuation
+        if bestTailHasNext, let nextVec = pinyinNextCharWeights[bestTail] {
+            Self.addWeighted(&accum, nextVec, weight: 0.76)
+        }
+
+        // (a.2) Fuzzy pinyin branches
+        if fuzzyOptions.enabled && !bestTail.isEmpty {
+            if fuzzyOptions.zhChSh {
+                if bestTail == "z" || bestTail == "c" || bestTail == "s" {
+                    if let retro = pinyinNextCharWeights[bestTail + "h"] {
+                        Self.addWeighted(&accum, retro, weight: 0.22)
+                    }
+                    accum[Int(Character("h").asciiValue! - 97)] += 0.22
+                } else if bestTail.hasPrefix("zh") || bestTail.hasPrefix("ch") || bestTail.hasPrefix("sh") {
+                    let flat = String(bestTail.prefix(1)) + String(bestTail.dropFirst(2))
+                    if let flatVec = pinyinNextCharWeights[flat] {
+                        Self.addWeighted(&accum, flatVec, weight: 0.20)
+                    }
+                }
+            }
+            if fuzzyOptions.nasal {
+                if bestTail.hasSuffix("an") || bestTail.hasSuffix("en") || bestTail.hasSuffix("in") || bestTail.hasSuffix("on") {
+                    accum[Int(Character("g").asciiValue! - 97)] += 0.35
+                }
+            }
+            if fuzzyOptions.ln {
+                if bestTail.hasPrefix("l"), let alt = pinyinNextCharWeights["n" + bestTail.dropFirst()] {
+                    Self.addWeighted(&accum, alt, weight: 0.22)
+                } else if bestTail.hasPrefix("n"), let alt = pinyinNextCharWeights["l" + bestTail.dropFirst()] {
+                    Self.addWeighted(&accum, alt, weight: 0.22)
+                }
+            }
+            if fuzzyOptions.fh {
+                if bestTail.hasPrefix("f"), let alt = pinyinNextCharWeights["h" + bestTail.dropFirst()] {
+                    Self.addWeighted(&accum, alt, weight: 0.22)
+                } else if bestTail.hasPrefix("h"), let alt = pinyinNextCharWeights["f" + bestTail.dropFirst()] {
+                    Self.addWeighted(&accum, alt, weight: 0.22)
+                }
+            }
+            if fuzzyOptions.rl {
+                if bestTail.hasPrefix("r"), let alt = pinyinNextCharWeights["l" + bestTail.dropFirst()] {
+                    Self.addWeighted(&accum, alt, weight: 0.22)
+                } else if bestTail.hasPrefix("l"), let alt = pinyinNextCharWeights["r" + bestTail.dropFirst()] {
+                    Self.addWeighted(&accum, alt, weight: 0.22)
+                }
+            }
+        }
+
+        // (b) Syllable boundary -> next syllable initial
+        if bestTailIsComplete {
+            let boundaryWeight: Float = bestTailHasNext ? 0.34 : 0.88
+            Self.addWeighted(&accum, pinyinInitialFreq, weight: boundaryWeight)
+        }
+
+        // (c) Abbreviated initials fallback (e.g. "n" -> "h" for "nh" 你好)
+        if bestTail.count == 1 {
+            Self.addWeighted(&accum, pinyinInitialFreq, weight: 0.24)
+        }
+
+        let confidence: Float
+        if bestTailHasNext && !bestTailIsComplete {
+            confidence = 0.92
+        } else if bestTailHasNext && bestTailIsComplete {
+            confidence = 0.72
+        } else {
+            confidence = 0.58
+        }
+
+        return (Self.finalizeWithFloor(accum), confidence)
     }
 
     // MARK: - Zero-Flicker Main-Thread Incremental Display
@@ -952,6 +1316,15 @@ public final class LocalPinyinEngine {
     }
 
     private func decodeShuangpinPair(first: Character, second: Character, scheme: PinyinScheme) -> [String] {
+        Self.decodeShuangpinPair(first: first, second: second, scheme: scheme, validSyllables: validSyllables)
+    }
+
+    private static func decodeShuangpinPair(
+        first: Character,
+        second: Character,
+        scheme: PinyinScheme,
+        validSyllables: Set<String>
+    ) -> [String] {
         var results: [String] = []
         let pairStr = String([first, second])
 

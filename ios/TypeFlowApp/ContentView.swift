@@ -499,6 +499,12 @@ private struct BehaviorSettingsView: View {
                     }
 
                     Toggle("程序员半角标点", isOn: $store.config.enableProgrammerPunctuation)
+                    Toggle("智能动态热区（26 键防误触）", isOn: $store.config.enableAdaptiveHitTarget)
+                    NavigationLink {
+                        AdaptiveTouchSettingsView(store: store)
+                    } label: {
+                        Label("动态热区与触控自适应校准", systemImage: "hand.tap")
+                    }
                     Toggle("按键音效（原生键盘声）", isOn: $store.config.enableKeyClicks)
                     Toggle("按键触感反馈 (Haptics)", isOn: $store.config.enableHaptics)
                 } header: {

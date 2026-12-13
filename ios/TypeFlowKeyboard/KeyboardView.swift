@@ -248,6 +248,84 @@ private final class ExpandedCandidateCell: UICollectionViewCell {
     }
 }
 
+// MARK: - Optional Lightweight Debug Overlay for Adaptive Hit Targets (Zero Overhead When Hidden)
+
+private final class AdaptiveVoronoiOverlayView: UIView {
+    private var keyGeometries: [AdaptiveLetterKeyGeometry] = []
+    private var nextLetterProbs: [Float] = []
+    private var anchorRatio: CGFloat = CGFloat(AdaptiveHitTargetEngine.defaultAnchorRatio)
+    private var canvasWidth: CGFloat = 0
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        isOpaque = false
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(
+        geometries: [AdaptiveLetterKeyGeometry],
+        probs: [Float],
+        anchorRatio: CGFloat,
+        canvasWidth: CGFloat
+    ) {
+        self.keyGeometries = geometries
+        self.nextLetterProbs = probs
+        self.anchorRatio = anchorRatio
+        self.canvasWidth = canvasWidth
+        setNeedsDisplay()
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard !isHidden, !keyGeometries.isEmpty, let ctx = UIGraphicsGetCurrentContext() else { return }
+
+        let engine = AdaptiveHitTargetEngine.shared
+        for key in keyGeometries {
+            let f = key.frame
+            guard f.width > 4, f.height > 4 else { continue }
+
+            // 1. Highlight high-probability next-letter keys
+            let prob: Float = {
+                guard nextLetterProbs.count >= 26,
+                      let scalar = key.char.unicodeScalars.first,
+                      scalar.value >= 97 && scalar.value <= 122 else { return 0 }
+                return nextLetterProbs[Int(scalar.value - 97)]
+            }()
+            if prob >= 0.06 {
+                let alpha = min(0.32, CGFloat(prob) * 0.9)
+                let highlightPath = UIBezierPath(roundedRect: f, cornerRadius: 6)
+                UIColor.systemBlue.withAlphaComponent(alpha).setFill()
+                highlightPath.fill()
+            }
+
+            // 2. Draw center Anchor safe-core rectangle
+            let insetX = f.width * (1.0 - anchorRatio) * 0.5
+            let insetY = f.height * (1.0 - anchorRatio) * 0.5
+            let anchorRect = f.insetBy(dx: insetX, dy: insetY)
+            ctx.setStrokeColor(UIColor.systemGreen.withAlphaComponent(0.55).cgColor)
+            ctx.setLineWidth(0.8)
+            ctx.stroke(anchorRect)
+
+            // 3. Draw effective MAP center offset vector & dot
+            let offset = engine.effectiveCenterOffset(for: key.char, keySize: f.size, canvasWidth: canvasWidth)
+            let geoCenter = CGPoint(x: f.midX, y: f.midY)
+            let effCenter = CGPoint(x: geoCenter.x + offset.x, y: geoCenter.y + offset.y)
+            if hypot(offset.x, offset.y) > 0.25 {
+                ctx.setStrokeColor(UIColor.systemOrange.withAlphaComponent(0.85).cgColor)
+                ctx.setLineWidth(1.2)
+                ctx.move(to: geoCenter)
+                ctx.addLine(to: effCenter)
+                ctx.strokePath()
+            }
+            ctx.setFillColor(UIColor.systemBlue.withAlphaComponent(0.85).cgColor)
+            ctx.fillEllipse(in: CGRect(x: effCenter.x - 2, y: effCenter.y - 2, width: 4, height: 4))
+        }
+    }
+}
+
 // MARK: - Unified 4-Row Multi-Touch Keyboard Canvas (Zero Dead Zones, Instant Touch-Down Commit)
 
 private final class NativeKeyboardCanvasView: UIView {
@@ -331,6 +409,7 @@ private final class NativeKeyboardCanvasView: UIView {
 
     var onKeyDownFeedback: (() -> Void)?
     var onCommitKey: ((String) -> Void)?
+    var onAdaptiveLetterCommitted: ((AdaptiveHitResolution, [Float], String, CGFloat) -> (probs: [Float], confidence: Float, contextSignature: String)?)?
     var onLeftModifierTap: (() -> Void)?
     var onDeleteOne: (() -> Void)?
     var onDeleteWordSwipe: (() -> Void)?
@@ -367,6 +446,15 @@ private final class NativeKeyboardCanvasView: UIView {
     private var lastStructureSignature: String = ""
     private var lastVisualSignature: String = ""
     private var lastLayoutSize: CGSize = .zero
+
+    // Adaptive hit-target state (updated synchronously between multi-touch letters)
+    private var adaptiveEnabled: Bool = false
+    private var adaptiveDebugOverlayEnabled: Bool = false
+    private var adaptiveNextLetterProbs: [Float] = []
+    private var adaptiveConfidence: Float = 0
+    private var adaptiveContextSignature: String = ""
+    private var cachedLetterGeometries: [AdaptiveLetterKeyGeometry] = []
+    private let adaptiveDebugOverlay = AdaptiveVoronoiOverlayView()
 
     // Measured 1:1 against native iOS 26/27 keyboard (43pt key height, 11pt row gap, bottom-aligned)
     private let keyH: CGFloat = 43.0
@@ -415,8 +503,58 @@ private final class NativeKeyboardCanvasView: UIView {
         clipsToBounds = false
 
         calloutContainer.addSubview(calloutLabel)
+        addSubview(adaptiveDebugOverlay)
         addSubview(calloutContainer)
         addSubview(variantBar)
+    }
+
+    func updateAdaptiveState(
+        enabled: Bool,
+        debugOverlay: Bool,
+        probs: [Float],
+        confidence: Float,
+        contextSignature: String
+    ) {
+        self.adaptiveEnabled = enabled
+        self.adaptiveDebugOverlayEnabled = debugOverlay
+        self.adaptiveNextLetterProbs = probs
+        self.adaptiveConfidence = confidence
+        self.adaptiveContextSignature = contextSignature
+        refreshAdaptiveDebugOverlay()
+    }
+
+    private func rebuildCachedLetterGeometries() {
+        guard showUpperRows, page == .letters else {
+            cachedLetterGeometries.removeAll(keepingCapacity: true)
+            return
+        }
+        var list: [AdaptiveLetterKeyGeometry] = []
+        list.reserveCapacity(26)
+        for (i, cell) in cells.enumerated() where cell.row < 3 {
+            if case .character(let ch) = cell.kind,
+               ch.count == 1,
+               let c = ch.lowercased().first,
+               c >= "a" && c <= "z" {
+                list.append(AdaptiveLetterKeyGeometry(index: i, char: c, frame: cell.frame))
+            }
+        }
+        cachedLetterGeometries = list
+    }
+
+    private func refreshAdaptiveDebugOverlay() {
+        let shouldShow = adaptiveDebugOverlayEnabled && adaptiveEnabled && page == .letters && showUpperRows && !cachedLetterGeometries.isEmpty
+        if adaptiveDebugOverlay.isHidden == shouldShow {
+            adaptiveDebugOverlay.isHidden = !shouldShow
+        }
+        guard shouldShow else { return }
+        adaptiveDebugOverlay.frame = bounds
+        let params = AdaptiveHitTargetEngine.shared.currentParameters(canvasWidth: bounds.width)
+        adaptiveDebugOverlay.update(
+            geometries: cachedLetterGeometries,
+            probs: adaptiveNextLetterProbs,
+            anchorRatio: CGFloat(params.anchorRatio),
+            canvasWidth: bounds.width
+        )
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -768,6 +906,8 @@ private final class NativeKeyboardCanvasView: UIView {
         }
 
         applyFrame(CGRect(x: x, y: r3Y, width: retW, height: keyH), at: idx)
+        rebuildCachedLetterGeometries()
+        refreshAdaptiveDebugOverlay()
     }
 
     private func labelFrame(for size: CGSize, text: String, font: UIFont?) -> CGRect {
@@ -911,7 +1051,38 @@ private final class NativeKeyboardCanvasView: UIView {
         let ordered = touches.sorted { $0.timestamp < $1.timestamp }
         for touch in ordered {
             let pt = touch.location(in: self)
-            guard let keyIdx = hitTestKeyIndex(at: pt), cells.indices.contains(keyIdx) else { continue }
+            guard let geoKeyIdx = hitTestKeyIndex(at: pt), cells.indices.contains(geoKeyIdx) else { continue }
+
+            var resolvedKeyIdx = geoKeyIdx
+            var adaptiveResolution: AdaptiveHitResolution?
+            let usedProbs = adaptiveNextLetterProbs
+            let usedContext = adaptiveContextSignature
+
+            // Strictly guard modifier/bottom keys: only invoke adaptive engine when geometric hit is a letter key
+            if adaptiveEnabled,
+               page == .letters,
+               showUpperRows,
+               !cachedLetterGeometries.isEmpty,
+               cells[geoKeyIdx].row < 3,
+               case .character(let geoCh) = cells[geoKeyIdx].kind,
+               geoCh.count == 1,
+               let lowerScalar = geoCh.lowercased().unicodeScalars.first,
+               (97...122).contains(lowerScalar.value),
+               let res = AdaptiveHitTargetEngine.shared.resolveLetterHit(
+                   point: pt,
+                   keys: cachedLetterGeometries,
+                   canvasWidth: bounds.width,
+                   nextLetterProbs: usedProbs,
+                   confidence: adaptiveConfidence,
+                   timestamp: now,
+                   contextSignature: usedContext
+               ),
+               cells.indices.contains(res.keyIndex) {
+                resolvedKeyIdx = res.keyIndex
+                adaptiveResolution = res
+            }
+
+            let keyIdx = resolvedKeyIdx
 
             switch cells[keyIdx].kind {
             case .character(let ch):
@@ -926,6 +1097,14 @@ private final class NativeKeyboardCanvasView: UIView {
                     scheduleLongPressIfAvailable(for: touch, tracked: tracked, keyIndex: keyIdx, keyText: ch)
                 } else {
                     onCommitKey?(ch)
+                    // Synchronously refresh next-letter weights immediately so a second thumb in the same 120Hz frame sees updated priors
+                    if let res = adaptiveResolution,
+                       let updated = onAdaptiveLetterCommitted?(res, usedProbs, usedContext, bounds.width) {
+                        adaptiveNextLetterProbs = updated.probs
+                        adaptiveConfidence = updated.confidence
+                        adaptiveContextSignature = updated.contextSignature
+                        refreshAdaptiveDebugOverlay()
+                    }
                 }
 
             case .shift:
@@ -1809,6 +1988,9 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
     var onRevertAI: (() -> Void)?
     var onCancelAI: (() -> Void)?
     var onDismissError: (() -> Void)?
+    var onAdaptiveLetterCommitted: ((AdaptiveHitResolution, [Float], String, CGFloat) -> (probs: [Float], confidence: Float, contextSignature: String)?)?
+
+    var canvasWidth: CGFloat { keyboardCanvas.bounds.width }
 
     private let row1 = ["q","w","e","r","t","y","u","i","o","p"]
     private let row2 = ["a","s","d","f","g","h","j","k","l"]
@@ -1854,6 +2036,11 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
     private var t9Syllables: [String] = []
     private var selectedT9Syllable: String?
     private var nextWordPredictions: [String] = []
+    private var adaptiveEnabled = false
+    private var adaptiveDebugOverlay = false
+    private var adaptiveProbs: [Float] = []
+    private var adaptiveConfidence: Float = 0
+    private var adaptiveContextSignature = ""
 
     // Header subviews (54pt total: 22pt top meta row + 32pt horizontal UICollectionView)
     private let headerContainer = UIView()
@@ -2059,6 +2246,9 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
             guard let self else { return }
             if self.keyboardPage != .letters { self.onCommitSymbol?(key, false) } else { self.onCommitLetter?(key) }
         }
+        keyboardCanvas.onAdaptiveLetterCommitted = { [weak self] res, probs, ctx, width in
+            self?.onAdaptiveLetterCommitted?(res, probs, ctx, width)
+        }
         keyboardCanvas.onLeftModifierTap = { [weak self] in self?.onShiftOrPunctToggle?() }
         keyboardCanvas.onDeleteOne = { [weak self] in self?.onDeleteOne?() }
         keyboardCanvas.onDeleteWordSwipe = { [weak self] in self?.onDeleteWordSwipe?() }
@@ -2137,6 +2327,27 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         }
     }
 
+    func updateAdaptivePrediction(
+        enabled: Bool,
+        debugOverlay: Bool,
+        probs: [Float],
+        confidence: Float,
+        contextSignature: String
+    ) {
+        self.adaptiveEnabled = enabled
+        self.adaptiveDebugOverlay = debugOverlay
+        self.adaptiveProbs = probs
+        self.adaptiveConfidence = confidence
+        self.adaptiveContextSignature = contextSignature
+        keyboardCanvas.updateAdaptiveState(
+            enabled: enabled,
+            debugOverlay: debugOverlay,
+            probs: probs,
+            confidence: confidence,
+            contextSignature: contextSignature
+        )
+    }
+
     func applyState(
         barState: KeyboardBarState,
         keyboardPage: KeyboardPage,
@@ -2158,7 +2369,12 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         nextWordPredictions: [String],
         clipboardPanelVisible: Bool = false,
         clipboardItems: [SyncedClipboardItem] = [],
-        clipboardStatus: String = ""
+        clipboardStatus: String = "",
+        adaptiveEnabled: Bool = false,
+        adaptiveDebugOverlay: Bool = false,
+        adaptiveProbs: [Float] = [],
+        adaptiveConfidence: Float = 0,
+        adaptiveContextSignature: String = ""
     ) {
         self.barState = barState
         self.keyboardPage = keyboardPage
@@ -2181,6 +2397,11 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         self.isClipboardVisible = clipboardPanelVisible
         self.clipboardItems = clipboardItems
         self.clipboardStatus = clipboardStatus
+        self.adaptiveEnabled = adaptiveEnabled
+        self.adaptiveDebugOverlay = adaptiveDebugOverlay
+        self.adaptiveProbs = adaptiveProbs
+        self.adaptiveConfidence = adaptiveConfidence
+        self.adaptiveContextSignature = adaptiveContextSignature
 
         refreshAppearanceAndData()
     }
@@ -2436,6 +2657,13 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
             returnTitle: retTitle,
             returnProminent: prominent,
             palette: p
+        )
+        keyboardCanvas.updateAdaptiveState(
+            enabled: adaptiveEnabled,
+            debugOverlay: adaptiveDebugOverlay,
+            probs: adaptiveProbs,
+            confidence: adaptiveConfidence,
+            contextSignature: adaptiveContextSignature
         )
     }
 
