@@ -1801,12 +1801,12 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
             self.assertNotIn("功能\tgongneng\t", bundle["rime_user_dict_yaml"])
             self.assertIn("图标\ttubioa\t", bundle["rime_user_dict_yaml"])
 
-    def test_clipboard_sync_http_crud_dedup_and_privacy_guard(self):
+    def test_clipboard_sync_http_e2ee_crud_and_dedup(self):
+        import base64
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg_path = Path(tmpdir) / "config.json"
             cfg_path.write_text(json.dumps({
                 "access_token": "cb-secret-token",
-                "sensitive_terms": ["内部机密代号"],
                 "profiles": [],
             }), encoding="utf-8")
             state = srv.ServerState(cfg_path)
@@ -1834,40 +1834,53 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
                     return e.code, json.loads(e.read().decode("utf-8"))
 
             try:
-                # 1. Sensitive payloads must be dropped silently without storing
-                for secret in [
-                    "sk-1234567890abcdefghijklmnop",
-                    "您的验证码是 482910，5分钟内有效",
-                    "内部机密代号-项目计划",
-                ]:
-                    st, res = req("POST", "/v1/clipboard", {"text": secret, "device_id": "mac-1", "device_name": "Mac"})
-                    self.assertEqual(st, 200)
-                    self.assertTrue(res["dropped_sensitive"])
-                    self.assertIsNone(res["item"])
+                # 1. Plaintext uploads must be rejected (strict E2EE enc_v=1 required)
+                st, rej = req("POST", "/v1/clipboard", {"text": "plaintext-not-allowed", "device_id": "mac-1"})
+                self.assertEqual(st, 400)
+                self.assertIn("error", rej)
 
-                st, empty = req("GET", "/v1/clipboard?since=0")
-                self.assertEqual(st, 200)
-                self.assertEqual(empty["items"], [])
+                # Invalid short ciphertext (< 28 bytes for 12B nonce + 16B GCM tag) must be rejected
+                st, _ = req("POST", "/v1/clipboard", {
+                    "enc_v": 1,
+                    "ciphertext": base64.b64encode(b"short").decode("ascii"),
+                    "hash": "a" * 64,
+                })
+                self.assertEqual(st, 400)
 
-                # 2. Normal text push & cross-device pull
+                # 2. Valid E2EE ciphertext push & cross-device pull (no plaintext stored on disk)
+                ct1 = base64.b64encode(b"N" * 12 + b"opaque-encrypted-otp-482910" + b"T" * 16).decode("ascii")
+                h1 = "1" * 64
                 st, pushed = req("POST", "/v1/clipboard", {
-                    "text": "跨端剪贴板测试文本：今天去吃火锅",
+                    "enc_v": 1,
+                    "ciphertext": ct1,
+                    "hash": h1,
                     "device_id": "mac-1",
                     "device_name": "MacBook",
                 })
                 self.assertEqual(st, 200)
-                self.assertFalse(pushed["dropped_sensitive"])
+                self.assertEqual(pushed["item"]["enc_v"], 1)
+                self.assertEqual(pushed["item"]["ciphertext"], ct1)
+                self.assertNotIn("text", pushed["item"])
+                self.assertNotIn("preview", pushed["item"])
                 item_id = pushed["item"]["id"]
                 ver1 = pushed["version"]
+
+                disk_raw = (Path(tmpdir) / "clipboard_sync.json").read_text(encoding="utf-8")
+                self.assertIn(ct1, disk_raw)
+                self.assertNotIn('"text"', disk_raw)
 
                 st, unchanged = req("GET", f"/v1/clipboard?since={ver1}")
                 self.assertEqual(st, 200)
                 self.assertTrue(unchanged["not_modified"])
 
-                # 3. Push second item, then re-push first item -> deduplicates and moves to top
-                req("POST", "/v1/clipboard", {"text": "第二条链接 https://example.com/demo", "device_id": "win-1", "device_name": "Windows"})
+                # 3. Push second item, then re-push first HMAC hash -> deduplicates and moves to top
+                ct2 = base64.b64encode(b"M" * 12 + b"second-encrypted-blob" + b"G" * 16).decode("ascii")
+                req("POST", "/v1/clipboard", {"enc_v": 1, "ciphertext": ct2, "hash": "2" * 64, "device_id": "win-1", "device_name": "Windows"})
+                ct1_re = base64.b64encode(b"R" * 12 + b"re-encrypted-same-content" + b"Q" * 16).decode("ascii")
                 st, repushed = req("POST", "/v1/clipboard", {
-                    "text": "跨端剪贴板测试文本：今天去吃火锅",
+                    "enc_v": 1,
+                    "ciphertext": ct1_re,
+                    "hash": h1,
                     "device_id": "ios-1",
                     "device_name": "iPhone",
                 })
@@ -1876,6 +1889,7 @@ class TestPrivacyRedactorAndLearning(unittest.TestCase):
                 st, listed = req("GET", "/v1/clipboard?since=0")
                 self.assertEqual(len(listed["items"]), 2)
                 self.assertEqual(listed["items"][0]["id"], item_id)
+                self.assertEqual(listed["items"][0]["ciphertext"], ct1_re)
                 self.assertEqual(listed["items"][0]["device_name"], "iPhone")
 
                 # 4. Delete single item & clear all

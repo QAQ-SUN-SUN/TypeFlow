@@ -3,6 +3,45 @@ import Combine
 import CryptoKit
 import Foundation
 
+public enum ClipboardCrypto {
+    public static let version: Int = 1
+
+    public static func deriveKey(token: String) -> SymmetricKey {
+        let secret = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let seed = "typeflow-clipboard-e2ee-v1\n" + (secret.isEmpty ? "local-default" : secret)
+        return SymmetricKey(data: SHA256.hash(data: Data(seed.utf8)))
+    }
+
+    public static func encrypt(_ text: String, token: String) throws -> (ciphertext: String, hash: String) {
+        let key = deriveKey(token: token)
+        let plainData = Data(text.utf8)
+        let sealed = try AES.GCM.seal(plainData, using: key)
+        guard let combined = sealed.combined else {
+            throw CryptoKitError.underlyingCoreCryptoError(error: -1)
+        }
+        let ciphertext = combined.base64EncodedString()
+        let mac = HMAC<SHA256>.authenticationCode(for: plainData, using: key)
+        let hash = mac.map { String(format: "%02x", $0) }.joined()
+        return (ciphertext: ciphertext, hash: hash)
+    }
+
+    public static func decrypt(_ ciphertext: String, token: String) -> String? {
+        guard let raw = Data(base64Encoded: ciphertext), raw.count >= 28 else { return nil }
+        let key = deriveKey(token: token)
+        guard let box = try? AES.GCM.SealedBox(combined: raw),
+              let plain = try? AES.GCM.open(box, using: key) else {
+            return nil
+        }
+        return String(data: plain, encoding: .utf8)
+    }
+
+    public static func hmacHex(_ text: String, token: String) -> String {
+        let key = deriveKey(token: token)
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(text.utf8), using: key)
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 public struct SyncedClipboardItem: Codable, Identifiable, Equatable {
     public let id: String
     public let text: String
@@ -73,17 +112,83 @@ public struct SyncedClipboardItem: Codable, Identifiable, Equatable {
     }
 }
 
+public struct EncryptedClipboardItem: Codable, Identifiable, Equatable {
+    public let id: String
+    public let enc_v: Int
+    public let ciphertext: String
+    public let hash: String
+    public let device_id: String
+    public let device_name: String
+    public let ts: Int
+    public let expires_at: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, enc_v, ciphertext, hash, device_id, device_name, ts, expires_at
+    }
+
+    public init(
+        id: String,
+        enc_v: Int = ClipboardCrypto.version,
+        ciphertext: String,
+        hash: String = "",
+        device_id: String = "",
+        device_name: String = "",
+        ts: Int = 0,
+        expires_at: Int = 0
+    ) {
+        self.id = id
+        self.enc_v = enc_v
+        self.ciphertext = ciphertext
+        self.hash = hash
+        self.device_id = device_id
+        self.device_name = device_name
+        self.ts = ts
+        self.expires_at = expires_at
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.enc_v = try c.decodeIfPresent(Int.self, forKey: .enc_v) ?? 0
+        self.ciphertext = try c.decodeIfPresent(String.self, forKey: .ciphertext) ?? ""
+        self.hash = try c.decodeIfPresent(String.self, forKey: .hash) ?? ""
+        self.device_id = try c.decodeIfPresent(String.self, forKey: .device_id) ?? ""
+        self.device_name = try c.decodeIfPresent(String.self, forKey: .device_name) ?? ""
+        self.ts = try c.decodeIfPresent(Int.self, forKey: .ts) ?? 0
+        self.expires_at = try c.decodeIfPresent(Int.self, forKey: .expires_at) ?? 0
+    }
+
+    public func decrypted(token: String) -> SyncedClipboardItem? {
+        guard enc_v == ClipboardCrypto.version,
+              !ciphertext.isEmpty,
+              let plainText = ClipboardCrypto.decrypt(ciphertext, token: token) else {
+            return nil
+        }
+        let resolvedHash = hash.isEmpty ? ClipboardCrypto.hmacHex(plainText, token: token) : hash
+        return SyncedClipboardItem(
+            id: id,
+            text: plainText,
+            preview: nil,
+            hash: resolvedHash,
+            device_id: device_id,
+            device_name: device_name,
+            ts: ts,
+            expires_at: expires_at
+        )
+    }
+}
+
 public struct ClipboardListResponse: Codable, Equatable {
     public let ok: Bool
     public let not_modified: Bool
     public let version: Int
-    public let items: [SyncedClipboardItem]
+    public let items: [EncryptedClipboardItem]
 
     enum CodingKeys: String, CodingKey {
         case ok, not_modified, version, items
     }
 
-    public init(ok: Bool = true, not_modified: Bool = false, version: Int = 0, items: [SyncedClipboardItem] = []) {
+    public init(ok: Bool = true, not_modified: Bool = false, version: Int = 0, items: [EncryptedClipboardItem] = []) {
         self.ok = ok
         self.not_modified = not_modified
         self.version = version
@@ -95,23 +200,21 @@ public struct ClipboardListResponse: Codable, Equatable {
         self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
         self.not_modified = try c.decodeIfPresent(Bool.self, forKey: .not_modified) ?? false
         self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 0
-        self.items = try c.decodeIfPresent([SyncedClipboardItem].self, forKey: .items) ?? []
+        self.items = try c.decodeIfPresent([EncryptedClipboardItem].self, forKey: .items) ?? []
     }
 }
 
 public struct ClipboardPushResponse: Codable, Equatable {
     public let ok: Bool
-    public let dropped_sensitive: Bool
     public let version: Int
-    public let item: SyncedClipboardItem?
+    public let item: EncryptedClipboardItem?
 
     enum CodingKeys: String, CodingKey {
-        case ok, dropped_sensitive, version, item
+        case ok, version, item
     }
 
-    public init(ok: Bool = true, dropped_sensitive: Bool = false, version: Int = 0, item: SyncedClipboardItem? = nil) {
+    public init(ok: Bool = true, version: Int = 0, item: EncryptedClipboardItem? = nil) {
         self.ok = ok
-        self.dropped_sensitive = dropped_sensitive
         self.version = version
         self.item = item
     }
@@ -119,9 +222,8 @@ public struct ClipboardPushResponse: Codable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
-        self.dropped_sensitive = try c.decodeIfPresent(Bool.self, forKey: .dropped_sensitive) ?? false
         self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 0
-        self.item = try c.decodeIfPresent(SyncedClipboardItem.self, forKey: .item)
+        self.item = try c.decodeIfPresent(EncryptedClipboardItem.self, forKey: .item)
     }
 }
 
@@ -168,8 +270,7 @@ public final class ClipboardSyncClient: ObservableObject {
     @Published public private(set) var lastStatus: String = "未同步"
     @Published public private(set) var isSyncing: Bool = false
 
-    nonisolated static let blockedPasteboardTypes: Set<NSPasteboard.PasteboardType> = [
-        NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"),
+    nonisolated static let transientPasteboardTypes: Set<NSPasteboard.PasteboardType> = [
         NSPasteboard.PasteboardType("org.nspasteboard.TransientType"),
         NSPasteboard.PasteboardType("org.nspasteboard.AutoGeneratedType")
     ]
@@ -303,12 +404,16 @@ public final class ClipboardSyncClient: ObservableObject {
             let previousVersion = currentVersion
             hasCompletedInitialSync = true
 
-            if !decoded.not_modified && (force || decoded.version > currentVersion || (wasInitial && !decoded.items.isEmpty)) {
-                items = decoded.items
+            let decryptedItems = decoded.items.compactMap { $0.decrypted(token: cfg.hostAccessToken) }
+
+            if !decoded.not_modified && (force || decoded.version > currentVersion || (wasInitial && !decryptedItems.isEmpty)) {
+                items = decryptedItems
                 currentVersion = max(currentVersion, decoded.version)
 
                 if let newest = items.first, newest.device_id != deviceID {
-                    let newestHash = newest.hash.isEmpty ? Self.sha256Hex(newest.text) : newest.hash
+                    let newestHash = newest.hash.isEmpty
+                        ? ClipboardCrypto.hmacHex(newest.text, token: cfg.hostAccessToken)
+                        : newest.hash
                     let nowTs = nowProvider()
                     let isRecentOnFirstSync = wasInitial && (nowTs - newest.ts <= 120) && (newest.ts <= nowTs + 60)
                     let isNewerAfterInit = !wasInitial && decoded.version > previousVersion
@@ -340,7 +445,8 @@ public final class ClipboardSyncClient: ObservableObject {
     }
 
     public func copyItemToLocal(_ item: SyncedClipboardItem) {
-        let hash = item.hash.isEmpty ? Self.sha256Hex(item.text) : item.hash
+        let token = configProvider().hostAccessToken
+        let hash = item.hash.isEmpty ? ClipboardCrypto.hmacHex(item.text, token: token) : item.hash
         applyRemoteTextToLocalPasteboard(item.text, hash: hash)
         lastStatus = "已复制到本地剪贴板"
     }
@@ -411,8 +517,7 @@ public final class ClipboardSyncClient: ObservableObject {
     }
 
     private func pushPasteboardContents(config cfg: TypeFlowConfig, allowSameHash: Bool, explicit: Bool) async {
-        if Self.hasBlockedPasteboardType(pasteboard.types) {
-            lastStatus = "已拦截敏感剪贴板内容"
+        if !explicit && Self.isTransientPasteboard(pasteboard.types) {
             return
         }
         guard let text = pasteboard.readString() else {
@@ -424,12 +529,9 @@ public final class ClipboardSyncClient: ObservableObject {
             if explicit { lastStatus = "剪贴板为空或超过 4000 字限制" }
             return
         }
-        let hash = Self.sha256Hex(text)
+        let token = cfg.hostAccessToken
+        let hash = ClipboardCrypto.hmacHex(text, token: token)
         if !allowSameHash && hash == lastSyncedHash {
-            return
-        }
-        if Self.isSensitiveClipboardText(text, excludedLearningTerms: cfg.excludedLearningTerms) {
-            lastStatus = "已拦截敏感剪贴板内容"
             return
         }
 
@@ -439,13 +541,16 @@ public final class ClipboardSyncClient: ObservableObject {
         }
         let activeScope = cfg.learningScope
         let url = base.appendingPathComponent("v1/clipboard")
-        var req = authorizedRequest(url: url, method: "POST", token: cfg.hostAccessToken)
-        let payload: [String: Any] = [
-            "text": text,
-            "device_id": deviceID,
-            "device_name": deviceName
-        ]
+        var req = authorizedRequest(url: url, method: "POST", token: token)
         do {
+            let encrypted = try ClipboardCrypto.encrypt(text, token: token)
+            let payload: [String: Any] = [
+                "enc_v": ClipboardCrypto.version,
+                "ciphertext": encrypted.ciphertext,
+                "hash": encrypted.hash,
+                "device_id": deviceID,
+                "device_name": deviceName
+            ]
             req.httpBody = try JSONSerialization.data(withJSONObject: payload)
             let (data, response) = try await session.data(for: req)
             guard scope == activeScope else { return }
@@ -458,16 +563,24 @@ public final class ClipboardSyncClient: ObservableObject {
                 return
             }
             let decoded = try JSONDecoder().decode(ClipboardPushResponse.self, from: data)
-            if decoded.dropped_sensitive {
-                lastStatus = "已拦截敏感剪贴板内容"
-                return
-            }
-            lastSyncedHash = (decoded.item?.hash.isEmpty == false ? decoded.item?.hash : nil) ?? hash
+            guard decoded.ok else { return }
+            let finalHash = (decoded.item?.hash.isEmpty == false ? decoded.item?.hash : nil) ?? encrypted.hash
+            lastSyncedHash = finalHash
             currentVersion = max(currentVersion, decoded.version)
             hasCompletedInitialSync = true
-            if let item = decoded.item {
-                items.removeAll { $0.id == item.id || (!item.hash.isEmpty && $0.hash == item.hash) }
-                items.insert(item, at: 0)
+            if let wireItem = decoded.item {
+                let localItem = wireItem.decrypted(token: token) ?? SyncedClipboardItem(
+                    id: wireItem.id,
+                    text: text,
+                    preview: nil,
+                    hash: finalHash,
+                    device_id: wireItem.device_id.isEmpty ? deviceID : wireItem.device_id,
+                    device_name: wireItem.device_name.isEmpty ? deviceName : wireItem.device_name,
+                    ts: wireItem.ts,
+                    expires_at: wireItem.expires_at
+                )
+                items.removeAll { $0.id == localItem.id || (!localItem.hash.isEmpty && $0.hash == localItem.hash) }
+                items.insert(localItem, at: 0)
                 if items.count > 20 {
                     items = Array(items.prefix(20))
                 }
@@ -475,7 +588,7 @@ public final class ClipboardSyncClient: ObservableObject {
                 await syncNow(force: true)
             }
             let timeStr = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short)
-            lastStatus = "已推送到云端（\(timeStr)）"
+            lastStatus = "已加密推送到云端（\(timeStr)）"
         } catch {
             if explicit {
                 lastStatus = "推送失败：\(error.localizedDescription)"
@@ -500,21 +613,7 @@ public final class ClipboardSyncClient: ObservableObject {
         return req
     }
 
-    nonisolated static func sha256Hex(_ text: String) -> String {
-        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
-    }
-
-    nonisolated static func hasBlockedPasteboardType(_ types: [NSPasteboard.PasteboardType]) -> Bool {
-        types.contains { blockedPasteboardTypes.contains($0) }
-    }
-
-    nonisolated static func isSensitiveClipboardText(_ text: String, excludedLearningTerms: String) -> Bool {
-        if LocalPrivacyRedactor.shouldDropEvent(fields: [text]) {
-            return true
-        }
-        let terms = TypeFlowConfig.parseList(excludedLearningTerms).map { $0.lowercased() }
-        guard !terms.isEmpty else { return false }
-        let lower = text.lowercased()
-        return terms.contains { lower.contains($0) }
+    nonisolated static func isTransientPasteboard(_ types: [NSPasteboard.PasteboardType]) -> Bool {
+        types.contains { transientPasteboardTypes.contains($0) }
     }
 }

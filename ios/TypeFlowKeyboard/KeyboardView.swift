@@ -1590,7 +1590,7 @@ private final class ClipboardPanelView: UIView, UITableViewDataSource, UITableVi
     override init(frame: CGRect) {
         super.init(frame: frame)
 
-        titleLabel.text = "跨端剪贴板"
+        titleLabel.text = "跨端剪贴板 · E2EE"
         titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         topBar.addSubview(titleLabel)
 
@@ -1619,9 +1619,11 @@ private final class ClipboardPanelView: UIView, UITableViewDataSource, UITableVi
         addSubview(topBar)
         addSubview(divider)
 
-        statusLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
-        statusLabel.numberOfLines = 2
+        statusLabel.font = .systemFont(ofSize: 11, weight: .regular)
+        statusLabel.numberOfLines = 3
         statusLabel.textAlignment = .center
+        statusLabel.adjustsFontSizeToFitWidth = true
+        statusLabel.minimumScaleFactor = 0.85
         addSubview(statusLabel)
 
         tableView.backgroundColor = .clear
@@ -1654,25 +1656,32 @@ private final class ClipboardPanelView: UIView, UITableViewDataSource, UITableVi
         divider.backgroundColor = palette.separator
 
         let trimmedStatus = statusText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let e2eeHint = "AES-256-GCM 端到端加密同步，主机仅存密文，验证码/密码/密钥均可安全跨端粘贴"
         if items.isEmpty {
-            statusLabel.text = trimmedStatus.isEmpty ? "暂无跨端剪贴板内容" : trimmedStatus
+            statusLabel.numberOfLines = 0
+            statusLabel.text = trimmedStatus.isEmpty
+                ? "暂无跨端剪贴板内容\n\(e2eeHint)"
+                : "\(trimmedStatus)\n\(e2eeHint)"
             statusLabel.isHidden = false
-            statusLabel.textColor = trimmedStatus.contains("需要") || trimmedStatus.contains("拦截") || trimmedStatus.contains("失败")
+            statusLabel.textColor = trimmedStatus.contains("需要") || trimmedStatus.contains("失败") || trimmedStatus.contains("超过")
                 ? .systemOrange
                 : palette.secondaryLabel
         } else if !trimmedStatus.isEmpty {
+            statusLabel.numberOfLines = 1
             statusLabel.text = trimmedStatus
             statusLabel.isHidden = false
             if trimmedStatus.contains("已推送") || trimmedStatus.contains("已同步") {
                 statusLabel.textColor = .systemBlue
-            } else if trimmedStatus.contains("需要") || trimmedStatus.contains("拦截") || trimmedStatus.contains("失败") || trimmedStatus.contains("为空") {
+            } else if trimmedStatus.contains("需要") || trimmedStatus.contains("失败") || trimmedStatus.contains("为空") || trimmedStatus.contains("超过") {
                 statusLabel.textColor = .systemOrange
             } else {
                 statusLabel.textColor = palette.secondaryLabel
             }
         } else {
-            statusLabel.text = nil
-            statusLabel.isHidden = true
+            statusLabel.numberOfLines = 1
+            statusLabel.text = e2eeHint
+            statusLabel.isHidden = false
+            statusLabel.textColor = palette.secondaryLabel
         }
 
         tableView.isHidden = items.isEmpty

@@ -1174,8 +1174,10 @@ def make_handler(
                 raw_device = req_json.get("device_id") or self.headers.get("X-TypeFlow-Client", "")
                 raw_name = req_json.get("device_name") or raw_device
                 try:
-                    res = state.clipboard.push_text(
-                        text=req_json.get("text", ""),
+                    res = state.clipboard.push_encrypted(
+                        enc_v=req_json.get("enc_v"),
+                        ciphertext=req_json.get("ciphertext"),
+                        item_hash=req_json.get("hash", ""),
                         device_id=str(raw_device or ""),
                         device_name=str(raw_name or ""),
                     )

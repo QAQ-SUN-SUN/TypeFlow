@@ -1,7 +1,7 @@
 # TypeFlow 项目现状与功能路线图
 
 > 文档更新日期：2026-12-14  
-> 当前版本：`v0.9.1`（跨端剪贴板同步 + 全端个人习惯即时同步梯度提权 + iOS 简拼/混拼与原生符号栏对齐）  
+> 当前版本：`v0.9.2`（AES-256-GCM 端到端加密跨端剪贴板 + 全端个人习惯即时同步梯度提权 + iOS 简拼/符号栏优化）  
 > 适用范围：`server/`、`rime/`、macOS（`Sources/`）、Windows（`windows/`）、iOS（`ios/`）及 CI/CD
 
 ---
@@ -102,7 +102,7 @@ TypeFlow/
 - **按需 AI 转换 / 润色 / 翻译与停顿预计算**：主机服务（多协议 SSE）与 macOS、Windows、iOS 均已接入，支持长拼音停顿预计算与结果复用。
 - **候选浮窗与光标精准定位**：macOS 已实现横排下置候选窗；Windows 已实现无焦点显式置顶悬浮窗（`WS_EX_TOPMOST` + `SetWindowPos(HWND_TOPMOST)`），同时支持本地横排组字候选与 AI 候选鼠标/数字选词及还原。
 - **显性中/英文状态显示**：macOS 支持顶部菜单栏 `[中]` / `[En]` 模板徽标与光标切换气泡；Windows 支持托盘状态与切换时悬浮模式气泡。
-- **跨端个人词库同步、持续学习与跨端剪贴板**：主机端、macOS、Windows 与 iOS 均已打通（`/v1/lexicon/*`、`/v1/learning/*`、`/v1/memory`、`/v1/feedback`、`/v1/clipboard` 隐私脱敏跨端剪贴板，全量梯度提权同步与 Rime 空格音节自动补齐）。
+- **跨端个人词库同步、持续学习与 E2EE 剪贴板**：主机端、macOS、Windows 与 iOS 均已打通（`/v1/lexicon/*`、`/v1/learning/*`、`/v1/memory`、`/v1/feedback`、`/v1/clipboard` AES-256-GCM 端到端加密跨端剪贴板，全量梯度提权同步与 Rime 空格音节自动补齐）。
 - **延迟统计与诊断（TTFT / P50 / P90 / P99）**：主机端、Windows、macOS 与 iOS 均已实现直连/系统代理路由诊断与客户端三段耗时埋点。
 - **自动更新机制**：主机热更新、Windows 退出时静默更新、macOS 分阶段更新与 iOS `UpdateClient` 均已就绪。
 - **CI 自动构建与发布**：已支持主机单元测试/热更、Windows EXE + TSF DLL（含 `rime/` 模板）、macOS 通用安装包（内置 `librime` 与雾凇词库）及 iOS 未签名 IPA，打 Tag 自动生成 `SHA256SUMS` 与 `update-manifest.json` 发布 GitHub Release。

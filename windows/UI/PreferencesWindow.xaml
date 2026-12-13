@@ -384,7 +384,7 @@
 
         <TabItem Header="跨端剪贴板" Tag="M6,2 H13 V5 H6 Z M6,4 H4 Q3,4 3,5 V16 Q3,17 4,17 H15 Q16,17 16,16 V5 Q16,4 15,4 H13 M6,9 H13 M6,12 H11">
             <DockPanel>
-                <TextBlock DockPanel.Dock="Top" Style="{StaticResource Subtitle}" Text="跨设备同步普通文本剪贴板，本地自动拦截密码、验证码、手机号、Token 与禁学词。"/>
+                <TextBlock DockPanel.Dock="Top" Style="{StaticResource Subtitle}" Text="采用 AES-256-GCM 端到端加密同步剪贴板，主机仅存密文，支持安全同步验证码、密钥与地址。"/>
                 <Border DockPanel.Dock="Top" Style="{StaticResource Section}">
                     <StackPanel>
                         <DockPanel>
@@ -394,7 +394,7 @@
                                        ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
                                        AutomationProperties.LiveSetting="Polite"/>
                         </DockPanel>
-                        <CheckBox x:Name="ClipboardSyncCheck" Content="跨端剪贴板同步（自动同步最近 20 条普通文本，远端新复制自动写入本机）"
+                        <CheckBox x:Name="ClipboardSyncCheck" Content="跨端剪贴板同步（AES-256-GCM 端到端加密同步最近 20 条文本，远端新复制自动写入本机）"
                                   Margin="0,10,0,0" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
                     </StackPanel>
                 </Border>
@@ -428,7 +428,7 @@
                             <Button x:Name="ClipboardClearBtn" Content="清空云端" Margin="8,0,0,0" Foreground="#B03D4E" Click="ClipboardClearBtn_Click"/>
                         </WrapPanel>
                         <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource Hint}" Margin="0,10,0,0"
-                                   Text="双击任意记录可立即复制到本机剪贴板。单条文本上限 4000 字符，敏感内容仅留在本机不上传。"/>
+                                   Text="双击任意记录可立即复制到本机剪贴板。单条文本上限 4000 字符，全程端到端加密，主机仅存密文。"/>
                         <Grid>
                             <ListBox x:Name="ClipboardList" AutomationProperties.Name="跨端剪贴板列表"
                                      MouseDoubleClick="ClipboardList_MouseDoubleClick">

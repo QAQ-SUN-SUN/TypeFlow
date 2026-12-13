@@ -207,7 +207,7 @@ private struct HostSettingsView: View {
                 } header: {
                     Text("跨端剪贴板")
                 } footer: {
-                    Text("轻点条目可复制到本机剪贴板；上传前自动经过本地隐私脱敏网关拦截密码、验证码与密钥。")
+                    Text("轻点条目可复制到本机剪贴板；采用 AES-256-GCM 端到端加密同步，主机仅存密文，验证码/密码/密钥均可安全跨端粘贴。")
                 }
 
                 Section {

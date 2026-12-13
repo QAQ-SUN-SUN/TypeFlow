@@ -238,7 +238,9 @@ private struct ClipboardSyncSettings: View {
 
     var body: some View {
         SettingsCard("跨端剪贴板同步") {
-            Toggle("启用跨端剪贴板同步（自动过滤密码、验证码与敏感词）", isOn: $store.config.enableClipboardSync)
+            Toggle("启用跨端剪贴板同步", isOn: $store.config.enableClipboardSync)
+            Text("AES-256-GCM 端到端加密同步，主机仅存密文，验证码/密钥均可安全跨端粘贴。")
+                .font(.caption).foregroundStyle(DesktopStyle.muted)
             if !store.config.useHostServer {
                 Text("请先开启「走自建主机中转服务」以在多台设备间同步剪贴板。")
                     .font(.caption).foregroundStyle(DesktopStyle.muted)
@@ -258,7 +260,7 @@ private struct ClipboardSyncSettings: View {
                         .font(.caption).foregroundStyle(DesktopStyle.muted).lineLimit(2)
                 }
                 if clipboard.items.isEmpty {
-                    Text("暂无云端剪贴板记录。复制普通文本后将自动加密过滤并同步。")
+                    Text("暂无云端剪贴板记录。复制文本后将自动端到端加密并同步。")
                         .font(.caption).foregroundStyle(DesktopStyle.muted)
                         .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
                 } else {
