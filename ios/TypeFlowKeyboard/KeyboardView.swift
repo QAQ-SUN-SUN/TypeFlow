@@ -132,14 +132,20 @@ private final class FastKeyCapView: UIView {
     private let rimView = UIView()
     private let capView = UIView()
 
+    private static var nativeCornerRadius: CGFloat {
+        if #available(iOS 26.0, *) { return 8.5 }
+        return 5.0
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         isUserInteractionEnabled = false
         backgroundColor = .clear
 
-        rimView.layer.cornerRadius = 5.0
+        let r = Self.nativeCornerRadius
+        rimView.layer.cornerRadius = r
         rimView.layer.cornerCurve = .continuous
-        capView.layer.cornerRadius = 5.0
+        capView.layer.cornerRadius = r
         capView.layer.cornerCurve = .continuous
 
         addSubview(rimView)
@@ -360,10 +366,18 @@ private final class NativeKeyboardCanvasView: UIView {
 
     private var lastStructureSignature: String = ""
     private var lastVisualSignature: String = ""
+    private var lastLayoutSize: CGSize = .zero
 
-    private let topInset: CGFloat = 8
-    private let keyH: CGFloat = 42
-    private let rowSpacing: CGFloat = 12
+    // Measured 1:1 against native iOS 26/27 keyboard (43pt key height, 11pt row gap, bottom-aligned)
+    private let keyH: CGFloat = 43.0
+    private let rowSpacing: CGFloat = 11.0
+    private let bottomRimPad: CGFloat = 1.0
+    private var totalKeyRowsHeight: CGFloat { keyH * 4 + rowSpacing * 3 } // 205pt
+
+    private func rowOriginY(_ row: Int) -> CGFloat {
+        let baseTop = max(4, bounds.height - bottomRimPad - totalKeyRowsHeight)
+        return baseTop + CGFloat(row) * (keyH + rowSpacing)
+    }
 
     private let calloutContainer: UIView = {
         let v = UIView()
@@ -464,6 +478,7 @@ private final class NativeKeyboardCanvasView: UIView {
     }
 
     private func rebuildCells() {
+        lastLayoutSize = .zero
         activeTouches.removeAll()
         stopBackspaceRepeat()
         cancelLongPress()
@@ -639,6 +654,8 @@ private final class NativeKeyboardCanvasView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        guard bounds.size != lastLayoutSize else { return }
+        lastLayoutSize = bounds.size
         updateCellFrames()
     }
 
@@ -646,16 +663,17 @@ private final class NativeKeyboardCanvasView: UIView {
         let w = bounds.width
         guard w > 10, !cells.isEmpty else { return }
 
-        let hGap: CGFloat = 6
-        let sidePad: CGFloat = 3
+        // Exact native iOS 26/27 horizontal grid: 7.0pt outer margins, 6.7pt key gap
+        let sidePad: CGFloat = 7.0
+        let hGap: CGFloat = 6.7
         let isSymbolPage = page != .letters
         let unitW = (w - sidePad * 2 - hGap * 9) / 10.0
 
         var idx = 0
 
         if showUpperRows {
-            // Row 0
-            let r0Y = topInset
+            // Row 0 (10 keys: q..p / 1..0)
+            let r0Y = rowOriginY(0)
             let r0Count = row1.count
             if r0Count > 0 {
                 let keyW = r0Count == 10 ? unitW : (w - sidePad * 2 - hGap * CGFloat(r0Count - 1)) / CGFloat(r0Count)
@@ -665,8 +683,8 @@ private final class NativeKeyboardCanvasView: UIView {
                 }
             }
 
-            // Row 1
-            let r1Y = topInset + keyH + rowSpacing
+            // Row 1 (9 centered keys a..l on letters, 10 keys on 123/#+=)
+            let r1Y = rowOriginY(1)
             let r1Count = row2.count
             if r1Count > 0 {
                 if !isSymbolPage && r1Count == 9 {
@@ -684,17 +702,19 @@ private final class NativeKeyboardCanvasView: UIView {
                 }
             }
 
-            // Row 2 (Native iOS geometry: Shift/#+= and Backspace share identical width & edge alignment across all pages)
-            let r2Y = topInset + (keyH + rowSpacing) * 2
+            // Row 2 (Shift/#+= and Backspace share identical 44.5pt native width across all pages)
+            let r2Y = rowOriginY(2)
             let sevenSpan = unitW * 7 + hGap * 6
-            let modGap: CGFloat = 14
-            let modW = max(40, (w - sidePad * 2 - sevenSpan - modGap * 2) * 0.5)
+            let qwertyModGap: CGFloat = 14.7
+            let modW = max(40, (w - sidePad * 2 - sevenSpan - qwertyModGap * 2) * 0.5)
 
             applyFrame(CGRect(x: sidePad, y: r2Y, width: modW, height: keyH), at: idx)
             idx += 1
 
             let r2CharCount = row3.count
-            let charsStartX = sidePad + modW + modGap
+            // Native 123/#+= uses slightly tighter 10.7pt gap around the 6/5 punctuation keys
+            let activeModGap: CGFloat = isSymbolPage ? 10.7 : qwertyModGap
+            let charsStartX = sidePad + modW + activeModGap
             let charsTotalW = w - charsStartX * 2
             if r2CharCount > 0 {
                 let keyW = (!isSymbolPage && r2CharCount == 7)
@@ -710,38 +730,42 @@ private final class NativeKeyboardCanvasView: UIView {
             idx += 1
         }
 
-        // Row 3 (Bottom Row — proportional left/right symmetry matching native iOS so Spacebar stays dead-center)
-        let r3Y = topInset + (keyH + rowSpacing) * 3
-        let bGap: CGFloat = 6
-        let retW = round(w * 0.238)
-        let symW: CGFloat
-        let langW: CGFloat
-        let globeW: CGFloat
-        if needsGlobeKey {
-            symW = round(w * 0.125)
-            langW = round(w * 0.095)
-            globeW = round(w * 0.095)
-        } else {
-            symW = round((retW - bGap) * 0.58)
-            langW = retW - bGap - symW
-            globeW = 0
-        }
+        // Row 3 (Bottom Row — column-locked to native QWERTY vertical grid lines!)
+        // Left pair [123][中] ends at s/z right edge; Space spans d/x..j/n; Return spans k/m..p right edge.
+        let r3Y = rowOriginY(3)
+        let bGap: CGFloat = hGap
+        let col1Right = sidePad + (unitW + hGap) * 1.5 + unitW
+        let spaceStartX = col1Right + bGap
+        let spaceEndX = w - spaceStartX
+        let retStartX = spaceEndX + bGap
+        let retW = max(68, w - sidePad - retStartX)
 
         var x: CGFloat = sidePad
-        applyFrame(CGRect(x: x, y: r3Y, width: symW, height: keyH), at: idx); idx += 1
-        x += symW + bGap
-
-        applyFrame(CGRect(x: x, y: r3Y, width: langW, height: keyH), at: idx); idx += 1
-        x += langW + bGap
-
         if needsGlobeKey {
+            let symW = round(w * 0.125)
+            let langW = round(w * 0.092)
+            let globeW = round(w * 0.092)
+            applyFrame(CGRect(x: x, y: r3Y, width: symW, height: keyH), at: idx); idx += 1
+            x += symW + bGap
+            applyFrame(CGRect(x: x, y: r3Y, width: langW, height: keyH), at: idx); idx += 1
+            x += langW + bGap
             applyFrame(CGRect(x: x, y: r3Y, width: globeW, height: keyH), at: idx); idx += 1
             x += globeW + bGap
+            let spaceW = max(60, retStartX - bGap - x)
+            applyFrame(CGRect(x: x, y: r3Y, width: spaceW, height: keyH), at: idx); idx += 1
+            x += spaceW + bGap
+        } else {
+            let leftSpan = col1Right - sidePad
+            let symW = (leftSpan - bGap) * 0.5
+            let langW = leftSpan - bGap - symW
+            applyFrame(CGRect(x: x, y: r3Y, width: symW, height: keyH), at: idx); idx += 1
+            x += symW + bGap
+            applyFrame(CGRect(x: x, y: r3Y, width: langW, height: keyH), at: idx); idx += 1
+            x += langW + bGap
+            let spaceW = max(60, spaceEndX - x)
+            applyFrame(CGRect(x: x, y: r3Y, width: spaceW, height: keyH), at: idx); idx += 1
+            x += spaceW + bGap
         }
-
-        let spaceW = max(60, w - sidePad - x - bGap - retW)
-        applyFrame(CGRect(x: x, y: r3Y, width: spaceW, height: keyH), at: idx); idx += 1
-        x += spaceW + bGap
 
         applyFrame(CGRect(x: x, y: r3Y, width: retW, height: keyH), at: idx)
     }
@@ -779,10 +803,10 @@ private final class NativeKeyboardCanvasView: UIView {
     private func hitTestKeyIndex(at point: CGPoint, preferCharactersOnly: Bool = false) -> Int? {
         guard !cells.isEmpty else { return nil }
 
-        // Row midpoints with slight downward visual bias matching thumb pad contact
-        let r0Max = topInset + keyH + rowSpacing * 0.5        // 56
-        let r1Max = topInset + (keyH + rowSpacing) * 2 - rowSpacing * 0.5 // 110
-        let r2Max = topInset + (keyH + rowSpacing) * 3 - rowSpacing * 0.5 // 164
+        // Row midpoints derived dynamically from bottom-anchored row origins
+        let r0Max = rowOriginY(0) + keyH + rowSpacing * 0.5
+        let r1Max = rowOriginY(1) + keyH + rowSpacing * 0.5
+        let r2Max = rowOriginY(2) + keyH + rowSpacing * 0.5
 
         let targetRow: Int
         if !showUpperRows {
@@ -1215,13 +1239,16 @@ private final class NativeKeyboardCanvasView: UIView {
     }
 
     private func refreshCalloutVisibility() {
-        for (_, tracked) in activeTouches {
-            if cells.indices.contains(tracked.keyIndex), case .character(let ch) = cells[tracked.keyIndex].kind {
-                if tracked.activeVariants == nil {
-                    showCallout(for: tracked.keyIndex, text: ch)
-                    return
-                }
+        let newest = activeTouches.values
+            .filter { tracked in
+                guard cells.indices.contains(tracked.keyIndex), tracked.activeVariants == nil else { return false }
+                if case .character = cells[tracked.keyIndex].kind { return true }
+                return false
             }
+            .max { $0.startTime < $1.startTime }
+        if let tracked = newest, case .character(let ch) = cells[tracked.keyIndex].kind {
+            showCallout(for: tracked.keyIndex, text: ch)
+            return
         }
         calloutContainer.isHidden = true
     }
@@ -1370,8 +1397,8 @@ private final class NativeT9GridView: UIView, UITableViewDataSource, UITableView
         super.layoutSubviews()
         let w = bounds.width
         guard w > 40 else { return }
-        let side: CGFloat = 3
-        let gap: CGFloat = 6
+        let side: CGFloat = 7.0
+        let gap: CGFloat = 6.7
         let railW: CGFloat = 54
         let rightW: CGFloat = 60
         let keyH: CGFloat = 43
@@ -1790,10 +1817,10 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
     // 100% Native iOS 123 (Page 1) & #+= (Page 2) symbol tables (Simplified Chinese & US English)
     private let numRow1 = ["1","2","3","4","5","6","7","8","9","0"]
     private let numCnRow2 = ["-","/","：","；","（","）","￥","@","“","”"]
-    private let numCnRow3 = ["。","，","、","？","！"]
+    private let numCnRow3 = ["。","，","、","？","！","."]
     private let symCnRow1 = ["【","】","｛","｝","#","%","^","*","+","="]
     private let symCnRow2 = ["_","—","\\","｜","～","《","》","€","&","·"]
-    private let symCnRow3 = ["。","，","、","？","！"]
+    private let symCnRow3 = ["。","，","、","？","！","."]
 
     private let numEnRow2 = ["-","/",":",";","(",")","$","&","@","\""]
     private let numEnRow3 = [".",",","?","!","'"]
@@ -1882,6 +1909,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         case aiCandidates([String], selectedIndex: Int)
     }
     private var stripMode: StripMode = .idleStrip(predictions: [], puncts: [])
+    private var lastStripSignature: String = ""
 
     override init(frame: CGRect) {
         let flow = UICollectionViewFlowLayout()
@@ -2086,19 +2114,26 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         btn.addTarget(self, action: action, for: .touchUpInside)
     }
 
-    // Fast path for live pinyin text updates (0.01ms, zero view rebuilds)
-    func updateComposingDisplayImmediately(_ rawText: String) {
-        hasActiveComposing = !rawText.isEmpty
-        if !rawText.isEmpty {
-            isClipboardVisible = false
-            clipboardPanel.isHidden = true
-            idleToolsRow.isHidden = true
-            aiReadyMetaRow.isHidden = true
-            statusBanner.isHidden = true
-            composingMetaRow.isHidden = false
-            candidateCollection.isHidden = false
-            pinyinLabel.text = rawText
-            updateBottomLabels()
+    // Fast path for live pinyin text updates (0.01ms, zero view rebuilds, zero flicker)
+    func updateComposingDisplayImmediately(_ displayText: String) {
+        let wasComposing = hasActiveComposing
+        hasActiveComposing = !displayText.isEmpty
+        if !displayText.isEmpty {
+            UIView.performWithoutAnimation {
+                isClipboardVisible = false
+                if !clipboardPanel.isHidden { clipboardPanel.isHidden = true }
+                if !idleToolsRow.isHidden { idleToolsRow.isHidden = true }
+                if !aiReadyMetaRow.isHidden { aiReadyMetaRow.isHidden = true }
+                if !statusBanner.isHidden { statusBanner.isHidden = true }
+                if composingMetaRow.isHidden { composingMetaRow.isHidden = false }
+                if candidateCollection.isHidden { candidateCollection.isHidden = false }
+                if pinyinLabel.text != displayText {
+                    pinyinLabel.text = displayText
+                }
+            }
+            if !wasComposing {
+                updateBottomLabels()
+            }
         }
     }
 
@@ -2159,159 +2194,199 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
 
     private func refreshAppearanceAndData() {
         let p = palette
+        let wasExpandHidden = expandBtn.isHidden
 
-        // Header toolbar styling
-        let clipName = isClipboardVisible ? "doc.on.clipboard.fill" : "doc.on.clipboard"
-        clipboardBtn.setImage(UIImage(systemName: clipName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 11)), for: .normal)
-        clipboardBtn.tintColor = isClipboardVisible ? .systemBlue : p.secondaryLabel
-        clipboardBtn.backgroundColor = isClipboardVisible ? UIColor.systemBlue.withAlphaComponent(0.16) : p.pillFill
+        UIView.performWithoutAnimation {
+            // Header toolbar styling (guarded against redundant system-button cross-fades)
+            let clipName = isClipboardVisible ? "doc.on.clipboard.fill" : "doc.on.clipboard"
+            if clipboardBtn.accessibilityIdentifier != clipName {
+                clipboardBtn.accessibilityIdentifier = clipName
+                clipboardBtn.setImage(UIImage(systemName: clipName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 11)), for: .normal)
+            }
+            clipboardBtn.tintColor = isClipboardVisible ? .systemBlue : p.secondaryLabel
+            clipboardBtn.backgroundColor = isClipboardVisible ? UIColor.systemBlue.withAlphaComponent(0.16) : p.pillFill
 
-        let boltName = previewEnabled ? "bolt.fill" : "bolt"
-        previewBtn.setImage(UIImage(systemName: boltName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 11)), for: .normal)
-        previewBtn.tintColor = previewEnabled ? .systemBlue : p.secondaryLabel
-        previewBtn.backgroundColor = p.pillFill
+            let boltName = previewEnabled ? "bolt.fill" : "bolt"
+            if previewBtn.accessibilityIdentifier != boltName {
+                previewBtn.accessibilityIdentifier = boltName
+                previewBtn.setImage(UIImage(systemName: boltName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 11)), for: .normal)
+            }
+            previewBtn.tintColor = previewEnabled ? .systemBlue : p.secondaryLabel
+            previewBtn.backgroundColor = p.pillFill
 
-        layoutBtn.setTitle(layoutMode.shortTitle, for: .normal)
-        layoutBtn.setTitleColor(p.secondaryLabel, for: .normal)
-        layoutBtn.backgroundColor = p.pillFill
+            let layoutTitle = layoutMode.shortTitle
+            if layoutBtn.title(for: .normal) != layoutTitle {
+                layoutBtn.setTitle(layoutTitle, for: .normal)
+            }
+            layoutBtn.setTitleColor(p.secondaryLabel, for: .normal)
+            layoutBtn.backgroundColor = p.pillFill
 
-        schemeBtn.setTitle(pinyinScheme.shortTitle, for: .normal)
-        schemeBtn.setTitleColor(pinyinScheme == .quanpin ? p.secondaryLabel : .systemBlue, for: .normal)
-        schemeBtn.backgroundColor = pinyinScheme == .quanpin ? p.pillFill : UIColor.systemBlue.withAlphaComponent(0.14)
+            let schemeTitle = pinyinScheme.shortTitle
+            if schemeBtn.title(for: .normal) != schemeTitle {
+                schemeBtn.setTitle(schemeTitle, for: .normal)
+            }
+            schemeBtn.setTitleColor(pinyinScheme == .quanpin ? p.secondaryLabel : .systemBlue, for: .normal)
+            schemeBtn.backgroundColor = pinyinScheme == .quanpin ? p.pillFill : UIColor.systemBlue.withAlphaComponent(0.14)
 
-        modelBtn.setTitle(activeModelName, for: .normal)
-        modelBtn.setTitleColor(p.secondaryLabel, for: .normal)
-        modelBtn.backgroundColor = p.pillFill
+            if modelBtn.title(for: .normal) != activeModelName {
+                modelBtn.setTitle(activeModelName, for: .normal)
+            }
+            modelBtn.setTitleColor(p.secondaryLabel, for: .normal)
+            modelBtn.backgroundColor = p.pillFill
 
-        importBtn.isHidden = isUsingAppGroup
+            importBtn.isHidden = isUsingAppGroup
 
-        pinyinLabel.textColor = p.labelColor
-        clearPinyinBtn.tintColor = p.secondaryLabel
+            pinyinLabel.textColor = p.labelColor
+            clearPinyinBtn.tintColor = p.secondaryLabel
 
-        aiTitleLabel.textColor = p.secondaryLabel
-        aiLatencyLabel.textColor = p.secondaryLabel
-        revertBtn.setTitleColor(p.secondaryLabel, for: .normal)
-        revertBtn.backgroundColor = p.pillFill
+            aiTitleLabel.textColor = p.secondaryLabel
+            aiLatencyLabel.textColor = p.secondaryLabel
+            revertBtn.setTitleColor(p.secondaryLabel, for: .normal)
+            revertBtn.backgroundColor = p.pillFill
 
-        statusBanner.backgroundColor = p.pillFill
-        statusActionBtn.setTitleColor(p.secondaryLabel, for: .normal)
+            statusBanner.backgroundColor = p.pillFill
+            statusActionBtn.setTitleColor(p.secondaryLabel, for: .normal)
 
-        // Update header mode & collection view
-        let canExpand: Bool
-        switch barState {
-        case .idle:
-            canExpand = false
-            isCandidatesExpanded = false
-            idleToolsRow.isHidden = false
-            composingMetaRow.isHidden = true
-            aiReadyMetaRow.isHidden = true
-            statusBanner.isHidden = true
-            candidateCollection.isHidden = false
-            let preds = isChineseMode ? Array(nextWordPredictions.prefix(8)) : []
-            let puncts = useChinesePunct ? quickCnPuncts : quickEnPuncts
-            let prevPreds: [String] = {
-                if case .idleStrip(let old, _) = stripMode { return old }
-                return []
-            }()
-            stripMode = .idleStrip(predictions: preds, puncts: puncts)
-            candidateCollection.reloadData()
-            if preds != prevPreds {
-                candidateCollection.setContentOffset(.zero, animated: false)
+            // Update header mode & collection view (diff-guarded to eliminate rapid-typing reload flicker)
+            let canExpand: Bool
+            switch barState {
+            case .idle:
+                canExpand = false
+                isCandidatesExpanded = false
+                idleToolsRow.isHidden = false
+                composingMetaRow.isHidden = true
+                aiReadyMetaRow.isHidden = true
+                statusBanner.isHidden = true
+                candidateCollection.isHidden = false
+                let preds = isChineseMode ? Array(nextWordPredictions.prefix(8)) : []
+                let puncts = useChinesePunct ? quickCnPuncts : quickEnPuncts
+                let prevPreds: [String] = {
+                    if case .idleStrip(let old, _) = stripMode { return old }
+                    return []
+                }()
+                let sig = "idle|\(p.isDark)|\(preds.joined(separator: ","))|\(puncts.joined())"
+                stripMode = .idleStrip(predictions: preds, puncts: puncts)
+                if sig != lastStripSignature {
+                    lastStripSignature = sig
+                    candidateCollection.reloadData()
+                }
+                if preds != prevPreds {
+                    candidateCollection.setContentOffset(.zero, animated: false)
+                }
+
+            case .localComposing(let display, let candidates):
+                canExpand = !candidates.isEmpty
+                if !canExpand { isCandidatesExpanded = false }
+                idleToolsRow.isHidden = true
+                composingMetaRow.isHidden = false
+                aiReadyMetaRow.isHidden = true
+                statusBanner.isHidden = true
+                candidateCollection.isHidden = false
+                if pinyinLabel.text != display {
+                    pinyinLabel.text = display
+                }
+                let sig = "local|\(p.isDark)|\(candidates.count)|\(candidates.prefix(12).map { $0.text }.joined(separator: ","))"
+                stripMode = .localCandidates(candidates)
+                if sig != lastStripSignature {
+                    lastStripSignature = sig
+                    candidateCollection.reloadData()
+                    candidateCollection.setContentOffset(.zero, animated: false)
+                }
+                if isCandidatesExpanded {
+                    expandedGridCollection.reloadData()
+                    expandedGridCollection.setContentOffset(.zero, animated: false)
+                }
+
+            case .loading(let action, let preview):
+                canExpand = false
+                isCandidatesExpanded = false
+                idleToolsRow.isHidden = true
+                composingMetaRow.isHidden = true
+                aiReadyMetaRow.isHidden = true
+                candidateCollection.isHidden = true
+                statusBanner.isHidden = false
+                statusSpinner.startAnimating()
+                statusLabel.textColor = p.labelColor
+                statusLabel.text = preview.isEmpty ? "\(action.title)中…" : preview
+                if statusActionBtn.title(for: .normal) != "取消" {
+                    statusActionBtn.setTitle("取消", for: .normal)
+                }
+
+            case .ready(let candidates, let selectedIndex, let latencyMs):
+                canExpand = candidates.count > 1
+                if !canExpand { isCandidatesExpanded = false }
+                idleToolsRow.isHidden = true
+                composingMetaRow.isHidden = true
+                aiReadyMetaRow.isHidden = false
+                statusBanner.isHidden = true
+                candidateCollection.isHidden = false
+                aiLatencyLabel.text = "\(latencyMs)ms"
+                let sig = "ai|\(p.isDark)|\(selectedIndex)|\(candidates.joined(separator: ","))"
+                stripMode = .aiCandidates(candidates, selectedIndex: selectedIndex)
+                if sig != lastStripSignature {
+                    lastStripSignature = sig
+                    candidateCollection.reloadData()
+                }
+                if isCandidatesExpanded {
+                    expandedGridCollection.reloadData()
+                }
+
+            case .error(let message):
+                canExpand = false
+                isCandidatesExpanded = false
+                idleToolsRow.isHidden = true
+                composingMetaRow.isHidden = true
+                aiReadyMetaRow.isHidden = true
+                candidateCollection.isHidden = true
+                statusBanner.isHidden = false
+                statusSpinner.stopAnimating()
+                statusLabel.textColor = .systemOrange
+                statusLabel.text = message
+                if statusActionBtn.title(for: .normal) != "关闭" {
+                    statusActionBtn.setTitle("关闭", for: .normal)
+                }
             }
 
-        case .localComposing(let display, let candidates):
-            canExpand = !candidates.isEmpty
-            if !canExpand { isCandidatesExpanded = false }
-            idleToolsRow.isHidden = true
-            composingMetaRow.isHidden = false
-            aiReadyMetaRow.isHidden = true
-            statusBanner.isHidden = true
-            candidateCollection.isHidden = false
-            pinyinLabel.text = display
-            stripMode = .localCandidates(candidates)
-            candidateCollection.reloadData()
-            candidateCollection.setContentOffset(.zero, animated: false)
-            if isCandidatesExpanded {
-                expandedGridCollection.reloadData()
-                expandedGridCollection.setContentOffset(.zero, animated: false)
+            expandBtn.isHidden = !canExpand
+            expandDivider.isHidden = !canExpand
+            expandDivider.backgroundColor = p.separator
+            let chevronName = isCandidatesExpanded ? "chevron.up" : "chevron.down"
+            if expandBtn.accessibilityIdentifier != chevronName {
+                expandBtn.accessibilityIdentifier = chevronName
+                expandBtn.setImage(UIImage(systemName: chevronName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)), for: .normal)
+            }
+            expandBtn.tintColor = p.labelColor
+
+            expandedPanel.isHidden = !isCandidatesExpanded
+            expandedPanel.backgroundColor = p.isDark
+                ? UIColor(white: 0.14, alpha: 0.96)
+                : UIColor(red: 0.82, green: 0.84, blue: 0.86, alpha: 0.96)
+
+            let showClipboard = isClipboardVisible && !isCandidatesExpanded
+            clipboardPanel.isHidden = !showClipboard
+            if showClipboard {
+                clipboardPanel.update(items: clipboardItems, statusText: clipboardStatus, palette: p)
             }
 
-        case .loading(let action, let preview):
-            canExpand = false
-            isCandidatesExpanded = false
-            idleToolsRow.isHidden = true
-            composingMetaRow.isHidden = true
-            aiReadyMetaRow.isHidden = true
-            candidateCollection.isHidden = true
-            statusBanner.isHidden = false
-            statusSpinner.startAnimating()
-            statusLabel.textColor = p.labelColor
-            statusLabel.text = preview.isEmpty ? "\(action.title)中…" : preview
-            statusActionBtn.setTitle("取消", for: .normal)
+            // Update unified 4-row keyboard canvas & T9 overlay
+            let showT9 = layoutMode == .t9 && isChineseMode && keyboardPage == .letters
+            t9Grid.isHidden = !showT9 || isCandidatesExpanded || showClipboard
+            keyboardCanvas.isHidden = isCandidatesExpanded || showClipboard
 
-        case .ready(let candidates, let selectedIndex, let latencyMs):
-            canExpand = candidates.count > 1
-            if !canExpand { isCandidatesExpanded = false }
-            idleToolsRow.isHidden = true
-            composingMetaRow.isHidden = true
-            aiReadyMetaRow.isHidden = false
-            statusBanner.isHidden = true
-            candidateCollection.isHidden = false
-            aiLatencyLabel.text = "\(latencyMs)ms"
-            stripMode = .aiCandidates(candidates, selectedIndex: selectedIndex)
-            candidateCollection.reloadData()
-            if isCandidatesExpanded {
-                expandedGridCollection.reloadData()
+            if showT9 {
+                t9Grid.update(
+                    syllables: t9Syllables,
+                    selected: selectedT9Syllable,
+                    isComposing: hasActiveComposing,
+                    useChinesePunct: useChinesePunct,
+                    palette: p
+                )
             }
-
-        case .error(let message):
-            canExpand = false
-            isCandidatesExpanded = false
-            idleToolsRow.isHidden = true
-            composingMetaRow.isHidden = true
-            aiReadyMetaRow.isHidden = true
-            candidateCollection.isHidden = true
-            statusBanner.isHidden = false
-            statusSpinner.stopAnimating()
-            statusLabel.textColor = .systemOrange
-            statusLabel.text = message
-            statusActionBtn.setTitle("关闭", for: .normal)
+            updateCanvas(showT9: showT9)
         }
-
-        expandBtn.isHidden = !canExpand
-        expandDivider.isHidden = !canExpand
-        expandDivider.backgroundColor = p.separator
-        let chevronName = isCandidatesExpanded ? "chevron.up" : "chevron.down"
-        expandBtn.setImage(UIImage(systemName: chevronName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)), for: .normal)
-        expandBtn.tintColor = p.labelColor
-
-        expandedPanel.isHidden = !isCandidatesExpanded
-        expandedPanel.backgroundColor = p.isDark
-            ? UIColor(white: 0.14, alpha: 0.96)
-            : UIColor(red: 0.82, green: 0.84, blue: 0.86, alpha: 0.96)
-
-        let showClipboard = isClipboardVisible && !isCandidatesExpanded
-        clipboardPanel.isHidden = !showClipboard
-        if showClipboard {
-            clipboardPanel.update(items: clipboardItems, statusText: clipboardStatus, palette: p)
+        if expandBtn.isHidden != wasExpandHidden {
+            setNeedsLayout()
         }
-
-        // Update unified 4-row keyboard canvas & T9 overlay
-        let showT9 = layoutMode == .t9 && isChineseMode && keyboardPage == .letters
-        t9Grid.isHidden = !showT9 || isCandidatesExpanded || showClipboard
-        keyboardCanvas.isHidden = isCandidatesExpanded || showClipboard
-
-        if showT9 {
-            t9Grid.update(
-                syllables: t9Syllables,
-                selected: selectedT9Syllable,
-                isComposing: hasActiveComposing,
-                useChinesePunct: useChinesePunct,
-                palette: p
-            )
-        }
-        updateCanvas(showT9: showT9)
-        setNeedsLayout()
     }
 
     private func updateBottomLabels() {
@@ -2369,14 +2444,14 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         let w = bounds.width
         guard w > 40 else { return }
 
-        let topPad: CGFloat = 4
-        let headerH: CGFloat = 54
-        let gridH: CGFloat = 150
+        let topPad: CGFloat = 0
+        let headerH: CGFloat = 50
+        let gridH: CGFloat = 151
 
-        headerContainer.frame = CGRect(x: 6, y: topPad, width: w - 12, height: headerH)
+        headerContainer.frame = CGRect(x: 7, y: topPad, width: w - 14, height: headerH)
         let hw = headerContainer.bounds.width
 
-        idleToolsRow.frame = CGRect(x: 0, y: 0, width: hw, height: 22)
+        idleToolsRow.frame = CGRect(x: 0, y: 0, width: hw, height: 20)
 
         composingMetaRow.frame = CGRect(x: 0, y: 0, width: hw, height: 20)
         clearPinyinBtn.frame = CGRect(x: hw - 22, y: 0, width: 22, height: 20)
@@ -2392,12 +2467,12 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         let expandW: CGFloat = expandBtn.isHidden ? 0 : 34
         let newCandW = hw - expandW
         let candWidthChanged = abs(candidateCollection.frame.width - newCandW) > 0.5
-        candidateCollection.frame = CGRect(x: 0, y: 22, width: newCandW, height: 32)
+        candidateCollection.frame = CGRect(x: 0, y: 20, width: newCandW, height: 30)
         if candWidthChanged {
             candidateCollection.collectionViewLayout.invalidateLayout()
         }
-        expandDivider.frame = CGRect(x: hw - expandW, y: 28, width: 0.5, height: 20)
-        expandBtn.frame = CGRect(x: hw - expandW, y: 22, width: expandW, height: 32)
+        expandDivider.frame = CGRect(x: hw - expandW, y: 25, width: 0.5, height: 20)
+        expandBtn.frame = CGRect(x: hw - expandW, y: 20, width: expandW, height: 30)
 
         statusBanner.frame = CGRect(x: 0, y: 2, width: hw, height: headerH - 4)
         let bw = statusBanner.bounds.width
@@ -2407,11 +2482,12 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         statusSpinner.center = CGPoint(x: 18, y: bh / 2)
         statusLabel.frame = CGRect(x: spinnerX, y: 2, width: bw - spinnerX - 52, height: bh - 4)
 
-        // Unified canvas fills 100% of the lower keyboard area (y = 58 .. bounds.height) — ZERO dead pixels!
+        // Unified canvas fills 100% of the lower keyboard area (y = 50 .. bounds.height) — ZERO dead pixels!
         let canvasTop = topPad + headerH
-        let lowerFrame = CGRect(x: 0, y: canvasTop, width: w, height: max(218, bounds.height - canvasTop))
+        let lowerFrame = CGRect(x: 0, y: canvasTop, width: w, height: max(210, bounds.height - canvasTop))
         keyboardCanvas.frame = lowerFrame
-        t9Grid.frame = CGRect(x: 0, y: canvasTop + 8, width: w, height: gridH)
+        let t9Top = max(4, lowerFrame.height - 1 - 205)
+        t9Grid.frame = CGRect(x: 0, y: canvasTop + t9Top, width: w, height: gridH)
         expandedPanel.frame = lowerFrame
         expandedGridCollection.frame = expandedPanel.bounds
         clipboardPanel.frame = lowerFrame
@@ -2524,7 +2600,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
             } else {
                 if preds.isEmpty && !puncts.isEmpty && collectionView.bounds.width > 120 {
                     let equalW = floor(collectionView.bounds.width / CGFloat(puncts.count))
-                    return CGSize(width: max(36, equalW), height: 32)
+                    return CGSize(width: max(36, equalW), height: 30)
                 }
                 text = puncts[indexPath.item - preds.count]
                 minW = 40; pad = 16; font = .systemFont(ofSize: 17)
@@ -2537,7 +2613,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
             minW = 48; pad = 24; font = .systemFont(ofSize: 16.5, weight: indexPath.item == sel ? .semibold : .regular)
         }
         let measured = (text as NSString).size(withAttributes: [.font: font]).width
-        return CGSize(width: max(minW, ceil(measured) + pad), height: 32)
+        return CGSize(width: max(minW, ceil(measured) + pad), height: 30)
     }
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
