@@ -9,7 +9,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <AssemblyName>TypeFlow</AssemblyName>
     <RootNamespace>TypeFlow</RootNamespace>
-    <Version>1.0.1</Version>
+    <Version>1.0.2</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\TypeFlow.ico</ApplicationIcon>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
