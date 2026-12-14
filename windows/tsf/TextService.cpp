@@ -461,6 +461,11 @@ LRESULT CALLBACK TextService::MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         return 0;
     }
     if (self && msg == WM_APP + 0x106) {
+        // The desktop dismissed this prediction bar. Ignore a late dismissal after another commit.
+        if (wParam == 0x39 && !self->composition && static_cast<LPARAM>(self->localSeq) == lParam) {
+            self->predictionCount = 0;
+            return 0;
+        }
         if (wParam >= 0x30 && wParam < 0x39) {
             if (!self->composition && self->predictionCount > 0 && self->localSeq == lParam &&
                 static_cast<int>(wParam - 0x30) < self->predictionCount &&

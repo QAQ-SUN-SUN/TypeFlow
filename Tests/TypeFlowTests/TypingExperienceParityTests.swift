@@ -160,6 +160,20 @@ struct TypingExperienceParityTests {
 
     // MARK: - 4. TypeFlowConfig Defaults & Codable Round-Trip
 
+    @Test func predictionToggleAppliesToInitialAndChainedWordsOnly() {
+        var config = TypeFlowConfig.default
+        let initial = config
+        #expect(NextWordPredictor.shouldShow(after: "今天", config: config))
+        config.enableNextWordPrediction = false
+        #expect(!NextWordPredictor.shouldShow(after: "今天", config: config))
+        #expect(!NextWordPredictor.shouldShow(after: "天气", config: config))
+        #expect(config.sameLearningSettings(as: initial))
+        #expect(config.enableEmojiSuggestions == initial.enableEmojiSuggestions)
+        config.enableNextWordPrediction = true
+        #expect(NextWordPredictor.shouldShow(after: "天气", config: config))
+        #expect(!NextWordPredictor.shouldShow(after: "Swift", config: config))
+    }
+
     @Test func configTypingExperienceFlagsDefaultAndRoundTrip() throws {
         let def = TypeFlowConfig.default
         #expect(def.enableNextWordPrediction == true)

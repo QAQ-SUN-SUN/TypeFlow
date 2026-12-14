@@ -283,7 +283,8 @@
                                     <CheckBox x:Name="FuzzyIangUangCheck" Content="ian↔iang / uan↔uang" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
                                 </UniformGrid>
                                 <CheckBox x:Name="EmojiSuggestionsCheck" Content="候选栏 Emoji 表情联想" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
-                                <CheckBox x:Name="NextWordPredictionCheck" Content="上屏后零按键下一词联想" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                                <CheckBox x:Name="NextWordPredictionCheck" Content="打字后自动显示下一词联想" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
+                                <TextBlock Text="关闭后，选词上屏时不再弹出联想条。拼音候选、学习排序和 Emoji 联想不受影响。" Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="20,0,0,6"/>
                                 <CheckBox x:Name="Programmer" Content="程序员半角标点" Checked="BehaviorControl_Changed" Unchecked="BehaviorControl_Changed"/>
                                 <DockPanel Margin="0,10,0,0">
                                     <Button Content="重新部署词库" Click="DeployRime"/>

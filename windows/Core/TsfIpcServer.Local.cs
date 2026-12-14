@@ -53,7 +53,8 @@ internal enum CandidateControlAction
 
 internal sealed record ComposingView(string Preedit, string[] Items, int Highlight, int Page,
     System.Drawing.Rectangle Caret, Action<int> Pick, bool IsPrediction = false,
-    Action<int, CandidateControlAction>? Control = null, Func<int, bool>? IsPinned = null, bool HasContext = false);
+    Action<int, CandidateControlAction>? Control = null, Func<int, bool>? IsPinned = null, bool HasContext = false,
+    Action? ExpirePrediction = null);
 
 public sealed partial class TsfIpcServer
 {
@@ -132,8 +133,10 @@ public sealed partial class TsfIpcServer
     {
         lock (_stateLock)
         {
-            if (!_isTsfActive || _activeTsfMsgHwnd == 0) return;
             var c = ConfigStore.Shared.Config;
+            if (!c.EnableNextWordPrediction && predictions.Length > 0)
+                DismissPredictions(hideHud: true);
+            if (!_isTsfActive || _activeTsfMsgHwnd == 0) return;
             var process = WindowsAppCategory.ProcessName(_activeFocusHwnd) ?? "";
             learningCategory = c.EnableLearning && LearningPolicy.AllowsApp(c, process)
                 ? WindowsAppCategory.Classify(process) : "";
@@ -154,6 +157,12 @@ public sealed partial class TsfIpcServer
         predictions = [];
         predictionAnchor = "";
         if (hideHud && had && preedit.Length == 0) HideHud?.Invoke();
+    }
+    // The TSF client also caches the count for digit and Escape routing.
+    private void DismissPredictions(bool hideHud)
+    {
+        Win32Api.PostMessage(clock.Target.Service, Win32Api.WM_APP + 0x106, 0x39, (nint)clock.Revision);
+        ClearPredictions(hideHud);
     }
     private void EndPreedit(bool hideHud = true)
     {
@@ -183,14 +192,22 @@ public sealed partial class TsfIpcServer
             lock (_stateLock)
             {
                 if (clock.Revision != seq || clock.Target != target || _focusedWindow() != hwnd ||
-                    index < 0 || index >= 9 || index >= predictions.Length) return;
+                    !ConfigStore.Shared.Config.EnableNextWordPrediction || index < 0 || index >= 9 || index >= predictions.Length) return;
                 Win32Api.PostMessage(service, Win32Api.WM_APP + 0x106, 0x30 + index, (nint)seq);
             }
         },
         IsPrediction: true,
         Control: (index, action) => HandleCandidateControl(seq, target, hwnd, service, caret, index, action, isPrediction: true),
         IsPinned: null,
-        HasContext: !string.IsNullOrEmpty(predictionAnchor));
+        HasContext: !string.IsNullOrEmpty(predictionAnchor),
+        ExpirePrediction: () =>
+        {
+            lock (_stateLock)
+            {
+                if (clock.Revision == seq && clock.Target == target && predictions.Length > 0)
+                    DismissPredictions(hideHud: false);
+            }
+        });
     }
 
     private ComposingView BuildComposingView(long seq, LocalTarget target, nint hwnd, nint service, System.Drawing.Rectangle caret)
@@ -236,7 +253,7 @@ public sealed partial class TsfIpcServer
             string prev;
             if (isPrediction)
             {
-                if (index < 0 || index >= predictions.Length) return;
+                if (!cfg.EnableNextWordPrediction || index < 0 || index >= predictions.Length) return;
                 text = predictions[index].Trim();
                 code = "";
                 prev = predictionAnchor;
@@ -302,7 +319,7 @@ public sealed partial class TsfIpcServer
                 predictions = predictions.Where(p => !string.Equals(p.Trim(), text, StringComparison.Ordinal)).ToArray();
                 if (predictions.Length == 0)
                 {
-                    ClearPredictions(hideHud: false);
+                    DismissPredictions(hideHud: false);
                     shouldHide = true;
                 }
                 else
@@ -517,14 +534,13 @@ public sealed partial class TsfIpcServer
             if (key is >= 0x10030 and < 0x10039)
             {
                 int predIdx = key - 0x10030;
-                if (predIdx >= predictions.Length)
+                if (!ConfigStore.Shared.Config.EnableNextWordPrediction || predIdx >= predictions.Length)
                 {
                     ClearPredictions(hideHud: true);
                     return "{}";
                 }
                 var chosen = predictions[predIdx];
                 var anchor = predictionAnchor;
-                ClearPredictions();
                 var predReply = Finish(chosen);
                 var predCfg = ConfigStore.Shared.Config;
                 var process = WindowsAppCategory.ProcessName(hwnd);

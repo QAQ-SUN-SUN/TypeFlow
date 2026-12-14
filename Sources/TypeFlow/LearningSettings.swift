@@ -94,6 +94,9 @@ struct LearningSettings: View {
                     .font(.caption).foregroundStyle(DesktopStyle.muted)
             }
             Toggle("候选栏显示 Emoji 表情联想", isOn: $store.config.enableEmojiSuggestions)
+            Toggle("打字后自动显示下一词联想", isOn: $store.config.enableNextWordPrediction)
+            Text("关闭后，选词上屏时不再弹出联想条。拼音候选、学习排序和 Emoji 联想不受影响。")
+                .font(.caption).foregroundStyle(DesktopStyle.muted)
             Toggle("程序员半角标点", isOn: $store.config.enableProgrammerPunctuation)
             Toggle("允许 Shift + 空格切换全角", isOn: $store.config.enableShiftSpaceFullShape)
             HStack {
