@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 
 // MARK: - Public Data Structures
@@ -170,7 +171,7 @@ public final class AdaptiveHitTargetEngine {
     private static let sessionAlpha: Double = 0.08
     private static let sessionMaxOffset: Double = 2.0
     private static let maxBoundaryWindow: Int = 100
-    private static let minWindowForTuning: Int = 12
+    public static let minWindowForTuning: Int = 12
     private static let retypeAttributionWindow: TimeInterval = 1.5
 
     // Reference key geometry used when rendering snapshots without live layout
@@ -243,6 +244,7 @@ public final class AdaptiveHitTargetEngine {
 
     private struct PersistedProfile: Codable {
         var version: Int = 1
+        var resetID: UUID? // Legacy profiles have no reset marker.
         var lastActiveBucket: Int?
         var buckets: [String: WidthBucketModel] = [:]
     }
@@ -259,6 +261,7 @@ public final class AdaptiveHitTargetEngine {
     private let storageURL: URL
     private var profile = PersistedProfile()
     private var isDirty = false
+    private var saveScheduled = false
     private var lastLoadedMTime: Date?
 
     // Ephemeral session state (never persisted)
@@ -653,6 +656,7 @@ public final class AdaptiveHitTargetEngine {
         profile.lastActiveBucket = bucketInt
         var bucket = profile.buckets[bucketKey] ?? WidthBucketModel()
 
+        let previousRescues = bucket.totalConfirmedRescues
         var anySampleAdded = false
         for record in consumed {
             let res = record.resolution
@@ -698,9 +702,11 @@ public final class AdaptiveHitTargetEngine {
         }
 
         if anySampleAdded {
-            autoTuneLocked(&bucket, triggerFastBackoff: false)
+            if bucket.totalConfirmedRescues != previousRescues {
+                autoTuneLocked(&bucket, triggerFastBackoff: false)
+            }
             profile.buckets[bucketKey] = bucket
-            isDirty = true
+            scheduleSaveLocked()
         }
     }
 
@@ -714,8 +720,7 @@ public final class AdaptiveHitTargetEngine {
         clearSuppressionLocked()
     }
 
-    public func endSession() {
-        lock.lock()
+    private func clearSessionLocked() {
         sessionShiftX = 0
         sessionShiftY = 0
         lastKeystrokeTimestamp = 0
@@ -724,6 +729,11 @@ public final class AdaptiveHitTargetEngine {
         lastDeletedRecord = nil
         lastDeletedTimestamp = 0
         clearSuppressionLocked()
+    }
+
+    public func endSession() {
+        lock.lock()
+        clearSessionLocked()
         saveToDiskIfDirtyLocked()
         lock.unlock()
     }
@@ -731,24 +741,23 @@ public final class AdaptiveHitTargetEngine {
     public func flushPersistence() {
         lock.lock()
         saveToDiskIfDirtyLocked()
+        reloadFromDiskIfChangedLocked()
         lock.unlock()
     }
 
-    public func resetCalibration() {
+    @discardableResult
+    public func resetCalibration() -> Bool {
         lock.lock()
-        profile = PersistedProfile()
-        sessionShiftX = 0
-        sessionShiftY = 0
-        lastKeystrokeTimestamp = 0
-        pendingTouches.removeAll(keepingCapacity: false)
-        currentBufferHasEdits = false
-        lastDeletedRecord = nil
-        lastDeletedTimestamp = 0
-        clearSuppressionLocked()
-        isDirty = false
-        try? FileManager.default.removeItem(at: storageURL)
-        lastLoadedMTime = nil
-        lock.unlock()
+        defer { lock.unlock() }
+        // Leave a marker even if no samples have reached disk yet.
+        return withWriteLock {
+            let empty = PersistedProfile(resetID: UUID())
+            guard writeProfileLocked(empty) else { return false }
+            profile = empty
+            clearSessionLocked()
+            isDirty = false
+            return true
+        }
     }
 
     // MARK: - Asymmetric Closed-Loop Auto-Tuning
@@ -766,7 +775,7 @@ public final class AdaptiveHitTargetEngine {
         }
         autoTuneLocked(&bucket, triggerFastBackoff: immediateBackoff)
         profile.buckets[bucketKey] = bucket
-        isDirty = true
+        scheduleSaveLocked()
     }
 
     private func autoTuneLocked(_ bucket: inout WidthBucketModel, triggerFastBackoff: Bool) {
@@ -927,30 +936,66 @@ public final class AdaptiveHitTargetEngine {
     }
 
     private func reloadFromDiskIfChangedLocked() {
-        guard !isDirty else { return }
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: storageURL.path),
-              let mtime = attrs[.modificationDate] as? Date else {
-            return
+              let mtime = attrs[.modificationDate] as? Date,
+              lastLoadedMTime != mtime,
+              let data = try? Data(contentsOf: storageURL),
+              let decoded = try? JSONDecoder().decode(PersistedProfile.self, from: data) else { return }
+        if decoded.resetID != profile.resetID {
+            clearSessionLocked()
+            isDirty = false
         }
-        if lastLoadedMTime == mtime { return }
-        if let data = try? Data(contentsOf: storageURL),
-           let decoded = try? JSONDecoder().decode(PersistedProfile.self, from: data) {
-            self.profile = decoded
-            self.lastLoadedMTime = mtime
+        guard !isDirty else { return }
+        profile = decoded
+        lastLoadedMTime = mtime
+    }
+
+    // Coalesce commits without postponing persistence during continuous typing.
+    private func scheduleSaveLocked(retries: Int = 3) {
+        isDirty = true
+        guard !saveScheduled else { return }
+        saveScheduled = true
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            self.saveScheduled = false
+            self.saveToDiskIfDirtyLocked(retries: retries)
         }
     }
 
-    private func saveToDiskIfDirtyLocked() {
-        guard isDirty else { return }
+    // Atomic replacement changes the profile inode. Lock a stable sibling so a reset
+    // cannot race the keyboard between checking the reset marker and replacing the file.
+    private func withWriteLock(_ action: () -> Bool) -> Bool {
         let dir = storageURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        guard let data = try? JSONEncoder().encode(profile) else { return }
-        if (try? data.write(to: storageURL, options: .atomic)) != nil {
+        let fd = open(storageURL.appendingPathExtension("lock").path, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return false }
+        defer { flock(fd, LOCK_UN) }
+        return action()
+    }
+
+    private func saveToDiskIfDirtyLocked(retries: Int = 3) {
+        guard isDirty else { return }
+        let saved = withWriteLock {
+            reloadFromDiskIfChangedLocked()
+            guard isDirty else { return true }
+            guard writeProfileLocked(profile) else { return false }
             isDirty = false
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: storageURL.path),
-               let mtime = attrs[.modificationDate] as? Date {
-                lastLoadedMTime = mtime
-            }
+            return true
+        }
+        if !saved && retries > 0 { scheduleSaveLocked(retries: retries - 1) }
+    }
+
+    private func writeProfileLocked(_ value: PersistedProfile) -> Bool {
+        do {
+            try JSONEncoder().encode(value).write(to: storageURL, options: .atomic)
+            lastLoadedMTime = try? FileManager.default.attributesOfItem(atPath: storageURL.path)[.modificationDate] as? Date
+            return true
+        } catch {
+            return false
         }
     }
 }

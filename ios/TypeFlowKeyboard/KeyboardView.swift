@@ -2174,6 +2174,10 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         importBtn.contentEdgeInsets = UIEdgeInsets(top: 0, left: 6, bottom: 0, right: 6)
         importBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         importBtn.addTarget(self, action: #selector(tapImport), for: .touchUpInside)
+        importBtn.accessibilityHint = "轻点导入配置，长按查看键盘本地热区统计"
+        let statsPress = UILongPressGestureRecognizer(target: self, action: #selector(showTouchStats(_:)))
+        statsPress.cancelsTouchesInView = true
+        importBtn.addGestureRecognizer(statsPress)
 
         for v in [convertBtn, polishBtn, translateBtn, spacer, clipboardBtn, previewBtn, layoutBtn, schemeBtn, modelBtn, importBtn] {
             idleToolsRow.addArrangedSubview(v)
@@ -2742,6 +2746,68 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
     @objc private func tapScheme() { onCycleScheme?() }
     @objc private func tapModel() { onCycleModel?() }
     @objc private func tapImport() { onImportConfig?() }
+
+    // Keep diagnostics inside the keyboard's own bounds, even in hosts that clip extension UI.
+    @objc private func showTouchStats(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        let stats = AdaptiveHitTargetEngine.shared.snapshot(canvasWidth: keyboardCanvas.bounds.width)
+        let state = ConfigStore.shared.config.enableAdaptiveHitTarget
+            ? (adaptiveEnabled ? "已开启" : "已开启，当前暂停") : "已关闭"
+        let panel = UIStackView(frame: bounds)
+        panel.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        panel.backgroundColor = .secondarySystemBackground
+        panel.axis = .vertical
+        panel.isLayoutMarginsRelativeArrangement = true
+        panel.layoutMargins = UIEdgeInsets(top: 10, left: 12, bottom: 8, right: 12)
+        panel.accessibilityViewIsModal = true
+
+        let title = UILabel()
+        title.font = .systemFont(ofSize: 15, weight: .semibold)
+        title.textAlignment = .center
+        title.text = "键盘本地热区 · \(state) · \(stats.canvasWidthBucket) pt"
+        let detail = UILabel()
+        detail.font = .monospacedDigitSystemFont(ofSize: 14, weight: .regular)
+        detail.numberOfLines = 0
+        detail.textAlignment = .center
+        detail.text = """
+        干净样本 \(stats.cleanSampleCount) · 近期边界事件 \(stats.windowEventCount)
+        累计救援 \(stats.confirmedRescueCount) · 反悔 \(stats.overrideUndoCount) · 漏救 \(stats.missedRescueCount)
+        \(String(format: "近期反悔率 %.1f%% · 漏救率 %.1f%%", stats.undoRate * 100, stats.missRate * 100))
+        \(String(format: "语言权重 %.3f · 安全核 %.3f · 位移上限 %.3f", stats.lambdaBase, stats.anchorRatio, stats.maxShiftRatio))
+        至少 \(AdaptiveHitTargetEngine.minWindowForTuning) 次边界事件后才可能调参
+        """
+        let close = UIButton(type: .system)
+        close.setTitle("关闭", for: .normal)
+        close.addAction(UIAction { [weak panel] _ in panel?.removeFromSuperview() }, for: .touchUpInside)
+        let reset = UIButton(type: .system)
+        reset.tintColor = .systemRed
+        reset.setTitle("重置校准…", for: .normal)
+        reset.addAction(UIAction { [weak self, weak reset, weak panel] _ in
+            guard let self, let reset else { return }
+            if !reset.isSelected {
+                reset.isSelected = true
+                reset.setTitle("确认重置", for: .selected)
+                detail.text = "将清除所有键盘宽度下的触控样本和统计，\n并恢复默认参数。此操作无法撤销。"
+                close.setTitle("取消", for: .normal)
+                return
+            }
+            guard AdaptiveHitTargetEngine.shared.resetCalibration() else {
+                detail.text = "重置未完成，请稍后重试"
+                reset.isSelected = false
+                close.setTitle("关闭", for: .normal)
+                return
+            }
+            self.updateBottomLabels()
+            panel?.removeFromSuperview()
+        }, for: .touchUpInside)
+        let actions = UIStackView(arrangedSubviews: [close, reset])
+        actions.distribution = .fillEqually
+        actions.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        panel.addArrangedSubview(title)
+        panel.addArrangedSubview(detail)
+        panel.addArrangedSubview(actions)
+        addSubview(panel)
+    }
     @objc private func tapClearComposing() { onClearComposing?() }
     @objc private func tapRevert() { onRevertAI?() }
 
