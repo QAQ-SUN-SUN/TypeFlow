@@ -1,0 +1,28 @@
+# Standalone alternative for a TypeFlow checkout. Save as .github/workflows/build-ios.yml
+# The main repository already supports target=ios in build-and-release.yml.
+name: Build TypeFlow iOS IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios-unsigned:
+    name: Build iOS Unsigned IPA (Sideload Ready)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build and verify unsigned IPA
+        run: bash ios/scripts/build_unsigned_ipa.sh
+      - name: Upload iOS unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: TypeFlow-iOS-Unsigned-IPA
+          path: ios/dist/TypeFlow-iOS-unsigned.ipa
+          if-no-files-found: error
