@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 
 // MARK: - Minimal Test Harness
@@ -276,9 +277,17 @@ do {
         )
         engine.recordPendingKeystroke(retypeH, nextLetterProbs: probs, contextSignature: ctx, canvasWidth: 390)
         engine.discardPendingBuffer()
+        if cycle == 10 {
+            expect(engine.currentParameters(canvasWidth: 390).lambdaBase == initialParams.lambdaBase,
+                   "11 boundary events must not trigger tuning")
+        } else if cycle == 11 {
+            expect(engine.currentParameters(canvasWidth: 390).lambdaBase > initialParams.lambdaBase,
+                   "12 missed rescues should trigger tuning")
+        }
         ts += 0.15
     }
 
+    engine.endSession()
     let afterParams = engine.currentParameters(canvasWidth: 390)
     expect(afterParams.lambdaBase > initialParams.lambdaBase, "Slow ramp must increase lambdaBase (\(initialParams.lambdaBase) -> \(afterParams.lambdaBase))")
     expect(afterParams.maxShiftRatio >= initialParams.maxShiftRatio, "Slow ramp must gently relax maxShiftRatio")
@@ -351,6 +360,66 @@ do {
     let resetSnap = reloaded.snapshot(canvasWidth: 390)
     expect(resetSnap.cleanSampleCount == 0, "Reset must clear cleanSampleCount")
     expect(abs(resetSnap.lambdaBase - AdaptiveHitTargetEngine.defaultLambdaBase) < 1e-6, "Reset must restore default lambdaBase")
+}
+
+// MARK: - Automatic checkpoints and shared-container reset
+
+do {
+    let url = tempStorageURL("test_checkpoint")
+    try? FileManager.default.removeItem(at: url)
+    let keyboard = AdaptiveHitTargetEngine(storageURL: url)
+    let app = AdaptiveHitTargetEngine(storageURL: url)
+    let keys = makeQWERTYGeometries()
+    let key = keys[0]
+    let probs = makeProbs(boosted: [:])
+    func commit(_ engine: AdaptiveHitTargetEngine) {
+        let resolution = engine.resolveLetterHit(
+            point: CGPoint(x: key.frame.midX, y: key.frame.midY), keys: keys,
+            canvasWidth: 390, nextLetterProbs: probs, confidence: 0.9,
+            timestamp: 1, contextSignature: "zh:"
+        )!
+        engine.recordPendingKeystroke(resolution, nextLetterProbs: probs, contextSignature: "zh:", canvasWidth: 390)
+        engine.recordConfirmedCommit(canvasWidth: 390)
+    }
+
+    for _ in 0..<16 { commit(keyboard) }
+    let deadline = Date().addingTimeInterval(3)
+    while app.snapshot().cleanSampleCount != 16 && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+    let saved = app.snapshot()
+    expect(saved.cleanSampleCount == 16, "Active keyboard must checkpoint without ending the session")
+    expect(saved.windowEventCount == 0 && saved.lambdaBase == AdaptiveHitTargetEngine.defaultLambdaBase,
+           "Clean taps alone must not count as boundary events or change parameters")
+
+    commit(keyboard)
+    app.resetCalibration()
+    keyboard.flushPersistence()
+    expect(keyboard.snapshot().cleanSampleCount == 0, "Keyboard must adopt an external reset")
+    expect(AdaptiveHitTargetEngine(storageURL: url).snapshot().cleanSampleCount == 0,
+           "A pending keyboard save must not resurrect reset samples")
+    commit(keyboard)
+    keyboard.flushPersistence()
+    expect(app.snapshot().cleanSampleCount == 1, "New samples must persist after reset")
+    app.resetCalibration()
+    keyboard.flushPersistence()
+    commit(keyboard)
+    keyboard.endSession()
+    expect(app.snapshot().cleanSampleCount == 1, "A clean keyboard must notice reset before first new input")
+
+    let fd = open(url.appendingPathExtension("lock").path, O_RDWR)
+    expect(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0, "Simulated writer must own the lock")
+    commit(keyboard)
+    keyboard.flushPersistence()
+    expect(!app.resetCalibration(), "A competing reset must report a busy file")
+    expect(app.snapshot().cleanSampleCount == 1, "Busy file must remain unchanged")
+    close(fd)
+    let retryDeadline = Date().addingTimeInterval(3)
+    while app.snapshot().cleanSampleCount != 2 && Date() < retryDeadline { Thread.sleep(forTimeInterval: 0.02) }
+    expect(app.snapshot().cleanSampleCount == 2, "Keyboard must retry after the lock is released")
+
+    let ramp = AdaptiveHitTargetEngine(storageURL: tempStorageURL("test_ramp"))
+    let before = ramp.snapshot()
+    commit(ramp)
+    expect(ramp.snapshot().lambdaBase == before.lambdaBase, "Ordinary commits must not replay prior tuning")
 }
 
 // MARK: - 7. LocalPinyinEngine Next-Letter Prediction (Quanpin / Flypy Shuangpin / English)

@@ -1,9 +1,11 @@
 import SwiftUI
 
 struct AdaptiveTouchSettingsView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var store: ConfigStore
     @State private var snapshot: AdaptiveTouchSnapshot = AdaptiveHitTargetEngine.shared.snapshot()
     @State private var showResetConfirm = false
+    @State private var resetFailed = false
 
     private let qwertyRows: [[Character]] = [
         Array("qwertyuiop"),
@@ -23,93 +25,115 @@ struct AdaptiveTouchSettingsView: View {
                 Text("仅在 26 键字母页的普通输入态生效；密码框、验证码框、Shift/CapsLock 大写及九宫格自动禁用。校准数据仅保存在本机，不会跨端同步。")
             }
 
-            Section {
-                LabeledContent("当前宽度分桶", value: "\(snapshot.canvasWidthBucket) pt")
-                LabeledContent("语言权重系数 (λ)", value: String(format: "%.2f", snapshot.lambdaBase))
-                LabeledContent("中心安全核 (Anchor)", value: String(format: "%.0f%%", snapshot.anchorRatio * 100))
-                LabeledContent("边缘最大扩张", value: String(format: "%.0f%%", snapshot.maxShiftRatio * 100))
-            } header: {
-                Text("自动调节参数（快退慢进闭环）")
-            } footer: {
-                Text("安全核内强制锁定当前键；边缘按空间高斯与语言概率竞争。反悔率超过 5% 自动快速退避，低于 2% 且存在漏救时温和上调。")
-            }
-
-            Section("闭环统计") {
-                LabeledContent("干净确认样本数", value: "\(snapshot.cleanSampleCount)")
-                LabeledContent("有效边缘救援", value: "\(snapshot.confirmedRescueCount)")
-                LabeledContent("抢键反悔次数", value: "\(snapshot.overrideUndoCount)")
-                LabeledContent("边缘漏救归因", value: "\(snapshot.missedRescueCount)")
-                LabeledContent("近期窗口反悔率") {
-                    Text(snapshot.windowEventCount > 0
-                         ? String(format: "%.1f%% (%d 事件)", snapshot.undoRate * 100, snapshot.windowEventCount)
-                         : "暂无窗口样本")
-                        .foregroundStyle(snapshot.undoRate > 0.05 ? .orange : .secondary)
-                }
-            }
-
-            Section {
-                AdaptiveKeyOffsetCanvas(rows: qwertyRows, keys: snapshot.keys)
-                    .frame(height: 156)
-                    .padding(.vertical, 4)
-            } header: {
-                Text("26 键偏移矢量预览")
-            } footer: {
-                Text("圆点表示几何键中心，蓝线箭头指向本机 MAP 学习后的实际高频落点偏移方向（放大 3 倍显示以便观察）。")
-            }
-
-            Section("6 区域聚类偏移均值与标准差") {
-                ForEach(snapshot.clusters) { cluster in
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack {
-                            Text(cluster.id.title)
-                                .font(.subheadline.weight(.medium))
-                            Spacer()
-                            Text("\(cluster.sampleCount) 样本")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Text(String(
-                            format: "偏移 μ=(%+.2f, %+.2f) pt · 离散 σ=(%.2f, %.2f) pt",
-                            cluster.meanX, cluster.meanY, cluster.stdX, cluster.stdY
-                        ))
-                        .font(.caption.monospaced())
+            if store.isUsingAppGroup {
+                calibrationSections
+            } else {
+                Section("自签独立模式") {
+                    Text("主 App 无法读取键盘的校准数据。请在 TypeFlow 键盘顶部长按「导入」查看统计或重置校准。")
+                    Text("修改开关后，请返回主页面，在「自签安装兼容」中复制配置 JSON，再到键盘顶部轻点「导入」使设置生效。")
+                    Text(tuningHint)
                         .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
-
-            Section {
-                Button {
-                    refreshSnapshot()
-                } label: {
-                    Label("刷新本机校准统计", systemImage: "arrow.clockwise")
-                }
-
-                Button(role: .destructive) {
-                    showResetConfirm = true
-                } label: {
-                    Label("一键重置本机触控校准", systemImage: "trash")
                 }
             }
         }
         .navigationTitle("动态热区与触控校准")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            refreshSnapshot()
+        .onAppear { refreshSnapshot() }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { refreshSnapshot() }
         }
         .alert("确认重置触控校准？", isPresented: $showResetConfirm) {
             Button("取消", role: .cancel) {}
             Button("重置", role: .destructive) {
-                AdaptiveHitTargetEngine.shared.resetCalibration()
+                resetFailed = !AdaptiveHitTargetEngine.shared.resetCalibration()
                 refreshSnapshot()
             }
         } message: {
             Text("将清空本机所有宽度的触控偏移统计与自动调节参数，恢复至默认出厂配置。")
         }
+        .alert("重置未完成，请稍后重试", isPresented: $resetFailed) {
+            Button("好", role: .cancel) {}
+        }
+    }
+
+    private var tuningHint: String {
+        "未修改直接上屏的字母可用于学习落点。每个键盘宽度分桶至少累计 \(AdaptiveHitTargetEngine.minWindowForTuning) 个边界事件（救援、反悔或漏救）后才会评估调参，普通样本增加时参数可能仍为默认值。"
+    }
+
+    @ViewBuilder private var calibrationSections: some View {
+        Section {
+            LabeledContent("当前宽度分桶", value: "\(snapshot.canvasWidthBucket) pt")
+            LabeledContent("语言权重系数 (λ)", value: String(format: "%.2f", snapshot.lambdaBase))
+            LabeledContent("中心安全核 (Anchor)", value: String(format: "%.0f%%", snapshot.anchorRatio * 100))
+            LabeledContent("边缘最大扩张", value: String(format: "%.0f%%", snapshot.maxShiftRatio * 100))
+        } header: {
+            Text("自动调节参数（快退慢进闭环）")
+        } footer: {
+            Text(tuningHint + "反悔率超过 5% 时可降低干预，低于 2% 且漏救率超过 6% 时可提高干预。")
+        }
+
+        Section("闭环统计") {
+            LabeledContent("干净确认样本数", value: "\(snapshot.cleanSampleCount)")
+            LabeledContent("有效边缘救援", value: "\(snapshot.confirmedRescueCount)")
+            LabeledContent("抢键反悔次数", value: "\(snapshot.overrideUndoCount)")
+            LabeledContent("边缘漏救归因", value: "\(snapshot.missedRescueCount)")
+            LabeledContent("近期窗口反悔率") {
+                Text(snapshot.windowEventCount > 0
+                     ? String(format: "%.1f%% (%d 事件)", snapshot.undoRate * 100, snapshot.windowEventCount)
+                     : "暂无窗口样本")
+                    .foregroundStyle(snapshot.undoRate > 0.05 ? .orange : .secondary)
+            }
+        }
+
+        Section {
+            AdaptiveKeyOffsetCanvas(rows: qwertyRows, keys: snapshot.keys)
+                .frame(height: 156)
+                .padding(.vertical, 4)
+        } header: {
+            Text("26 键偏移矢量预览")
+        } footer: {
+            Text("圆点表示几何键中心，蓝线箭头指向本机 MAP 学习后的实际高频落点偏移方向（放大 3 倍显示以便观察）。")
+        }
+
+        Section("6 区域聚类偏移均值与标准差") {
+            ForEach(snapshot.clusters) { cluster in
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text(cluster.id.title)
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Text("\(cluster.sampleCount) 样本")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(String(
+                        format: "偏移 μ=(%+.2f, %+.2f) pt · 离散 σ=(%.2f, %.2f) pt",
+                        cluster.meanX, cluster.meanY, cluster.stdX, cluster.stdY
+                    ))
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
+            }
+        }
+
+        Section {
+            Button {
+                refreshSnapshot()
+            } label: {
+                Label("刷新本机校准统计", systemImage: "arrow.clockwise")
+            }
+
+            Button(role: .destructive) {
+                showResetConfirm = true
+            } label: {
+                Label("一键重置本机触控校准", systemImage: "trash")
+            }
+        }
     }
 
     private func refreshSnapshot() {
+        guard store.isUsingAppGroup else { return }
         snapshot = AdaptiveHitTargetEngine.shared.snapshot()
     }
 }

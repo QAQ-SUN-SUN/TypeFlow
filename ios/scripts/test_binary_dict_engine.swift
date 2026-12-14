@@ -55,6 +55,28 @@ struct BinaryDictEngineTests {
         // Disable emoji suggestions during pure ranking assertions so index 0/1 checks are deterministic
         ConfigStore.shared.config.enableEmojiSuggestions = false
 
+        for raw in ["P", "Plasma", "iOS", "TypeFlow", "plasmA"] {
+            for scheme in PinyinScheme.allCases {
+                let result = engine.query(rawInput: raw, scheme: scheme)
+                expect(result.segmentedDisplay == raw, "Preserve Shift spelling for \(raw)")
+                expect(result.candidates.first?.text == raw && result.candidates.first?.consumedCount == raw.count,
+                       "Commit complete Shift spelling for \(raw) in \(scheme)")
+                let display = engine.quickIncrementalDisplay(previousDisplay: raw + "s", previousRaw: raw + "s",
+                                                             newRaw: raw, scheme: scheme)
+                expect(display == raw, "Backspace preserves \(raw)")
+            }
+        }
+        let plasma = engine.query(rawInput: "plasma").candidates.first
+        expect(plasma?.text == "plasma" && plasma?.consumedCount == 6, "Lowercase English exact match commits once")
+        let document = UUID()
+        for (before, inserted, tail) in [("中", "plasma", "plasma"), ("foo", "bar", "foobar"), ("", "Plasma", "lasma")] {
+            let boundary = ConfirmedLetterBoundary(document: document, before: before, inserted: inserted)
+            expect(boundary?.pendingLetters(document: document, tail: tail) == "", "Ignore echoed \(inserted)")
+            expect(boundary?.pendingLetters(document: document, tail: tail + "ni") == "ni", "Protect confirmed prefix")
+            expect(boundary?.pendingLetters(document: UUID(), tail: tail) == nil, "Do not suppress another document")
+            expect(boundary?.pendingLetters(document: document, tail: "hao") == nil, "Release changed context")
+        }
+
         // MARK: - 2. Large Dictionary Coverage (Chinese + Full English)
         do {
             let nihao = engine.query(rawInput: "nihao").candidates.map(\.text)

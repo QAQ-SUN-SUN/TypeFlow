@@ -4,6 +4,36 @@ public struct PinyinQueryResult {
     public let segmentedDisplay: String
     public let candidates: [LocalCandidate]
     public let t9Syllables: [String]
+
+    // Explicit Shift input is a literal spelling, even in a double-pinyin layout.
+    static func literalIfShifted(_ raw: String) -> Self? {
+        guard raw.utf8.contains(where: { (65...90).contains($0) }),
+              raw.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) }) else { return nil }
+        let literal = LocalCandidate(text: raw, consumedCount: raw.count, baseScore: 0, isPersonal: false)
+        return Self(segmentedDisplay: raw, candidates: [literal], t9Syllables: [])
+    }
+}
+
+/// A host can echo the same edit through textDidChange more than once.
+/// Only the letters typed beyond a confirmed spelling are hardware input.
+struct ConfirmedLetterBoundary {
+    let document: UUID
+    let tail: String
+
+    static func lowercaseTail(_ text: String) -> String {
+        String(text.reversed().prefix(32).prefix { $0 >= "a" && $0 <= "z" }.reversed())
+    }
+
+    init?(document: UUID, before: String, inserted: String) {
+        self.document = document
+        tail = Self.lowercaseTail(String(before.suffix(32)) + inserted)
+        if tail.isEmpty { return nil }
+    }
+
+    func pendingLetters(document: UUID, tail: String) -> String? {
+        guard self.document == document, tail.hasPrefix(self.tail) else { return nil }
+        return String(tail.dropFirst(self.tail.count))
+    }
 }
 
 /// Lightweight, low-memory (<5 MB) offline Chinese pinyin engine for iOS Keyboard Extension.
@@ -1231,6 +1261,7 @@ public final class LocalPinyinEngine {
         scheme: PinyinScheme = .quanpin
     ) -> String {
         guard !newRaw.isEmpty else { return "" }
+        if newRaw.contains(where: \.isUppercase) { return newRaw }
         if newRaw.allSatisfy({ $0 >= "0" && $0 <= "9" }) {
             return newRaw
         }
@@ -1317,6 +1348,7 @@ public final class LocalPinyinEngine {
         fuzzyOptions: FuzzyPinyinOptions? = nil,
         limit: Int = 120
     ) -> PinyinQueryResult {
+        if let literal = PinyinQueryResult.literalIfShifted(rawInput) { return literal }
         ensureLoaded()
 
         let cleaned = rawInput.lowercased().filter { ($0 >= "a" && $0 <= "z") || $0 == "'" }
