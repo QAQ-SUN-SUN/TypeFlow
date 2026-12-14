@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 
-from mac_worker import HOME, URL
+from mac_worker import HOME, URL, initialize_tags
 
 LABEL = "local.typeflow.build"
 PLIST = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
@@ -34,15 +34,20 @@ def main():
     domain = f"gui/{os.getuid()}"
     if not sys.argv[1:]:
         for command in (["gh", "auth", "status", "--hostname", "github.com"],
-                        ["git", "ls-remote", "--exit-code", URL, "refs/heads/main"],
-                        ["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], ["xcodegen", "--version"]):
+                        ["git", "ls-remote", "--exit-code", URL, "refs/heads/main"]):
             subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+        for command in (["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], ["xcodegen", "--version"]):
+            try:
+                subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+            except (OSError, subprocess.CalledProcessError):
+                print("Warning: iOS builds require", command[0], "and the iPhoneOS SDK")
+        HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+        initialize_tags()
     if PLIST.exists():
         subprocess.run(["launchctl", "bootout", domain, PLIST], check=False)
         PLIST.unlink()
     if sys.argv[1:]:
         return
-    HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
     for name in ("mac_worker.py", "release.py"):
         shutil.copyfile(Path(__file__).with_name(name), HOME / name)
     PLIST.parent.mkdir(parents=True, exist_ok=True)
