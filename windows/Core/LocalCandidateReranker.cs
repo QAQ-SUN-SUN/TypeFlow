@@ -1359,7 +1359,7 @@ internal sealed class LocalCandidateReranker
                 double bBoost = ctxScore >= 0.8 ? Math.Min(8.0, ctxScore * 1.2)
                     : (ngramScore >= 0.5 ? Math.Min(8.0, ngramScore * 1.1) : 0.0);
 
-                double sessionScene = hints?.Boost(category, code, w) ?? 0;
+                double sessionScene = hints?.Boost(category ?? "", code, w) ?? 0;
                 double syncedScene = cleanCat.Length > 0 ? sceneScores.GetValueOrDefault((cleanCat, code, w)) : 0;
                 double sceneBoost = sessionScene + (syncedScene >= 0.8 ? Math.Min(4.0, syncedScene * 0.8) : 0.0);
 
