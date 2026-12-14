@@ -11,6 +11,7 @@ namespace TypeFlow.UI;
 public partial class FloatingCandidateWindow : Window
 {
     private readonly DispatcherTimer _autoHideTimer;
+    private Action? _expirePrediction;
     public event Action<int>? CandidateClicked;
     public event Action? RevertClicked;
     public event Action? AutoHidden;
@@ -23,6 +24,8 @@ public partial class FloatingCandidateWindow : Window
         {
             _autoHideTimer.Stop();
             Hide();
+            if (ComposingPanel.Visibility == Visibility.Visible) _expirePrediction?.Invoke();
+            _expirePrediction = null;
             AutoHidden?.Invoke();
         };
     }
@@ -115,6 +118,12 @@ public partial class FloatingCandidateWindow : Window
     internal void ShowComposing(ComposingView view)
     {
         _autoHideTimer.Stop();
+        if (view.IsPrediction && !ConfigStore.Shared.Config.EnableNextWordPrediction)
+        {
+            HideImmediate();
+            return;
+        }
+        _expirePrediction = view.ExpirePrediction;
         ReadyPanel.Visibility = LoadingPanel.Visibility = ErrorPanel.Visibility = Visibility.Collapsed;
         ComposingPanel.Visibility = Visibility.Visible;
         PreeditText.Text = view.IsPrediction ? $"联想 · {view.Preedit}" : view.Preedit;
@@ -217,6 +226,7 @@ public partial class FloatingCandidateWindow : Window
 
     public void HideImmediate()
     {
+        _expirePrediction = null;
         _autoHideTimer.Stop();
         if (IsVisible)
         {

@@ -489,11 +489,12 @@ internal static class LocalInputTests
             literals.ShowComposing += current => view = current;
             literals.Start();
             int sequence = 1;
+            int literalEpoch = 0;
+            Task<JsonElement> TypeKey(int key) => SendToPipe(literals.PipeName,
+                new { type = "local", hwnd = editor, service, epoch = literalEpoch, seq = sequence++, key });
             async Task CheckLiteral(string input, int finish, string expected)
             {
-                int epoch = sequence++;
-                Task<JsonElement> TypeKey(int key) => SendToPipe(literals.PipeName,
-                    new { type = "local", hwnd = editor, service, epoch, seq = sequence++, key });
+                literalEpoch = sequence++;
                 string typed = "";
                 foreach (var letter in input)
                 {
@@ -514,6 +515,39 @@ internal static class LocalInputTests
             await CheckLiteral("niABC", 0xff0d, "niABC");
             await CheckLiteral("ABC", 0xff1b, "");
             await CheckLiteral("niA\bhao", ' ', "你好");
+
+            var config = ConfigStore.Shared.Config;
+            bool original = config.EnableNextWordPrediction;
+            bool hidden = false;
+            literals.HideHud += () => hidden = true;
+            try
+            {
+                config.EnableNextWordPrediction = true;
+                await CheckLiteral("nihao", ' ', "你好");
+                if (view is not { IsPrediction: true } bar)
+                    throw new Exception("Missing next-word bar for 你好");
+                hidden = false;
+                config.EnableNextWordPrediction = false;
+                literals.UpdateLocalMode();
+                if (!hidden) throw new Exception("Disabling predictions left the bar visible");
+                const int pickFirstPrediction = 0x10030;
+                if ((await TypeKey(pickFirstPrediction)).TryGetProperty("ok", out _))
+                    throw new Exception("Disabled prediction accepted a stale digit");
+                await CheckLiteral("nihao", '1', "你好");
+                if (view?.IsPrediction == true) throw new Exception("Disabled prediction reappeared");
+                config.EnableNextWordPrediction = true;
+                await CheckLiteral("nihao", ' ', "你好");
+                if (view is not { IsPrediction: true } next)
+                    throw new Exception("Re-enabling predictions did not restore the bar");
+                bar.ExpirePrediction!();
+                if ((await TypeKey(pickFirstPrediction)).GetProperty("commit").GetString() != next.Items[0])
+                    throw new Exception("Old timer dismissed a newer prediction");
+                await CheckLiteral("nihao", ' ', "你好");
+                view!.ExpirePrediction!();
+                if ((await TypeKey(pickFirstPrediction)).TryGetProperty("ok", out _))
+                    throw new Exception("Expired prediction accepted a stale digit");
+            }
+            finally { config.EnableNextWordPrediction = original; }
         }
         Console.WriteLine("TSF idle focus, first-key recovery and uninterrupted composition passed.");
     }

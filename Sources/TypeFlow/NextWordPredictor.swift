@@ -1,6 +1,10 @@
 import Foundation
 
 enum NextWordPredictor {
+    static func shouldShow(after word: String, config: TypeFlowConfig) -> Bool {
+        config.enableNextWordPrediction && ShortLearning.word(word, limit: 6)
+    }
+
     static let curatedNextWords: [String: [String]] = [
         // 2-char conversational contexts
         "今天": ["天气", "晚上", "早上", "去", "真", "有", "也", "不"],

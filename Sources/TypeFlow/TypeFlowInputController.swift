@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CRimeShim
 import InputMethodKit
 
@@ -120,6 +121,7 @@ public final class TypeFlowInputController: IMKInputController {
     private var recentCommitDeletedChars: Int = 0
 
     // Post-commit zero-keystroke next-word predictions & CJK spacing boundary
+    private var predictionObserver: AnyCancellable?
     private var activePredictions: [String] = []
     private var predictionAnchor: String = ""
     private var compositionPrecedingChar: Character?
@@ -145,6 +147,12 @@ public final class TypeFlowInputController: IMKInputController {
 
     public override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        predictionObserver = ConfigStore.shared.$config.map(\.enableNextWordPrediction)
+            .removeDuplicates()
+            .sink { [weak self] enabled in
+                guard !enabled, let self, !self.activePredictions.isEmpty else { return }
+                self.clearPredictions(hideHUD: true)
+            }
         if (sender as? IMKTextInput)?.bundleIdentifier() != Bundle.main.bundleIdentifier {
             Task { @MainActor in CompatibilityDiagnostics.shared.observe() }
         }
@@ -208,6 +216,7 @@ public final class TypeFlowInputController: IMKInputController {
         if let client = sender as? (IMKTextInput & NSObjectProtocol) {
             flushRimeCompositionIfNeeded(client: client, commit: false)
         }
+        predictionObserver = nil
         super.deactivateServer(sender)
         resetTransientState()
         Task { @MainActor in
@@ -395,6 +404,9 @@ public final class TypeFlowInputController: IMKInputController {
         preview = nil
 
         // 3.5. Zero-keystroke post-commit next-word predictions
+        if !config.enableNextWordPrediction && !activePredictions.isEmpty {
+            clearPredictions(hideHUD: true)
+        }
         if !wasComposingInRime && !activePredictions.isEmpty {
             if event.keyCode == 53 && flags.isEmpty {
                 clearPredictions(hideHUD: true)
@@ -1230,7 +1242,7 @@ public final class TypeFlowInputController: IMKInputController {
         }
 
         let willShowPredictions = justCommitted.map {
-            !snap.isAsciiMode && ConfigStore.shared.config.enableNextWordPrediction && ShortLearning.word($0, limit: 6)
+            !snap.isAsciiMode && NextWordPredictor.shouldShow(after: $0, config: ConfigStore.shared.config)
         } ?? false
         if wasComposingInRime {
             clearCompositionUI(client: client, clearMarkedText: result.committedText == nil, hideHUD: !willShowPredictions)
@@ -1298,7 +1310,7 @@ public final class TypeFlowInputController: IMKInputController {
         let settings = ConfigStore.shared.config
         let preceding = compositionPrecedingChar
         let isAscii = RimeEngine.shared.isAsciiMode(sessionID: rimeSessionID)
-        let willShowPredictions = !isAscii && settings.enableNextWordPrediction && ShortLearning.word(committed, limit: 6)
+        let willShowPredictions = !isAscii && NextWordPredictor.shouldShow(after: committed, config: settings)
 
         RimeEngine.shared.clearComposition(sessionID: rimeSessionID)
         clearCompositionUI(client: client, clearMarkedText: false, hideHUD: !willShowPredictions)
@@ -1413,7 +1425,7 @@ public final class TypeFlowInputController: IMKInputController {
 
     private func showNextWordPredictions(after anchor: String, client: IMKTextInput & NSObjectProtocol) {
         let settings = ConfigStore.shared.config
-        guard settings.enableNextWordPrediction, ShortLearning.word(anchor, limit: 6) else {
+        guard NextWordPredictor.shouldShow(after: anchor, config: settings) else {
             clearPredictions(hideHUD: true)
             return
         }
@@ -1441,11 +1453,14 @@ public final class TypeFlowInputController: IMKInputController {
         let expectedAnchor = anchor
         let expectedPreds = preds
         Task { @MainActor [weak self, weak client] in
+            guard self?.predictionAnchor == expectedAnchor, self?.activePredictions == expectedPreds,
+                  ConfigStore.shared.config.enableNextWordPrediction else { return }
             let hud = FloatingCandidatePanel.shared
             hud.model.hasContextForControl = !expectedAnchor.isEmpty
             hud.model.isCandidatePinned = { _ in false }
             hud.model.onControlCandidate = { [weak self, weak client] idx, action in
                 guard let self, let client,
+                      ConfigStore.shared.config.enableNextWordPrediction,
                       self.predictionAnchor == expectedAnchor,
                       self.activePredictions == expectedPreds,
                       expectedPreds.indices.contains(idx) else { return }
@@ -1459,6 +1474,7 @@ public final class TypeFlowInputController: IMKInputController {
             }
             hud.model.onSelectCandidate = { [weak self, weak client] idx in
                 guard let self, let client,
+                      ConfigStore.shared.config.enableNextWordPrediction,
                       self.predictionAnchor == expectedAnchor,
                       self.activePredictions == expectedPreds,
                       expectedPreds.indices.contains(idx) else { return }
@@ -1470,8 +1486,7 @@ public final class TypeFlowInputController: IMKInputController {
                 autoHideAfter: 4.0
             ) { [weak self] in
                 guard let self, self.predictionAnchor == expectedAnchor else { return }
-                self.activePredictions = []
-                self.predictionAnchor = ""
+                self.clearPredictions()
             }
         }
     }
@@ -1481,7 +1496,7 @@ public final class TypeFlowInputController: IMKInputController {
         let prevCtx = currentPrevContext
         let settings = ConfigStore.shared.config
         let bundleID = client.bundleIdentifier()
-        let willChain = settings.enableNextWordPrediction && ShortLearning.word(word, limit: 6)
+        let willChain = NextWordPredictor.shouldShow(after: word, config: settings)
         clearPredictions(hideHUD: !willChain)
 
         let preceding = precedingCharacter(in: client)
