@@ -259,7 +259,7 @@ private struct UpdateFailure: LocalizedError {
     init(_ text: String) { errorDescription = text }
 }
 
-private struct MacRelease {
+struct MacRelease {
     let version: String
     let url: URL
     let sha256: String
@@ -278,18 +278,45 @@ private struct MacRelease {
                 return try validated(result.latestVersion, url, hash)
             }
         }
+        return try await githubLatest { page in
+            let endpoint = URL(string: "https://api.github.com/repos/QAQ-SUN-SUN/TypeFlow/releases?per_page=100&page=\(page)")!
+            let (data, response) = try await URLSession.shared.data(from: endpoint)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                throw UpdateFailure("无法获取发布信息，请检查主机地址、访问令牌与网络。")
+            }
+            return (data, http.value(forHTTPHeaderField: "Link")?.contains(#"rel="next""#) == true)
+        }
+    }
+
+    static func githubLatest(fetch: (Int) async throws -> (Data, Bool)) async throws -> Self {
         struct Release: Decodable {
-            struct Asset: Decodable { let name: String; let browser_download_url: URL; let digest: String? }
+            struct Asset: Decodable { let name: String; let browser_download_url: String; let digest: String? }
             let tag_name: String
+            let draft, prerelease: Bool
             let assets: [Asset]
         }
-        let endpoint = URL(string: "https://api.github.com/repos/QAQ-SUN-SUN/TypeFlow/releases/latest")!
-        let (data, response) = try await URLSession.shared.data(from: endpoint)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw UpdateFailure("无法获取发布信息，请检查主机地址、访问令牌与网络。") }
-        let release = try JSONDecoder().decode(Release.self, from: data)
-        guard let asset = release.assets.first(where: { $0.name == "TypeFlow-macOS-universal.zip" }),
-              let digest = asset.digest, digest.hasPrefix("sha256:") else { throw UpdateFailure("当前发布缺少 macOS 安装包或校验值") }
-        return try validated(String(release.tag_name.drop(while: { $0 == "v" })), asset.browser_download_url, String(digest.dropFirst(7)))
+        var best: Self?
+        var page = 1
+        while true {
+            let (data, more) = try await fetch(page)
+            for release in try JSONDecoder().decode([Release].self, from: data) {
+                let tag = release.tag_name
+                guard !release.draft, !release.prerelease,
+                      tag.range(of: #"^(macos-)?v[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil,
+                      let asset = release.assets.first(where: { $0.name == "TypeFlow-macOS-universal.zip" }),
+                      let digest = asset.digest, digest.hasPrefix("sha256:"),
+                      let url = URL(string: asset.browser_download_url),
+                      let item = try? validated(String(tag.dropFirst(tag.hasPrefix("macos-") ? 7 : 1)),
+                                                url, String(digest.dropFirst(7))) else { continue }
+                if best.map({ MacUpdateFiles.newer(item.version, than: $0.version) }) ?? true {
+                    best = item
+                }
+            }
+            if !more { break }
+            page += 1
+        }
+        guard let best else { throw UpdateFailure("未找到含有效 SHA-256 的 macOS 稳定版安装包") }
+        return best
     }
 
     private static func validated(_ version: String, _ url: URL, _ hash: String) throws -> Self {

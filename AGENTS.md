@@ -35,11 +35,11 @@
 
 处理云端测试、标签发布、草稿、构建排障和验收时，使用仓库技能 [`$typeflow-gcp-release`](.agents/skills/typeflow-gcp-release/SKILL.md)。未自动加载时直接读取该文件。环境安装和维护见[使用说明](使用说明.md#tag-release)。
 
-- **GitHub 托管代码、PR、标签和 Release。**指定 Windows 构建机通过 `TypeFlowReleaseTags` 轮询标签，在本地打包 EXE 和 TSF，调用 GCP Cloud Build 验证 Rime 与服务端。Mac 上线后从私有草稿补编译 macOS 和 iOS。GitHub Actions 仅保留手动入口，未经明确要求不消耗其额度，也不恢复推送或 PR 自动触发。
+- **GitHub 托管代码、PR、标签和 Release。**指定 Windows 构建机通过 `TypeFlowReleaseTags` 轮询标签，在本地打包 EXE 和 TSF，调用 GCP Cloud Build 验证 Rime 与服务端。Mac 直接轮询相同源标签，并行构建 macOS 和 iOS。四端独立校验和发布。GitHub Actions 仅保留手动入口，未经明确要求不消耗其额度，也不恢复推送或 PR 自动触发。
 - **查询进度、准备版本和本地测试不触发云端构建或发布。**仅在获准云端测试或发布时用 `ci/cloud_check.py` 提交指定 Git 快照中允许的文件。保留私有桶、最小权限构建账号、超时与过期清理规则。不要上传整个工作区或将赠金视为费用上限。
 - 收到明确的 **「发布 vX.Y.Z」** 后，先通过 PR 合入待发布变更，执行 `git fetch origin`，核对 `origin/main` 的完整 SHA、版本、升级路径、测试和构建机状态。检查本地与远端标签、草稿和 Release。仅为新版本在已确认的提交上创建附注标签，执行 `git push origin refs/tags/vX.Y.Z`，只推目标标签。此操作会触发自动构建与正式发布。
 - **同名版本已有记录时跟进原任务**，不移动标签、不覆盖附件、不重复排队。仅需草稿或明确选用 VPS 验证时使用无标签手动队列。VPS 仅可用同一 SHA 的 `typeflow/vps-linux` 成功结果替代云端测试，不能替代原生编译。
-- **两端使用同一提交。**Mac 离线时保留有效草稿，报告「等待 Mac 补编译」。正式发布后核对标签提交、8 个附件、更新清单和 SHA-256。变更构建流程时同步维护技能、使用说明和离线测试，并注明哪些已安装副本需要更新。
+- **各端使用同一提交，逐端验收。**Windows 使用原标签并维护 Latest，其他端使用 `macos-`、`ios-`、`server-` 前缀。按平台核对标签、附件、清单与 SHA-256，分别报告已上线与待处理项。仅旧手动整包沿用 8 个附件。变更构建流程时同步维护技能、使用说明和离线测试，并注明哪些已安装副本需要更新。
 
 ## 常用验证命令
 

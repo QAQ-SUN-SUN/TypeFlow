@@ -1,5 +1,6 @@
 """Poll the TypeFlow release tags from an isolated, per-user Windows installation."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
@@ -9,12 +10,13 @@ import time
 import traceback
 
 from cloud_check import ROOT
-from release import remote_tags
-from windows_queue import enqueue, releases
+from release import APPLE, PLATFORM_PREFIX, platform_tag, release_list, remote_tags
+from windows_queue import checked_main, run_platform, server_ready
 
 STATE = ROOT / "build/tag-state.json"
 LOG = ROOT / "build/tag-worker.log"
 MAX_TRIES = 3
+PLATFORMS = ("windows", "server")
 
 
 def save(path, state):
@@ -23,7 +25,7 @@ def save(path, state):
     temp.replace(path)
 
 
-def poll(path, *, init=False, dry_run=False, retry=None):
+def poll(path, *, init=False, dry_run=False, retry=None, platform=None):
     tags = remote_tags()
     if not path.exists():
         if not init:
@@ -36,44 +38,80 @@ def poll(path, *, init=False, dry_run=False, retry=None):
         return
     if retry:
         record = state.get(retry)
-        if not record or record["status"] not in ("failed", "running") or tags.get(retry) != record["sha"]:
-            raise ValueError("Retry requires a failed, unchanged tag")
-        record.update(attempts=0, after=0)
-    pending = []
+        if (not record or record.get(platform, {}).get("status") not in ("failed", "running")
+                or tags.get(retry) != record["sha"]):
+            raise ValueError("Retry requires a failed platform and unchanged tag")
+        if platform == "server" and not server_ready(retry, record["sha"]):
+            raise ValueError("Server retry requires gcloud and valid CI settings")
+        record[platform].update(attempts=0, after=0)
+
+    pending = {}
     for tag, sha in sorted(tags.items(), key=lambda item: tuple(map(int, item[0][1:].split(".")))):
         if retry and tag != retry:
             continue
-        record = state.setdefault(tag, dict(sha=sha, status="new"))
+        record = state.setdefault(tag, dict(sha=sha, windows=dict(status="new"), server=dict(status="new")))
         if record["sha"] != sha:
             print("Ignoring retargeted version", tag)
             continue
-        if record["status"] in ("baseline", "queued", "existing"):
+        # v1 records, including failed/running jobs, need explicit review on upgrade.
+        if "status" in record:
             continue
-        if record.get("attempts", 0) < MAX_TRIES and record.get("after", 0) <= time.time():
-            pending.append(tag)
+        for name in PLATFORMS:
+            task = record[name]
+            if ((not retry or name == platform) and task["status"] not in ("published", "existing")
+                    and task.get("attempts", 0) < MAX_TRIES and task.get("after", 0) <= time.time()):
+                pending.setdefault(tag, []).append(name)
     if not dry_run:
         save(path, state)
-    existing = releases() if pending else set()
-    print("Pending:", [t for t in pending if t not in existing])
-    if dry_run:
-        return
-    for tag in pending:
+    items = release_list() if pending else []
+    failed = False
+    for tag, names in pending.items():
         record = state[tag]
-        if tag in existing:
-            record.update(status="existing")
-            save(path, state)
+        sha = record["sha"]
+        # A legacy combined release covers both platforms, including manual publication.
+        combined = any(r["tag_name"] == tag and (
+            (r["draft"] and not (r.get("body") or "").startswith(PLATFORM_PREFIX.rstrip()))
+            or any(a["name"] in APPLE for a in r.get("assets", []))) for r in items)
+        jobs = []
+        for name in names:
+            target = platform_tag(name, tag)
+            if combined or any(r["tag_name"] == target and not r["draft"] for r in items):
+                record[name].update(status="existing")
+            elif name == "server" and not server_ready(tag, sha):
+                print("Waiting for gcloud and valid CI settings:", tag)
+            else:
+                jobs.append(name)
+        print("Pending:", tag, jobs, flush=True)
+        if dry_run:
             continue
-        record.update(status="running", attempts=record.get("attempts", 0) + 1, after=time.time() + 3600)
+        for name in jobs:
+            task = record[name]
+            task.update(status="running", attempts=task.get("attempts", 0) + 1, after=time.time() + 3600)
         save(path, state)
+        if not jobs:
+            continue
         try:
-            print("Building", tag, record["sha"], "attempt", record["attempts"], flush=True)
-            enqueue(tag, tagged_sha=record["sha"], publish=True)
-            record.update(status="queued")
+            checked_main(tag, sha)
         except Exception:
             traceback.print_exc()
-            record.update(status="failed", after=time.time() + 3600)
-        save(path, state)
-    if any(state[tag]["status"] == "failed" for tag in pending):
+            failed = True
+            for name in jobs:
+                record[name].update(status="failed")
+            save(path, state)
+            continue
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = {pool.submit(run_platform, name, tag, sha, retry=bool(retry)): name for name in jobs}
+            for future in as_completed(futures):
+                task = record[futures[future]]
+                try:
+                    future.result()
+                    task.update(status="published")
+                except Exception:
+                    traceback.print_exc()
+                    failed = True
+                    task.update(status="failed", after=time.time() + 3600)
+                save(path, state)
+    if failed:
         raise RuntimeError("One or more releases failed. See tag-worker.log")
 
 
@@ -95,7 +133,10 @@ def main():
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--scheduled", action="store_true")
     mode.add_argument("--retry", metavar="TAG")
+    parser.add_argument("--platform", choices=PLATFORMS)
     args = parser.parse_args()
+    if bool(args.retry) != bool(args.platform):
+        parser.error("--retry TAG requires --platform windows|server")
     os.environ.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", GH_PROMPT_DISABLED="1",
                       GH_HOST="github.com", CLOUDSDK_CORE_DISABLE_PROMPTS="1")
     if args.scheduled:
@@ -103,7 +144,7 @@ def main():
     import msvcrt
     with STATE.with_suffix(".lock").open("a+b") as lock:
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        poll(STATE, init=args.init, dry_run=args.dry_run, retry=args.retry)
+        poll(STATE, init=args.init, dry_run=args.dry_run, retry=args.retry, platform=args.platform)
 
 
 if __name__ == "__main__":

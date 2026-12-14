@@ -46,7 +46,7 @@
 ```
 
 ### 2. 全平台清单：`GET /v1/updates/manifest`
-返回聚合后的完整跨平台清单（同时包含 `windows` / `macos` / `ios` / `server` 四个平台字段），方便管理端或外部脚本消费。
+返回聚合后的完整跨平台清单（同时包含 `windows` / `macos` / `ios` / `server` 四个平台字段），各端可处于不同版本。管理端和脚本读取 `platforms.<平台>.latest_version`、`release_tag` 和对应资产；缺少该端版本时不得沿用其他端的版本或下载地址。
 
 ---
 
@@ -56,7 +56,7 @@
 | --- | --- | --- | --- |
 | **Host Server** | `server-systemd-script` | **已实现** | `server/scripts/auto_update_server.sh` + `install_auto_update_timer.sh`（SHA256 差异检测 + `py_compile`/`unittest` 预检 + `/health` 失败自动回滚，绝不覆盖 `config.json`） |
 | **Windows** | `windows-self-replace` | **已实现** | `windows/Core/UpdateManager.cs`：优先走主机 `/v1/updates/check`，失败自动降级直连 GitHub Releases；自动校验 SHA256，支持 `TypeFlow.exe` 自替换重启 + `TypeFlowTSF.dll` 变更检测与 UAC 热替换 |
-| **macOS** | `macos-dmg-or-sparkle` | **已预留接口** | `Sources/TypeFlow/UpdateClient.swift` + 服务端返回 `download_url`（匹配 `.dmg`/`.pkg`/`.zip`）与 `sparkle_appcast_url` 字段 |
+| **macOS** | `macos-next-launch` | **已实现** | `Sources/TypeFlow/DesktopUpdater.swift` 优先查可信主机，回退时按数字版本选取最高有效稳定 Mac ZIP，验证摘要、签名与包内版本后，可在空闲或切换输入法时静默生效，也可立即重启，冷启动时兜底 |
 | **iOS** | `ios-sideload-ipa` | **已预留接口** | `ios/Shared/UpdateClient.swift` + 服务端返回 `download_url`（匹配 `.ipa`）与 `altstore_source_url` 字段 |
 
 ---
@@ -65,6 +65,6 @@
 
 默认使用[版本标签自动发布](../使用说明.md#tag-release)。GitHub Actions 仅提供手动入口。
 
-1. Windows 任务每五分钟检查新推送的 `vX.Y.Z` 标签，解析到具体提交并核对它在远端 main 历史中。打包 Windows 主程序和 TSF 后在 Cloud Build 运行 Rime 与服务端测试。
-2. 测试通过后，Windows 建立 Release 草稿，记录版本、提交、附件哈希及发布意图。Mac 读取草稿，验证原标签仍指向同一提交，然后构建通用 macOS 安装包和 iOS 未签名 IPA。
-3. Mac 生成 `update-manifest.json` 和 `SHA256SUMS.txt`，上传剩余附件，核对完整的 8 个附件和标签后发布。手动队列若未指定 `--publish` 则保留草稿。
+1. 只推送一个 `vX.Y.Z`。Windows 与 Mac 各自轮询同一标签，按远端 main 可达的固定提交构建。每端独立校验、上传、发布和重试。Windows 本机打包 EXE、TSF 和组合包，Server 单独通过 Cloud Build 验证 Linux 测试。Mac 分开构建通用 ZIP 和未签名 IPA。
+2. Windows 使用源标签并维护 GitHub Latest。macOS、iOS、Server 依次使用 `macos-vX.Y.Z`、`ios-vX.Y.Z`、`server-vX.Y.Z`。每个 Release 包含该端产物、说明、`update-manifest.json` 和 `SHA256SUMS.txt`。清单的 `platform` 和 `commit_sha` 标明平台和源提交，`release_tag` 为实际下载标签，`latest_version` 为三段数字，`platforms` 仅含该端。Server 无额外二进制附件，部署仍由原定时器跟踪 main。
+3. 主机按请求平台选择可用版本，兼容历史整包。旧无标签手动队列仍由 Mac 补齐，未指定 `--publish` 时保留草稿。验收和重试命令见维护者说明。

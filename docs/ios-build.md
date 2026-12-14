@@ -6,7 +6,7 @@
 | --- | --- |
 | 在 Mac 上构建当前源码 | 在仓库根目录执行 `bash ios/scripts/build_unsigned_ipa.sh` |
 | 没有 Mac，想构建最新主分支 | 打开 [GitHub Actions](https://github.com/QAQ-SUN-SUN/TypeFlow/actions/workflows/build-and-release.yml)，选择 `main`、`target=ios`，留空 `release_tag` |
-| 只想安装现成的包 | 在 [Releases](https://github.com/QAQ-SUN-SUN/TypeFlow/releases) 中找带有 `TypeFlow-iOS-unsigned.ipa` 的版本 |
+| 只想安装现成的包 | 在 [Releases](https://github.com/QAQ-SUN-SUN/TypeFlow/releases) 中选择 `ios-vX.Y.Z`，下载 `TypeFlow-iOS-unsigned.ipa`。历史整包也可能包含 IPA，Latest 仅跟随 Windows |
 
 **版本核对（2026-12-12 UTC）**　[主分支 `b9c98bd`](https://github.com/QAQ-SUN-SUN/TypeFlow/tree/b9c98bdc38ba52fc696e0301991c03ab72fc1bb0) 的 iOS 工程默认版本为 `0.7.0`。[v0.7.0 发布说明](https://github.com/QAQ-SUN-SUN/TypeFlow/releases/tag/v0.7.0) 记录了 Apple 端构建未能启动，最近提供 IPA 的版本是 [v0.6.0](https://github.com/QAQ-SUN-SUN/TypeFlow/releases/tag/v0.6.0)。后续请以实际附件为准。
 
@@ -77,7 +77,7 @@ shasum -a 256 "$ipa"
 | --- | --- |
 | 找不到 `iphoneos` SDK | 用 `xcode-select -p` 确认开发者目录指向完整 Xcode，在 Xcode 设置中检查命令行工具和 iOS 组件。 |
 | 生成工程失败 | 确认 `command -v xcodegen` 可用，检查仓库根目录下的共享 Swift 源码是否齐全。 |
-| 同一提交的包版本不同 | 查 `TYPEFLOW_RELEASE_TAG`。单独打包默认读取 iOS 工程版本。Mac 后台开发构建读取 `Resources/Info.plist`（上述提交为 `0.8.1`），正式构建使用队列标签。 |
-| 正式发布草稿缺少 IPA | [Mac 构建任务](../ci/mac_worker.py) 按草稿指定的提交运行 Swift 测试、打包 macOS，再编译 iOS。检查 Mac 是否在线和 `~/Library/Application Support/TypeFlowBuild/worker.log` 中最早的失败步骤。 |
+| 同一提交的包版本不同 | 查 `TYPEFLOW_RELEASE_TAG`。单独打包默认读取 iOS 工程版本。Mac 后台开发构建读取 `Resources/Info.plist`（上述提交为 `0.8.1`），独立正式构建使用源标签 `vX.Y.Z`，发布到同一提交的 `ios-vX.Y.Z`。 |
+| 找不到 iOS 正式包 | [Mac 构建任务](../ci/mac_worker.py) 直接轮询源标签，独立编译 iOS，无需等待 Windows 草稿或 macOS 完成。检查 Mac 是否在线、`apple-tags.json` 中的 iOS 状态和 `~/Library/Application Support/TypeFlowBuild/worker.log` 中最早的失败步骤。 |
 
 完整发布流程见[维护者说明](../使用说明.md#tag-release)。普通 iOS 打包无需推送标签、创建草稿或安装后台任务。
