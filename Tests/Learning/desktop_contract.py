@@ -70,6 +70,24 @@ def generate(server_dir: Path, output: Path) -> None:
             for name, value in (("overview", overview), ("blocked", hidden),
                                 ("memory", call("memory")), ("entries", call("lexicon/entries"))):
                 (output / (name + ".json")).write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+
+            def export_bundle(stage):
+                bundle = call("learning/bundle")
+                (output / f"phrase_{stage}.json").write_text(
+                    json.dumps(bundle, ensure_ascii=False), encoding="utf-8")
+
+            for round_index in range(3):
+                events = [
+                    dict(type="commit", event_id=str(uuid4()), code="zhuji", text="主机", rank=1),
+                    dict(type="commit", event_id=str(uuid4()), code="dizhi", text="地址", rank=1, prev_text="主机"),
+                ]
+                result = call("learning/events", {"events": events, "device_id": "windows"})
+                assert result["accepted"] == 2
+                if round_index == 0:
+                    export_bundle("before")
+            export_bundle("after")
+            call("learning/item?" + urlencode({"code": "", "text": "主机地址"}), method="DELETE")
+            export_bundle("blocked")
         finally:
             server.shutdown()
             server.server_close()

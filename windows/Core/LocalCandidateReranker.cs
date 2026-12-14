@@ -13,7 +13,8 @@ internal sealed class LocalCandidateReranker
     private readonly string path;
     private JsonObject cache;
     private readonly Dictionary<(string, string, string), double> scores = [];
-    private readonly Dictionary<(string Initials, string Word), (double Score, string FullCode)> initialsScores = [];
+    private PersonalPinyinIndex pinyin = new();
+    private readonly Dictionary<string, HashSet<string>> nextTerms = [];
     private readonly HashSet<string> deleted = [];
 
     internal LocalCandidateReranker(string path)
@@ -31,7 +32,8 @@ internal sealed class LocalCandidateReranker
     private void Index()
     {
         scores.Clear();
-        initialsScores.Clear();
+        pinyin = new();
+        nextTerms.Clear();
         deleted.Clear();
         if (cache["deleted_ids"] is JsonArray ids)
             foreach (var id in ids.OfType<JsonValue>())
@@ -51,14 +53,15 @@ internal sealed class LocalCandidateReranker
         foreach (var field in new[] { group, "local_" + group })
         {
             if (cache[field] is not JsonObject table) continue;
-            foreach (var (key, rows) in table)
+            foreach (var (rawKey, rows) in table)
             {
+                var key = group == "unigram_boost" ? Normalize(rawKey) : rawKey;
                 if (rows is not JsonArray entries) continue;
                 foreach (var entry in entries.OfType<JsonArray>().ToArray())
                 {
                     if (entry.Count < 2 || entry[0] is not JsonValue word || !word.TryGetValue<string>(out var text) ||
                         entry[1] is not JsonValue weight || !weight.TryGetValue<double>(out var value)) continue;
-                    if (IsDeleted(group, key, text))
+                    if (IsDeleted(group, key, text) || LocalPrivacyGate.IsSensitive(text) || LocalPrivacyGate.IsSensitive(key))
                     {
                         if (field.StartsWith("local_")) entries.Remove(entry);
                         continue;
@@ -89,45 +92,27 @@ internal sealed class LocalCandidateReranker
         }
         foreach (var ((group, key, text), val) in scores)
         {
-            if (group == "unigram_boost") UpdateInitialsScore(key, text, val);
+            IndexScore(group, key, text, val);
+        }
+    }
+
+    private void IndexScore(string group, string key, string word, double weight)
+    {
+        if (group == "unigram_boost") pinyin.Add(key, word, weight);
+        else
+        {
+            if (!nextTerms.TryGetValue(key, out var terms)) nextTerms[key] = terms = [];
+            terms.Add(word);
         }
     }
 
     internal static string? ExtractInitials(string code, string word)
     {
         if (string.IsNullOrWhiteSpace(code) || string.IsNullOrEmpty(word)) return null;
-        int wordLen = Length(word);
-        if (wordLen is < 2 or > 6) return null;
-        foreach (char ch in word)
-        {
-            if (ch is < '\u4e00' or > '\u9fff') return null;
-        }
-        var parts = code.Trim().ToLowerInvariant().Split([' ', '\''], StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length == wordLen && parts.All(p => p.Length > 0 && p.All(char.IsAsciiLetterLower)) &&
-            parts.Any(p => p.Length > 1))
-        {
-            return new string(parts.Select(p => p[0]).ToArray());
-        }
-        if (parts.Length == 1)
-        {
-            var compact = parts[0];
-            if (compact.Length > wordLen && compact.All(char.IsAsciiLetterLower) &&
-                PinyinDetector.TrySegmentSyllables(compact, out var syllables) && syllables.Count == wordLen)
-            {
-                return new string(syllables.Select(s => s[0]).ToArray());
-            }
-        }
-        return null;
+        var parts = PersonalPinyinIndex.Align(Normalize(code), word);
+        return parts == null ? null : new string(parts.Select(p => p[0]).ToArray());
     }
 
-    private void UpdateInitialsScore(string fullCode, string word, double score)
-    {
-        if (score <= 0) return;
-        if (ExtractInitials(fullCode, word) is not string initials) return;
-        var key = (initials, word);
-        if (!initialsScores.TryGetValue(key, out var existing) || score > existing.Score)
-            initialsScores[key] = (score, fullCode);
-    }
     private bool IsDeleted(string group, string key, string text) =>
         deleted.Contains(text) || (group == "unigram_boost" && deleted.Contains(key + "\t" + text)) ||
         (group == "context_bigrams" && deleted.Any(id => id == key || id.EndsWith("\t" + text) || id.EndsWith("\t" + key)));
@@ -192,14 +177,6 @@ internal sealed class LocalCandidateReranker
         {
             var localDeleted = (JsonObject)(cache["local_deleted_ids"] ??= new JsonObject());
             localDeleted[word] = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            deleted.Add(word);
-
-            foreach (var key in scores.Keys.Where(k =>
-                         k.Item3 == word || (k.Item1 == "context_bigrams" && k.Item2 == word)).ToArray())
-                scores.Remove(key);
-            foreach (var key in initialsScores.Keys.Where(k => k.Word == word).ToArray())
-                initialsScores.Remove(key);
-
             if (cache["local_unigram_boost"] is JsonObject localUni)
             {
                 foreach (var (code, node) in localUni.ToArray())
@@ -221,6 +198,7 @@ internal sealed class LocalCandidateReranker
                     if (entries.Count == 0) localBi.Remove(prev);
                 }
             }
+            Index();
             Save();
         }
     }
@@ -230,31 +208,39 @@ internal sealed class LocalCandidateReranker
         lock (gate) return IsDeleted("unigram_boost", Normalize(code), word);
     }
 
-    internal string[] SuggestPersonalTerms(string code, int maxCount = 2)
+    internal string[] SuggestPersonalTerms(string code, int maxCount = 2, string previous = "",
+        Func<string, bool>? allowed = null, int minLength = 1)
     {
         code = Normalize(code);
-        if (code.Length == 0 || maxCount <= 0) return [];
+        if (code.Length == 0 || maxCount <= 0 || allowed?.Invoke(code) == false ||
+            allowed?.Invoke(previous) == false) return [];
         lock (gate)
         {
-            var best = new Dictionary<string, double>(StringComparer.Ordinal);
-            foreach (var ((group, key, text), val) in scores)
-            {
-                if (group != "unigram_boost" || key != code || val < 0.4) continue;
-                if (IsDeleted("unigram_boost", key, text)) continue;
-                best[text] = Math.Max(best.GetValueOrDefault(text), val);
-            }
-            foreach (var ((init, word), entry) in initialsScores)
-            {
-                if (init != code || entry.Score < 0.4) continue;
-                if (IsDeleted("unigram_boost", entry.FullCode, word) || IsDeleted("unigram_boost", code, word)) continue;
-                best[word] = Math.Max(best.GetValueOrDefault(word), entry.Score);
-            }
-            return best
-                .OrderByDescending(x => x.Value)
-                .ThenBy(x => x.Key, StringComparer.Ordinal)
+            return pinyin.Candidates(code)
+                .Where(word => word.Length >= minLength && !IsDeleted("unigram_boost", code, word) && allowed?.Invoke(word) != false)
+                .Select(word => (Word: word, Weight: pinyin.Score(code, word, allowed),
+                    Context: scores.GetValueOrDefault(("context_bigrams", previous, word))))
+                .Where(x => x.Weight >= 0.4)
+                .OrderByDescending(x => x.Context >= 0.8 ? x.Context : 0)
+                .ThenByDescending(x => x.Weight)
+                .ThenBy(x => x.Word, StringComparer.Ordinal)
                 .Take(maxCount)
-                .Select(x => x.Key)
+                .Select(x => x.Word)
                 .ToArray();
+        }
+    }
+
+    internal (string[] Choices, int[] Indices) RankPage(string[] items, string code, string previous,
+        SessionPreferences? hints, string category, bool personalize, Func<string, bool> allowed, bool recall)
+    {
+        lock (gate)
+        {
+            var personal = recall && personalize && Normalize(code).Length >= 2
+                ? SuggestPersonalTerms(code, 2, previous, allowed, minLength: 2) : [];
+            string[] combined = [.. items, .. personal.Where(w => !items.Contains(w))];
+            var order = Rank(combined, code, previous, hints, category, personalize, allowed, personal)
+                .Where(i => !IsBlocked(code, combined[i])).Take(9).ToArray();
+            return (order.Select(i => combined[i]).ToArray(), order.Select(i => i < items.Length ? i : -2).ToArray());
         }
     }
 
@@ -264,25 +250,20 @@ internal sealed class LocalCandidateReranker
         if (previous.Length == 0 || maxCount <= 0) return [];
         lock (gate)
         {
-            if (deleted.Contains(previous)) return [];
-            var best = new Dictionary<string, double>(StringComparer.Ordinal);
-            foreach (var ((group, key, text), val) in scores)
-            {
-                if (group != "context_bigrams" || key != previous || val < 1.0) continue;
-                if (IsDeleted("context_bigrams", previous, text)) continue;
-                best[text] = Math.Max(best.GetValueOrDefault(text), val);
-            }
-            return best
-                .OrderByDescending(x => x.Value)
-                .ThenBy(x => x.Key, StringComparer.Ordinal)
+            if (!nextTerms.TryGetValue(previous, out var terms)) return [];
+            return terms.Select(word => (Word: word, Weight: scores[("context_bigrams", previous, word)]))
+                .Where(x => x.Weight >= 0.8)
+                .OrderByDescending(x => x.Weight)
+                .ThenBy(x => x.Word, StringComparer.Ordinal)
                 .Take(maxCount)
-                .Select(x => x.Key)
+                .Select(x => x.Word)
                 .ToArray();
         }
     }
 
     internal int[] Rank(IReadOnlyList<string> words, string code, string previous,
-        SessionPreferences? hints = null, string category = "")
+        SessionPreferences? hints = null, string category = "",
+        bool personalize = true, Func<string, bool>? allowed = null, string[]? personal = null)
     {
         code = Normalize(code);
         bool initials = code.Length >= 2 && code.All("bcdfghjklmnpqrstvwxyz".Contains);
@@ -290,21 +271,18 @@ internal sealed class LocalCandidateReranker
         {
             return Enumerable.Range(0, words.Count).OrderByDescending(i =>
             {
-                double exactU = scores.GetValueOrDefault(("unigram_boost", code, words[i]));
-                double initialsU = 0;
-                if (initialsScores.TryGetValue((code, words[i]), out var initEntry) &&
-                    !IsDeleted("unigram_boost", initEntry.FullCode, words[i]) &&
-                    !IsDeleted("unigram_boost", code, words[i]))
-                {
-                    initialsU = initEntry.Score;
-                }
-                double u = Math.Max(exactU, initialsU);
+                // Score recalled and already visible personal terms from the same position.
+                bool recalled = personal?.Contains(words[i]) == true;
+                int position = recalled ? 0 : i;
+                double baseline = words.Count - position + (initials && Length(words[i]) == code.Length ? 2.5 : 0);
+                if (!personalize || IsDeleted("unigram_boost", code, words[i]) ||
+                    allowed?.Invoke(words[i]) == false) return (0d, baseline);
+                double u = pinyin.Score(code, words[i], allowed);
                 double b = scores.GetValueOrDefault(("context_bigrams", previous, words[i]));
-                double scene = hints == null || IsDeleted("unigram_boost", code, words[i])
-                    ? 0 : hints.Boost(category, code, words[i]);
+                double scene = hints?.Boost(category, code, words[i]) ?? 0;
                 double uBoost = u >= 1.2 ? Math.Min(12.0, u * 1.45 + 0.8) : (u >= 0.4 ? u * 0.8 : 0.0);
                 double bBoost = b >= 0.8 ? Math.Min(8.0, b * 1.2) : 0.0;
-                return words.Count - i + scene + uBoost + bBoost + (initials && Length(words[i]) == code.Length ? 2.5 : 0);
+                return (recalled && b >= 0.8 ? b : 0d, baseline + scene + uBoost + bBoost);
             }).ToArray();
         }
     }
@@ -333,7 +311,7 @@ internal sealed class LocalCandidateReranker
                 var id = (group, key, word);
                 var updated = scores.GetValueOrDefault(id) + next - old;
                 scores[id] = updated;
-                if (group == "unigram_boost") UpdateInitialsScore(key, word, updated);
+                IndexScore(group, key, word, updated);
             }
             Add("unigram_boost", Normalize(code), rank > 1 ? 1.5 : .4);
             if (Length(previous) <= 6 && Length(word) <= 6) Add("context_bigrams", previous, 1);

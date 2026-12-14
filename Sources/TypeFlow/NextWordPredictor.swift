@@ -96,6 +96,7 @@ enum NextWordPredictor {
     static func predict(
         after previous: String,
         reranker: LocalCandidateReranker = .shared,
+        personalized: Bool = true,
         sessionHints: SessionPreferences? = nil,
         category: String = "",
         limit: Int = 5
@@ -123,28 +124,30 @@ enum NextWordPredictor {
             results.append(term)
         }
 
-        // 1. Personal bigram history (full previous -> 2-char suffix -> 1-char suffix)
-        for term in reranker.topNextTerms(after: trimmed, limit: limit) {
-            appendIfValid(term)
-        }
-        if let t2 = tail2, t2 != trimmed {
-            for term in reranker.topNextTerms(after: t2, limit: limit) {
+        if personalized {
+            // 1. Personal bigram history (full previous -> 2-char suffix -> 1-char suffix)
+            for term in reranker.topNextTerms(after: trimmed, limit: limit) {
                 appendIfValid(term)
             }
-        }
-        if tail1 != trimmed && tail1 != tail2 {
-            for term in reranker.topNextTerms(after: tail1, limit: limit) {
-                appendIfValid(term)
+            if let t2 = tail2, t2 != trimmed {
+                for term in reranker.topNextTerms(after: t2, limit: limit) {
+                    appendIfValid(term)
+                }
             }
-        }
+            if tail1 != trimmed && tail1 != tail2 {
+                for term in reranker.topNextTerms(after: tail1, limit: limit) {
+                    appendIfValid(term)
+                }
+            }
 
-        // 2. Session-level transient hints
-        if let hints = sessionHints {
-            if let word = hints.nextWord(category: category, previous: trimmed) {
-                appendIfValid(word)
-            }
-            if let t2 = tail2, t2 != trimmed, let word = hints.nextWord(category: category, previous: t2) {
-                appendIfValid(word)
+            // 2. Session-level transient hints
+            if let hints = sessionHints {
+                if let word = hints.nextWord(category: category, previous: trimmed) {
+                    appendIfValid(word)
+                }
+                if let t2 = tail2, t2 != trimmed, let word = hints.nextWord(category: category, previous: t2) {
+                    appendIfValid(word)
+                }
             }
         }
 

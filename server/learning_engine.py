@@ -11,6 +11,7 @@ TypeFlow Continuous Learning Engine — 打字全过程自动学习与跨端同�
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -24,7 +25,7 @@ from difflib import SequenceMatcher
 
 import privacy_redactor
 import transform_log
-from lexicon_sync import LEARNING_TOMBSTONE_TTL, compact_pinyin, segment_pinyin_syllables
+from lexicon_sync import LEARNING_TOMBSTONE_TTL, compact_pinyin, learned_pinyin, segment_pinyin_syllables
 
 # QWERTY 物理键位坐标（用于判定高置信度邻键手滑）
 _QWERTY_POS: Dict[str, Tuple[float, float]] = {}
@@ -37,6 +38,7 @@ _HALF_LIFE_SECONDS = 30.0 * 86400.0
 _MAX_UNIGRAMS = 10000
 _MAX_BIGRAMS = 5000
 _MAX_BIGRAMS_PER_PREV = 8
+_MAX_DERIVED_TERMS = 256
 _MAX_TYPOS = 3000
 _MAX_TYPO_RULES = 12
 _MAX_DRAFTS = 6
@@ -226,6 +228,8 @@ class ContinuousLearningStore:
 
     def _load(self) -> None:
         with self._lock:
+            self._last_export_check = None
+            self._upgrade_derived = False
             if not self.file_path.exists():
                 self._state = self._empty_state()
                 return
@@ -235,6 +239,9 @@ class ContinuousLearningStore:
                     base = self._empty_state()
                     base.update(data)
                     self._state = base
+                    self._upgrade_derived = "derived_digest" not in data and any(
+                        pair.get("count", 0) >= 3 for pair in base["bigrams"].values()
+                    )
             except Exception:
                 self._state = self._empty_state()
 
@@ -463,10 +470,11 @@ class ContinuousLearningStore:
                 changed = True
 
                 # Promote strong preference to lexicon_sync as well
-                if self._on_lexicon_upsert and (item["non_top1_count"] >= 2 or item["score"] >= 2.5):
+                if (self._on_lexicon_upsert and (item["non_top1_count"] >= 2 or item["score"] >= 2.5)
+                        and (reading := learned_pinyin(text, code))):
                     self._on_lexicon_upsert(
                         term=text,
-                        pinyin=code,
+                        pinyin=reading,
                         weight=min(1000, 120 + int(item["score"] * 40)),
                         source="commit_learned",
                         note="选词习惯自动学习",
@@ -483,6 +491,7 @@ class ContinuousLearningStore:
             and _CJK_OR_WORD_RE.match(text)
             and not self._is_blocked_locked(code, text)
             and not self._is_blocked_locked("", prev_text)
+            and not self._is_blocked_locked("", prev_text + text)
         ):
             bkey = f"{prev_text}\t{text}"
             bigrams = self._state["bigrams"]
@@ -668,10 +677,11 @@ class ContinuousLearningStore:
             }
             unigrams[ukey] = item
 
-        if self._on_lexicon_upsert and (item["non_top1_count"] >= 2 or item["score"] >= 2.5):
+        if (self._on_lexicon_upsert and (item["non_top1_count"] >= 2 or item["score"] >= 2.5)
+                and (reading := learned_pinyin(kept_text, kept_code))):
             self._on_lexicon_upsert(
                 term=kept_text,
-                pinyin=kept_code,
+                pinyin=reading,
                 weight=min(1000, 140 + int(item["score"] * 40)),
                 source="trim_learned",
                 note="以词定字自动学习",
@@ -817,9 +827,9 @@ class ContinuousLearningStore:
 
             if not c:
                 bigrams = self._state["bigrams"]
-                to_del_b = [k for k, v in bigrams.items() if v.get("prev") == t or v.get("next") == t]
-                for k in to_del_b:
-                    bigrams.pop(k, None)
+                for key, pair in list(bigrams.items()):
+                    if t in (pair["prev"], pair["next"], pair["prev"] + pair["next"]):
+                        del bigrams[key]
                 for key, pattern in list(self._state["typo_patterns"].items()):
                     if t in pattern.get("examples", []):
                         self._state["typo_patterns"].pop(key)
@@ -954,6 +964,9 @@ class ContinuousLearningStore:
                 if term and py:
                     base_lines[(term, py)] = max(base_lines.get((term, py), 0), wt)
 
+        # Existing dictionary entries retain their explicitly chosen spelling.
+        existing_readings = {term: compact_pinyin(py) for term, py in base_lines}
+
         # Export all non-blocked personal unigrams with gradient Rime weights and proper syllable spacing
         for item in self._state["unigrams"].values():
             score = _decay(float(item.get("score", 0.0)), float(item.get("last_ts", now)), now)
@@ -963,7 +976,10 @@ class ContinuousLearningStore:
             code = item["code"]
             if self._is_blocked_locked(code, term):
                 continue
-            rime_code = self._rime_pinyin_for_term(term, code)
+            if item.get("source") != "user" and existing_readings.get(term, code) != code:
+                continue
+            rime_code = (self._rime_pinyin_for_term(term, code) if item.get("source") == "user"
+                         else learned_pinyin(term, code))
             if not rime_code:
                 continue
             is_strong = (
@@ -1041,6 +1057,86 @@ class ContinuousLearningStore:
             lines.append("  # 暂无达到高置信度阈值的个人手滑抽象规则")
         return "\n".join(lines) + "\n"
 
+    def _append_derived_locked(
+        self, now: float, boosts: Dict[str, List[List[Any]]], custom_terms: List[str], existing_yaml: str,
+    ) -> List[Tuple[str, str]]:
+        # Only original selections can supply readings. Never feed an inferred phrase
+        # back into this pass, the persistent lexicon, or Rime's dictionary.
+        blocked = self._state["blocked"]
+        pairs = []
+        needed = set()
+        for pair in self._state["bigrams"].values():
+            left, right = pair["prev"], pair["next"]
+            term = left + right
+            last_ts = float(pair.get("last_ts", 0))
+            if (pair.get("count", 0) < 3 or not 3 <= len(term) <= 6 or now - last_ts > _HALF_LIFE_SECONDS
+                    or left in blocked or right in blocked or term in blocked):
+                continue
+            score = _decay(float(pair.get("score", 0)), last_ts, now)
+            if score >= 2.4:
+                pairs.append((score, left, right))
+                needed.update((left, right))
+        if not pairs:
+            return []
+
+        # A conflicting manual entry makes the component ambiguous. A dictionary
+        # entry alone is never proof that a user selected this reading.
+        dictionary = {}
+        for line in existing_yaml.partition("\n...\n")[2].splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2:
+                dictionary[parts[0]] = compact_pinyin(parts[1])
+        selected = set(dictionary)
+        targets = {left + right for _, left, right in pairs}
+        readings = {}
+        for item in self._state["unigrams"].values():
+            text, code = item["text"], item["code"]
+            if self._is_blocked_locked(code, text):
+                continue
+            if text in targets and (item.get("source") == "user" or learned_pinyin(text, code)):
+                # Choosing the phrase by abbreviation still needs the full reading
+                # on other devices. Only an actual full reading supersedes it.
+                selected.add(text)
+            if text not in needed or not learned_pinyin(text, code):
+                continue
+            if item.get("source") != "user" and _decay(
+                float(item.get("score", 0)), float(item.get("last_ts", 0)), now
+            ) < 0.4:
+                continue
+            if dictionary.get(text, code) != code or readings.get(text, code) != code:
+                readings[text] = None
+            else:
+                readings[text] = code
+
+        candidates = {}
+        for score, left, right in pairs:
+            term = left + right
+            if term in selected or not readings.get(left) or not readings.get(right):
+                continue
+            code = readings[left] + readings[right]
+            if (self._is_blocked_locked(code, term) or not _VALID_CODE_RE.fullmatch(code) or not learned_pinyin(term, code)
+                    or privacy_redactor.is_event_sensitive(
+                        {"prev_text": left, "text": right, "code": code}, custom_terms=custom_terms,
+                    )[0]):
+                continue
+            codes = candidates.setdefault(term, {})
+            codes[code] = max(score, codes.get(code, 0))
+
+        additions = []
+        per_code = {}
+        unique = [(score, code, term) for term, codes in candidates.items() if len(codes) == 1
+                  for code, score in codes.items()]
+        for _, code, term in sorted(unique, key=lambda row: (-row[0], row[1], row[2])):
+            rows = boosts.setdefault(code, [])
+            if len(rows) >= 8 or per_code.get(code, 0) >= 2:
+                continue
+            rows.append([term, 0.4])
+            additions.append((code, term))
+            per_code[code] = per_code.get(code, 0) + 1
+            if len(additions) == _MAX_DERIVED_TERMS:
+                break
+        return additions
+
     def export_bundle(self, since: int = 0) -> Dict[str, Any]:
         """
         导出跨端增量同步 Bundle（含 Rime 词典、手滑补丁、上下文 Bigram 与 Unigram 偏置）。
@@ -1050,7 +1146,9 @@ class ContinuousLearningStore:
             if self._expire_tombstones_locked(now):
                 self._bump_version_locked(now)
                 self._save_locked()
-            if since > 0 and since == self._bundle_version_locked():
+            custom_terms = self.custom_sensitive_terms()
+            check = (self._bundle_version_locked(), int(now // 60), tuple(custom_terms))
+            if since > 0 and since == check[0] and self._last_export_check == check:
                 return {
                     "not_modified": True,
                     "version": since,
@@ -1087,6 +1185,27 @@ class ContinuousLearningStore:
             for code, pairs in grouped_unigrams.items():
                 pairs.sort(key=lambda x: -x[1])
                 unigram_boost[code] = [[txt, sc] for txt, sc in pairs[:8]]
+
+            additions = self._append_derived_locked(now, unigram_boost, custom_terms, existing_yaml)
+            # Expiry and changes to privacy settings can retract suggestions without
+            # an incoming event. Persist only a fingerprint for incremental sync.
+            digest = hashlib.sha256(json.dumps(additions).encode()).hexdigest()
+            previous = self._state.get("derived_digest")
+            if digest != previous and (previous or self._upgrade_derived or any(
+                pair.get("count", 0) >= 3 for pair in self._state["bigrams"].values()
+            )):
+                # A normal ingest already advanced the revision. Advance it once for
+                # legacy clients, or when only decay/privacy has changed the result.
+                same_revision = self._last_export_check is None or self._last_export_check[0] == ver
+                if self._upgrade_derived or (previous and same_revision):
+                    self._bump_version_locked(now)
+                    ver = self._bundle_version_locked(lex_ver)
+                self._state["derived_digest"] = digest
+                self._save_locked()
+                self._upgrade_derived = False
+            self._last_export_check = (ver, check[1], check[2])
+            if since > 0 and since == ver:
+                return {"not_modified": True, "version": since, "updated_at": int(self._state.get("updated_at", 0))}
 
             deleted_ids = [t["id"] for t in self._state.get("tombstones", [])]
 

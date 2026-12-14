@@ -78,6 +78,7 @@ public final class HostSyncClient: ObservableObject {
         self.scope = config.learningScope
         self.storage = storage
         self.reranker = reranker
+        reranker.configureExclusions(config.excludedLearningTerms)
         loadVersions()
         if config.enableLearningUpload {
             do {
@@ -112,6 +113,7 @@ public final class HostSyncClient: ObservableObject {
             pendingEvents.removeAll { $0["type"] as? String == "ai_fix" }
         }
         config = next
+        reranker.configureExclusions(next.excludedLearningTerms)
         if hostChanged {
             scope = next.learningScope
             entries = []

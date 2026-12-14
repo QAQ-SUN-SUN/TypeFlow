@@ -790,13 +790,8 @@ public final class TypeFlowInputController: IMKInputController {
     }
 
     private func refreshFilteredCandidates(client: IMKTextInput & NSObjectProtocol) {
-        let reranked = LocalCandidateReranker.shared.rerank(
-            candidates: lastRimeSnapshot.candidates, code: activePreeditCode, prevText: lastCommittedWord
-        )
-        currentDisplayedCandidates = reranked.items
-        currentRerankedIndexMap = reranked.indexMap
+        _ = rankCurrentPage(bundleID: client.bundleIdentifier())
         if lastRimeSnapshot.pageNo == 0 {
-            injectPersonalSuggestions(preedit: activePreeditCode, bundleID: client.bundleIdentifier())
             let injected = EmojiSuggester.inject(
                 into: currentDisplayedCandidates,
                 indexMap: currentRerankedIndexMap,
@@ -1040,20 +1035,8 @@ public final class TypeFlowInputController: IMKInputController {
             let settings = ConfigStore.shared.config
             let bundleID = client.bundleIdentifier()
             let category = MacAppCategory.classify(bundleID)
-            let useHints = settings.enableLocalLearning && learningGeneration == settings.learningGeneration &&
-                settings.permitsLearning([snap.preedit], context: lastCommittedWord, bundleID: bundleID)
+            let useHints = rankCurrentPage(bundleID: bundleID)
             let hints = sessionHints
-            let reranked = LocalCandidateReranker.shared.rerank(
-                candidates: snap.candidates,
-                code: snap.preedit,
-                prevText: lastCommittedWord,
-                sceneBoost: useHints ? { hints.boost(category: category, code: snap.preedit, word: $0) } : nil
-            )
-            currentDisplayedCandidates = reranked.items
-            currentRerankedIndexMap = reranked.indexMap
-            if snap.pageNo == 0 {
-                injectPersonalSuggestions(preedit: snap.preedit, bundleID: bundleID)
-            }
             if snap.pageNo == 0, let value = OfflineTools.calendar(snap.preedit.replacingOccurrences(of: " ", with: "")),
                !LocalCandidateReranker.shared.isBlocked(code: snap.preedit, text: value) {
                 currentDisplayedCandidates.insert(RimeCandidateItem(id: -1, text: value, comment: ""), at: 0)
@@ -1125,22 +1108,23 @@ public final class TypeFlowInputController: IMKInputController {
         return result.handled
     }
 
-    private func injectPersonalSuggestions(preedit: String, bundleID: String?) {
+    private func rankCurrentPage(bundleID: String?) -> Bool {
         let settings = ConfigStore.shared.config
-        guard settings.enableLocalLearning, !preedit.isEmpty else { return }
-        let suggestions = LocalCandidateReranker.shared.suggestedPersonalTerms(forCode: preedit, limit: 2)
-        guard !suggestions.isEmpty else { return }
-        var insertAt = 0
-        for term in suggestions {
-            guard !currentDisplayedCandidates.contains(where: { $0.text == term }),
-                  settings.permitsLearning([preedit, term], context: lastCommittedWord, bundleID: bundleID) else {
-                continue
-            }
-            let pos = min(insertAt, currentDisplayedCandidates.count)
-            currentDisplayedCandidates.insert(RimeCandidateItem(id: -2, text: term, comment: ""), at: pos)
-            currentRerankedIndexMap.insert(-2, at: pos)
-            insertAt += 1
-        }
+        let previous = lastCommittedWord
+        let snap = lastRimeSnapshot
+        let useHints = settings.enableLocalLearning && learningGeneration == settings.learningGeneration &&
+            settings.permitsLearning([snap.preedit], context: previous, bundleID: bundleID)
+        let hints = sessionHints
+        let category = MacAppCategory.classify(bundleID)
+        let ranked = LocalCandidateReranker.shared.rerank(
+            candidates: snap.candidates, code: snap.preedit, prevText: previous,
+            personalized: useHints, recallLimit: snap.pageNo == 0 ? 2 : 0,
+            permitsTerm: { settings.permitsLearning([$0], context: previous, bundleID: bundleID) },
+            sceneBoost: useHints ? { hints.boost(category: category, code: snap.preedit, word: $0) } : nil
+        )
+        currentDisplayedCandidates = ranked.items
+        currentRerankedIndexMap = ranked.indexMap
+        return useHints
     }
 
     private func commitPersonalSuggestion(at choice: Int, client: IMKTextInput & NSObjectProtocol) {
@@ -1234,6 +1218,7 @@ public final class TypeFlowInputController: IMKInputController {
         let preds = NextWordPredictor.predict(
             after: anchor,
             reranker: LocalCandidateReranker.shared,
+            personalized: useHints,
             sessionHints: useHints ? sessionHints : nil,
             category: category,
             limit: 5

@@ -218,6 +218,7 @@ public final class LearningSyncManager: ObservableObject {
         self.session = URLSession(configuration: cfg, delegate: HostRedirectPolicy(), delegateQueue: nil)
         let config = ConfigStore.shared.config
         self.scope = config.learningScope
+        store.selectScope(scope)
         self.entries = store.cachedPersonalEntries
         loadVersions()
         if config.enableLearningUpload {
@@ -228,6 +229,7 @@ public final class LearningSyncManager: ObservableObject {
     }
 
     public func refreshScopeIfNeeded(config: TypeFlowConfig) {
+        store.configureLearning(config)
         let nextScope = config.learningScope
         if nextScope != scope {
             scope = nextScope
@@ -243,7 +245,14 @@ public final class LearningSyncManager: ObservableObject {
         }
     }
 
+    // A queued keyboard task can begin after an account or learning-setting change.
+    private func isCurrent(_ config: TypeFlowConfig) -> Bool {
+        let current = ConfigStore.shared.config
+        return current.learningScope == config.learningScope && current.sameLearningSettings(as: config)
+    }
+
     public func recordCommit(code: String, text: String, rank: Int, top1: String, prevText: String, config: TypeFlowConfig) {
+        guard isCurrent(config) else { return }
         refreshScopeIfNeeded(config: config)
         guard let compact = ShortLearning.code(code), ShortLearning.word(text),
               config.permitsLearning([code, text, top1], context: prevText),
@@ -270,6 +279,7 @@ public final class LearningSyncManager: ObservableObject {
         committedAt: TimeInterval,
         config: TypeFlowConfig
     ) async {
+        guard isCurrent(config) else { return }
         refreshScopeIfNeeded(config: config)
         let candidates = result.candidates
         guard config.enableAIFeedback,
@@ -311,12 +321,13 @@ public final class LearningSyncManager: ObservableObject {
         var req = authorizedRequest(url: base.appendingPathComponent("v1/feedback"), method: "POST", token: config.accessToken, client: "ios-keyboard")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         _ = try? await session.data(for: req)
-        if config.enableLearningUpload && !pendingEvents.isEmpty {
+        if scope == config.learningScope && config.enableLearningUpload && !pendingEvents.isEmpty {
             await flushLearningEvents(config: config)
         }
     }
 
     public func syncNow(config: TypeFlowConfig, silent: Bool = false) async {
+        guard isCurrent(config) else { return }
         refreshScopeIfNeeded(config: config)
         guard !isSyncing else { return }
         guard let base = HostEndpoint.base(config.hostURL) else {
@@ -329,16 +340,20 @@ public final class LearningSyncManager: ObservableObject {
 
         do {
             await flushLearningEvents(config: config)
+            guard scope == config.learningScope else { return }
             _ = await syncLearningBundle(base: base, config: config)
+            guard scope == config.learningScope else { return }
             try await fetchEntries(base: base, config: config)
+            guard scope == config.learningScope else { return }
             let timeStr = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short)
             lastSyncStatus = "已同步（词库 v\(lexiconVersion) / 学习 v\(learningVersion)，\(timeStr)）"
         } catch {
-            if !silent { lastSyncStatus = error.localizedDescription }
+            if !silent && scope == config.learningScope { lastSyncStatus = error.localizedDescription }
         }
     }
 
     public func pushTerm(term: String, pinyin: String, weight: Int = 300, source: String = "client_sync", note: String = "", config: TypeFlowConfig) async throws {
+        guard isCurrent(config) else { throw CancellationError() }
         refreshScopeIfNeeded(config: config)
         guard let base = HostEndpoint.base(config.hostURL) else { throw HostClientError.invalidHostURL }
         guard !LocalPrivacyRedactor.shouldDropEvent(fields: [term, pinyin, note]) else {
@@ -363,11 +378,13 @@ public final class LearningSyncManager: ObservableObject {
             let body = String(data: data, encoding: .utf8) ?? ""
             throw HostClientError.httpError(code: code, message: body)
         }
+        guard scope == config.learningScope else { return }
         await syncNow(config: config)
     }
 
     public func flushLearningEvents(config: TypeFlowConfig) async {
-        guard !flushInFlight, !pendingEvents.isEmpty, config.enableLearningUpload,
+        guard scope == config.learningScope, isCurrent(config),
+              !flushInFlight, !pendingEvents.isEmpty, config.enableLearningUpload,
               let base = HostEndpoint.base(config.hostURL) else { return }
         nextAutomaticFlush = ProcessInfo.processInfo.systemUptime + 5
         flushInFlight = true
@@ -379,6 +396,7 @@ public final class LearningSyncManager: ObservableObject {
         do {
             req.httpBody = try JSONSerialization.data(withJSONObject: payload)
             let (data, response) = try await session.data(for: req)
+            guard scope == config.learningScope else { return }
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
                   let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   json["ok"] as? Bool != false else { return }
@@ -416,6 +434,7 @@ public final class LearningSyncManager: ObservableObject {
                 acc[id] = max(acc[id] ?? 0, deletedAt)
             }
         }
+        guard scope == config.learningScope else { return false }
         store.applySyncedBundle(
             version: remoteVer,
             unigramBoost: unigrams,
@@ -438,6 +457,7 @@ public final class LearningSyncManager: ObservableObject {
             let body = String(data: data, encoding: .utf8) ?? ""
             throw HostClientError.httpError(code: http.statusCode, message: body)
         }
+        guard scope == config.learningScope else { return }
         let decoded = try JSONDecoder().decode(LexiconEntriesResponse.self, from: data)
         let filtered = decoded.entries.filter { !store.isBlocked(code: $0.pinyin, text: $0.term) }
         self.entries = filtered

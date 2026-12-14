@@ -22,6 +22,7 @@ targets:
       - path: Shared
       - path: ../Sources/TypeFlow/LocalPrivacyRedactor.swift
       - path: ../Sources/TypeFlow/HostEndpoint.swift
+      - path: ../Sources/TypeFlow/PersonalPinyinIndex.swift
     settings:
       base:
         INFOPLIST_FILE: TypeFlowApp/Info.plist
@@ -42,6 +43,7 @@ targets:
       - path: Shared
       - path: ../Sources/TypeFlow/LocalPrivacyRedactor.swift
       - path: ../Sources/TypeFlow/HostEndpoint.swift
+      - path: ../Sources/TypeFlow/PersonalPinyinIndex.swift
     settings:
       base:
         INFOPLIST_FILE: TypeFlowKeyboard/Info.plist

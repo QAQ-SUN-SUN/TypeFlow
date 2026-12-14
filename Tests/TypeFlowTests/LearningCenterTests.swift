@@ -48,6 +48,45 @@ final class LearningCenterTests: XCTestCase {
         XCTAssertEqual(try sample("memory", .memory).first?.text, "词语")
     }
 
+    @MainActor
+    func testHostDerivedPhraseSyncAndBlock() async throws {
+        guard let directory = ProcessInfo.processInfo.environment["TYPEFLOW_LEARNING_FIXTURES"] else {
+            throw XCTSkip("Run Tests/Learning/desktop_contract.py first to generate phrase bundles")
+        }
+        let cache = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let ranker = LocalCandidateReranker(cacheURL: cache)
+        let transport = URLSessionConfiguration.ephemeral
+        transport.protocolClasses = [PhraseBundleProtocol.self]
+        let session = URLSession(configuration: transport)
+        var config = TypeFlowConfig.default
+        config.hostServerURL = "https://\(UUID().uuidString).invalid"
+        config.enableLearningUpload = false
+        let queue = cache.appendingPathExtension("queue")
+        let client = HostSyncClient(session: session, config: config, storage: LearningQueueStorage(file: queue),
+                                    reranker: ranker)
+        defer {
+            session.invalidateAndCancel()
+            try? FileManager.default.removeItem(at: cache)
+            try? FileManager.default.removeItem(at: queue)
+            AppEnvironment.defaults.removeObject(forKey: "com.local.inputmethod.TypeFlow.bundle.\(config.learningScope)")
+        }
+        for stage in ["before", "after", "blocked"] {
+            let file = URL(fileURLWithPath: directory).appendingPathComponent("phrase_\(stage).json")
+            var bundle = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+            // Exercise the real sync decoder without writing into the user's Rime installation.
+            bundle.removeValue(forKey: "rime_user_dict_yaml")
+            bundle.removeValue(forKey: "rime_typo_custom_yaml")
+            PhraseBundleProtocol.bundle = try JSONSerialization.data(withJSONObject: bundle)
+            await client.syncNow(config: config)
+            XCTAssertEqual(ranker.currentVersion, try XCTUnwrap(bundle["version"] as? Int), stage)
+            XCTAssertEqual(ranker.isBlocked(text: "主机地址"), stage == "blocked", stage)
+            for code in ["zjdz", "zhujidz"] {
+                let page = ranker.rerank(candidates: [], code: code, prevText: "", recallLimit: 2)
+                XCTAssertEqual(page.items.map(\.text), stage == "after" ? ["主机地址"] : [], "\(stage) \(code)")
+            }
+        }
+    }
+
     func testRecordScopeAndCandidateDisplay() throws {
         let data = Data("""
             {"items":[
@@ -66,4 +105,29 @@ final class LearningCenterTests: XCTestCase {
         XCTAssertNil(try LearningCenterRow.decode(data, section: .device).first?.action)
         XCTAssertThrowsError(try LearningCenterRow.decode(Data("{}".utf8), section: .word))
     }
+}
+
+private final class PhraseBundleProtocol: URLProtocol {
+    static var bundle = Data()
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let url = request.url!
+        let data: Data
+        switch url.path {
+        case "/v1/learning/bundle": data = Self.bundle
+        case "/v1/lexicon/entries": data = Data(#"{"entries":[],"version":0,"count":0}"#.utf8)
+        default:
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200,
+            httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

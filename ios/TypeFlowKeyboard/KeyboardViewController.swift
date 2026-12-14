@@ -53,6 +53,7 @@ final class KeyboardViewController: UIInputViewController {
     private var originalText = ""
     private var currentInsertedLength = 0
     private var activeTask: Task<Void, Never>?
+    private var transformGeneration: UInt64 = 0
     private var previewDocument: UUID?
     private var preview: (text: String, config: TypeFlowConfig, task: Task<HostStreamResult, Error>)?
     private var autoPauseTask: Task<Void, Never>?
@@ -122,7 +123,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        syncConfigFromStore()
+        syncConfigFromStore(resetCandidates: true)
         refreshPrivateFieldCache()
         LocalLearningStore.shared.reloadIfChanged()
         let cfg = ConfigStore.shared.config
@@ -189,6 +190,14 @@ final class KeyboardViewController: UIInputViewController {
         super.textDidChange(textInput)
         refreshPrivateFieldCache()
         updateReturnKeyMetadata()
+        if privateField {
+            cancelActiveAI()
+            stopPreview()
+            predictionGeneration &+= 1
+            nextWordPredictions = []
+            clearComposing()
+            return
+        }
         if let previewDocument, previewDocument != textDocumentProxy.documentIdentifier {
             stopPreview()
         }
@@ -395,9 +404,20 @@ final class KeyboardViewController: UIInputViewController {
         mediumFeedback.prepare()
     }
 
-    private func syncConfigFromStore() {
+    private func syncConfigFromStore(resetCandidates: Bool = false) {
+        let old = ConfigStore.shared.config
         ConfigStore.shared.reload()
         let cfg = ConfigStore.shared.config
+        LearningSyncManager.shared.refreshScopeIfNeeded(config: cfg)
+        if resetCandidates || old.learningScope != cfg.learningScope || !old.sameLearningSettings(as: cfg) {
+            predictionGeneration &+= 1
+            queryGeneration &+= 1
+            nextWordPredictions = []
+            cachedPrevCJKContext = ""
+            inlineDocumentPinyin = ""
+            lastResolvedComposingRaw = ""
+            if case .localComposing = barState { barState = .idle }
+        }
         layoutMode = cfg.keyboardLayout
         if !cfg.enableLocalPinyin {
             isChineseMode = false
@@ -535,7 +555,7 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         if ConfigStore.shared.importJSON(str) {
-            syncConfigFromStore()
+            syncConfigFromStore(resetCandidates: true)
             barState = .error(message: "已导入主机配置（\(ConfigStore.shared.config.activeProfileDisplayName)）")
             render()
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
@@ -811,7 +831,7 @@ final class KeyboardViewController: UIInputViewController {
                 scheduleNextWordPredictions(context: cachedPrevCJKContext)
             } else {
                 inlineDocumentPinyin = remaining
-                cachedPrevCJKContext = String(chosen.text.suffix(6))
+                cachedPrevCJKContext = String((prevText + chosen.text).suffix(6))
                 queryGeneration &+= 1
                 let gen = queryGeneration
                 let prev = cachedPrevCJKContext
@@ -1241,7 +1261,7 @@ final class KeyboardViewController: UIInputViewController {
         playKeySound(.letter)
         hapticLight()
 
-        let prevCtx = cachedPrevCJKContext.isEmpty ? trailingCJKContext(maxChars: 6) : cachedPrevCJKContext
+        let prevCtx = trailingCJKContext(maxChars: 6)
         textDocumentProxy.insertText(word)
 
         let cfg = ConfigStore.shared.config
@@ -1339,6 +1359,7 @@ final class KeyboardViewController: UIInputViewController {
     // MARK: - AI Transform & Feedback Loop
 
     private func cancelActiveAI() {
+        transformGeneration &+= 1
         activeTask?.cancel()
         activeTask = nil
         barState = .idle
@@ -1359,6 +1380,7 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
 
+        transformGeneration &+= 1
         activeTask?.cancel()
         syncConfigFromStore()
 
@@ -1394,6 +1416,7 @@ final class KeyboardViewController: UIInputViewController {
         barState = .loading(action: action, preview: "")
         render()
 
+        let generation = transformGeneration
         activeTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -1410,19 +1433,22 @@ final class KeyboardViewController: UIInputViewController {
                     ) { partials in
                         let first = partials.first ?? ""
                         Task { @MainActor in
-                            guard !Task.isCancelled else { return }
+                            guard !Task.isCancelled, !self.privateField, self.transformGeneration == generation,
+                                  self.activeTask != nil, self.textDocumentProxy.documentIdentifier == document else { return }
                             self.barState = .loading(action: action, preview: first)
                             self.render()
                         }
                     }
                 }
-                guard !Task.isCancelled, self.textDocumentProxy.documentIdentifier == document,
+                guard !Task.isCancelled, !self.privateField, self.transformGeneration == generation,
+                      self.textDocumentProxy.documentIdentifier == document,
                       let primary = result.candidates.first else { return }
 
                 let stillMatches = fromComposing ? !self.composingRaw.isEmpty : (self.grabSegment(for: action)?.text == grabbed.text)
                 guard stillMatches else { return }
 
                 await MainActor.run {
+                    guard !Task.isCancelled, !self.privateField, self.transformGeneration == generation else { return }
                     if fromComposing {
                         self.queryGeneration &+= 1
                         self.composingRaw = ""

@@ -242,8 +242,10 @@ public sealed partial class TsfIpcServer
                 if (cfg.EnableNextWordPrediction && caretBack == 0 &&
                     rawText.Length is >= 1 and <= 6 && rawText.All(c => c is >= '\u4e00' and <= '\u9fff'))
                 {
-                    var predHints = cfg.EnableLearning && learningCategory.Length > 0 ? sessionHints : null;
-                    nextPreds = NextWordPredictor.Predict(rawText, LocalCandidateReranker.Shared, predHints, learningCategory, 5);
+                    bool predictPersonal = cfg.EnableLearning && learningCategory.Length > 0 &&
+                        LearningPolicy.AllowsText(cfg, rawText, preedit);
+                    nextPreds = NextWordPredictor.Predict(rawText, LocalCandidateReranker.Shared, sessionHints,
+                        learningCategory, 5, predictPersonal, term => LearningPolicy.AllowsText(cfg, term));
                 }
 
                 if (nextPreds.Length > 0)
@@ -318,16 +320,16 @@ public sealed partial class TsfIpcServer
                 var chosen = predictions[predIdx];
                 var anchor = predictionAnchor;
                 ClearPredictions();
+                var predReply = Finish(chosen);
                 var predCfg = ConfigStore.Shared.Config;
                 var process = WindowsAppCategory.ProcessName(hwnd);
                 if (predCfg.EnableLearning && anchor.Length > 0 &&
                     LearningPolicy.AllowsApp(predCfg, process) &&
                     LearningPolicy.AllowsText(predCfg, anchor, chosen))
                 {
-                    LocalCandidateReranker.Shared.Record("", chosen, 1, anchor);
+                    var pair = new ConfirmedWord("", chosen, 1, anchor, null, "");
+                    learning = new(seq, pair, [], predCfg.Clone(), process!, Environment.TickCount64, Prediction: true);
                 }
-                var predReply = Finish(chosen, learn: false);
-                previous = chosen;
                 return predReply;
             }
             if (predictions.Length > 0) ClearPredictions();
@@ -428,52 +430,23 @@ public sealed partial class TsfIpcServer
             page = state.Page;
             pageSize = state.PageSize;
             var settings = ConfigStore.Shared.Config;
-            var hints = settings.EnableLearning && learningCategory.Length > 0 &&
-                LearningPolicy.AllowsText(settings, preedit, previous) ? sessionHints : null;
+            bool personalize = settings.EnableLearning && learningCategory.Length > 0 &&
+                LearningPolicy.AllowsText(settings, preedit, previous);
+            var hints = personalize ? sessionHints : null;
+            bool Allowed(string value) => LearningPolicy.AllowsText(settings, value);
             var ranker = LocalCandidateReranker.Shared;
-            indices = ranker.Rank(state.Items, preedit, previous, hints, learningCategory)
-                .Where(i => !ranker.IsBlocked(preedit, state.Items[i]))
-                .ToArray();
-            // Rime may offer only completions ("ABC" for "AB") or split a mixed-case
-            // name into Chinese syllables. Keep the literal selectable as one unit.
+            // Keep mixed-case names selectable as one literal unit.
             bool literal = page == 0 && preedit.Any(char.IsAsciiLetterUpper) && preedit.All(char.IsAsciiLetter);
+            (choices, indices) = ranker.RankPage(state.Items, preedit, previous, hints, learningCategory,
+                personalize, Allowed, recall: page == 0 && !literal);
             if (literal)
+            {
                 indices = [-1, .. indices.Where(i => state.Items[i] != preedit).Take(8)];
-            choices = indices.Select(i => i < 0 ? preedit : state.Items[i]).ToArray();
+                choices = indices.Select(i => i < 0 ? preedit : state.Items[i]).ToArray();
+            }
             highlight = 0;
             if (page == 0 && OfflineTools.Calendar(preedit.Replace(" ", ""), DateTime.Now) is string date)
             { choices = [date, .. choices.Take(8)]; indices = [-1, .. indices.Take(8)]; }
-            if (page == 0 && !literal && settings.EnableLearning)
-            {
-                var personal = ranker.SuggestPersonalTerms(preedit, 2)
-                    .Where(w => !choices.Contains(w) && LearningPolicy.AllowsText(settings, preedit, w))
-                    .ToArray();
-                if (personal.Length > 0)
-                {
-                    int insertAt = 0;
-                    while (insertAt < indices.Length && indices[insertAt] == -1) insertAt++;
-                    var nextChoices = new List<string>(Math.Min(9, choices.Length + personal.Length));
-                    var nextIndices = new List<int>(Math.Min(9, indices.Length + personal.Length));
-                    for (int i = 0; i < insertAt && nextChoices.Count < 9; i++)
-                    {
-                        nextChoices.Add(choices[i]);
-                        nextIndices.Add(indices[i]);
-                    }
-                    foreach (var term in personal)
-                    {
-                        if (nextChoices.Count >= 9) break;
-                        nextChoices.Add(term);
-                        nextIndices.Add(-2);
-                    }
-                    for (int i = insertAt; i < choices.Length && nextChoices.Count < 9; i++)
-                    {
-                        nextChoices.Add(choices[i]);
-                        nextIndices.Add(indices[i]);
-                    }
-                    choices = nextChoices.ToArray();
-                    indices = nextIndices.ToArray();
-                }
-            }
             if (page == 0 && settings.EnableEmojiSuggestions)
                 (choices, indices) = EmojiSuggester.Inject(choices, indices, preedit, enabled: true);
             if (page == 0 && choices.Length is > 0 and < 9 &&

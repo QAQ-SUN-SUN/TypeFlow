@@ -8,7 +8,7 @@ public sealed partial class TsfIpcServer
     private readonly SessionPreferences sessionHints = new();
     private string learningCategory = "";
     private sealed record PendingLearning(long Seq, ConfirmedWord Word, LearningSignal[] Corrections,
-        TypeFlowConfig Config, string Process, long Time);
+        TypeFlowConfig Config, string Process, long Time, bool Prediction = false);
     private PendingLearning? learning, lastCommit;
     private long learningRevision;
     private int pageSize = 5;
@@ -29,6 +29,7 @@ public sealed partial class TsfIpcServer
         {
             ClearLearning();
             sessionHints.Clear();
+            ClearPredictions(hideHud: true);
             learningRevision = revision;
         }
         if (learning != null) ClearLearning(); // No success acknowledgement for the previous edit.
@@ -69,12 +70,12 @@ public sealed partial class TsfIpcServer
             if (word.Edge != null || deleted >= word.Word.Length || Environment.TickCount64 - pending.Time > 3000) return;
             word = word with { Word = word.Word[..^deleted], Edge = "first", Original = word.Word };
         }
-        else if (word.Edge == null && LearningPolicy.ShortWord(word.Word)) lastCommit = pending;
+        else if (!pending.Prediction && word.Edge == null && LearningPolicy.ShortWord(word.Word)) lastCommit = pending;
         previous = "";
         var target = clock.Target;
         var signals = deleted == 0 ? pending.Corrections.ToList() : [];
         if (word.Signal() is { } main) signals.Add(main);
-        if (signals.Count == 0) return;
+        if (signals.Count == 0 && !pending.Prediction) return;
         _ = Task.Run(() =>
         {
             var blocked = WindowsAppCategory.ProcessName(hwnd) != pending.Process || LocalPrivacyGate.BlocksForeground(hwnd);
@@ -82,11 +83,16 @@ public sealed partial class TsfIpcServer
             {
                 if (clock.Target != target || pending.Config.LearningRevision != ConfigStore.Shared.Config.LearningRevision) return;
                 if (blocked) { ClearLearning(); return; }
-                if (pending.Config.EnableLearning && word.Edge == null &&
+                if (!pending.Prediction && pending.Config.EnableLearning && word.Edge == null &&
                     !LocalCandidateReranker.Shared.IsBlocked(word.Code, word.Word))
                     sessionHints.Record(WindowsAppCategory.Classify(pending.Process), word.Code, word.Word, word.Previous);
-                if (clock.Revision == seq && (deleted > 0 || lastCommit == pending) &&
+                if (clock.Revision == seq && (pending.Prediction || deleted > 0 || lastCommit == pending) &&
                     LearningPolicy.ShortWord(word.Word) && word.Word.Length <= 6) previous = word.Word;
+            }
+            if (pending.Prediction)
+            {
+                LearningSyncManager.Shared.RecordPrediction(word, pending.Config, pending.Process);
+                return;
             }
             foreach (var signal in signals)
                 LearningSyncManager.Shared.Record(signal.Event, pending.Config, pending.Process, signal.Preference);

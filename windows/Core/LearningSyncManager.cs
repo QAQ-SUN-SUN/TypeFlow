@@ -131,6 +131,20 @@ internal sealed class LearningSyncManager
         return true;
     }
 
+    // A confirmed prediction is a local pair only. It has no typed code or upload event.
+    internal void RecordPrediction(ConfirmedWord word, TypeFlowConfig config, string process)
+    {
+        lock (gate)
+        {
+            var current = ConfigStore.Shared.Config;
+            if (!config.EnableLearning || !current.EnableLearning || config.LearningRevision != current.LearningRevision ||
+                Destination(config) != destination || !LearningPolicy.SameHost(config, current) ||
+                !LearningPolicy.AllowsApp(current, process) ||
+                !LearningPolicy.AllowsText(current, word.Previous, word.Word)) return;
+            Ranker.Record("", word.Word, 1, word.Previous);
+        }
+    }
+
     internal void Record(object value, TypeFlowConfig config, string process, LocalPreference? preference = null)
     {
         lock (gate)

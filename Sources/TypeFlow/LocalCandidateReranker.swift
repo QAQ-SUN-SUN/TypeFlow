@@ -24,7 +24,8 @@ public final class LocalCandidateReranker {
     private typealias Scores = [String: [String: Double]]
     private var localUnigrams: Scores = [:]
     private var localBigrams: Scores = [:]
-    private var initialsBoost: Scores = [:]
+    private var index = PersonalPinyinIndex()
+    private var exclusions: [String] = []
     private var cacheURL: URL
     private static let tombstoneLifetime = 90 * 86400
 
@@ -33,7 +34,25 @@ public final class LocalCandidateReranker {
         let dir = AppEnvironment.dataDirectory
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         self.cacheURL = dir.appendingPathComponent("learning-\(ConfigStore.shared.config.learningScope).json")
+        configureExclusions(ConfigStore.shared.config.excludedLearningTerms)
         loadCache()
+    }
+
+    func configureExclusions(_ raw: String) {
+        let terms = raw.components(separatedBy: CharacterSet(charactersIn: ",，\n"))
+            .map { $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        lock.lock()
+        defer { lock.unlock() }
+        guard terms != exclusions else { return }
+        exclusions = terms
+        rebuildIndexLocked()
+    }
+
+    private func excluded(_ value: String) -> Bool {
+        guard !exclusions.isEmpty else { return false }
+        let lower = value.lowercased()
+        return exclusions.contains { lower.contains($0) }
     }
 
     init(cacheURL: URL) {
@@ -52,7 +71,7 @@ public final class LocalCandidateReranker {
         contextBigrams = [:]
         localUnigrams = [:]
         localBigrams = [:]
-        initialsBoost = [:]
+        index = PersonalPinyinIndex()
         syncedTombstones = [:]
         localTombstones = [:]
         loadCache()
@@ -75,10 +94,10 @@ public final class LocalCandidateReranker {
         for (code, entries) in rawUnigrams {
             let cleanCode = Self.compactCode(code)
             guard !cleanCode.isEmpty else { continue }
-            var map: [String: Double] = [:]
+            var map = parsedU[cleanCode] ?? [:]
             for pair in entries where pair.count >= 2 {
                 if let text = pair[0] as? String, let score = Self.parseScore(pair[1]) {
-                    map[text] = score
+                    map[text] = max(map[text] ?? score, score)
                 }
             }
             if !map.isEmpty { parsedU[cleanCode] = map }
@@ -118,7 +137,7 @@ public final class LocalCandidateReranker {
         localTombstones = localTombstones.filter { (syncedTombstones[$0.key] ?? 0) < $0.value }
         pruneTombstonesLocked()
         removeBlockedBoostsLocked()
-        rebuildInitialsBoostLocked()
+        rebuildIndexLocked()
         saveCacheLocked()
         lock.unlock()
     }
@@ -140,19 +159,14 @@ public final class LocalCandidateReranker {
         lock.lock()
         defer { lock.unlock() }
         let cutoff = Self.cutoff
-        guard !isBlockedLocked(code: cleanCode, text: cleanText, cutoff: cutoff) else { return }
+        guard !excluded(cleanCode), !excluded(cleanText), !excluded(cleanPrev),
+              !isBlockedLocked(code: cleanCode, text: cleanText, cutoff: cutoff) else { return }
         if !cleanCode.isEmpty {
             let delta = rank > 1 ? 1.5 : 0.5
             let base = max(unigramBoost[cleanCode]?[cleanText] ?? 0, localUnigrams[cleanCode]?[cleanText] ?? 0)
             let updated = min(30, base + delta)
             localUnigrams[cleanCode, default: [:]][cleanText] = updated
-            if let initials = Self.extractInitials(code: code, text: cleanText),
-               !isBlockedLocked(code: initials, text: cleanText, cutoff: cutoff) {
-                let existing = initialsBoost[initials]?[cleanText] ?? 0
-                if updated > existing {
-                    initialsBoost[initials, default: [:]][cleanText] = updated
-                }
-            }
+            index.record(code: cleanCode, text: cleanText, score: updated)
         }
         if !cleanPrev.isEmpty && cleanPrev.count <= 6 && cleanText.count <= 6
             && !isBlockedLocked(code: "", text: cleanPrev, cutoff: cutoff) {
@@ -169,7 +183,7 @@ public final class LocalCandidateReranker {
         let timestamp = Int(Date().timeIntervalSince1970)
         localTombstones[text] = timestamp
         removeBlockedBoostsLocked()
-        rebuildInitialsBoostLocked()
+        rebuildIndexLocked()
         saveCacheLocked()
     }
 
@@ -228,40 +242,62 @@ public final class LocalCandidateReranker {
         candidates: [RimeCandidateItem],
         code: String,
         prevText: String,
+        personalized: Bool = true,
+        recallLimit: Int = 0,
+        permitsTerm: (String) -> Bool = { _ in true },
         sceneBoost: ((String) -> Double)? = nil
     ) -> (items: [RimeCandidateItem], indexMap: [Int]) {
         let cleanCode = Self.compactCode(code)
         let cleanPrev = prevText.trimmingCharacters(in: .whitespacesAndNewlines)
 
         lock.lock()
-        let exactU = Self.combined(unigramBoost[cleanCode], localUnigrams[cleanCode])
-        let uMap = Self.combined(exactU, initialsBoost[cleanCode])
-        let bMap = Self.combined(contextBigrams[cleanPrev], localBigrams[cleanPrev])
         let cutoff = Self.cutoff
-        let visible = candidates.enumerated().filter {
+        let usePersonal = personalized && !excluded(cleanCode) && !excluded(cleanPrev)
+        let unigrams = usePersonal ? index.matches(for: cleanCode).filter {
+            !isBlockedLocked(code: cleanCode, text: $0.key, cutoff: cutoff)
+        } : [:]
+        let bMap = usePersonal ? Self.combined(contextBigrams[cleanPrev], localBigrams[cleanPrev]) : nil
+        var visible = candidates.enumerated().filter {
             !isBlockedLocked(code: cleanCode, text: $0.element.text, cutoff: cutoff)
         }
         lock.unlock()
 
+        let uMap = unigrams.filter { permitsTerm($0.key) }
+        let suggested = cleanCode.count >= 2
+            ? Self.suggestions(uMap.filter { $0.key.count >= 2 }, context: bMap, limit: recallLimit)
+            : []
+        for term in suggested where !visible.contains(where: { $0.element.text == term }) {
+            visible.append((-2, RimeCandidateItem(id: -2, text: term, comment: "")))
+        }
+
         let initials = cleanCode.count >= 2 && cleanCode.allSatisfy { "bcdfghjklmnpqrstvwxyz".contains($0) }
-        if uMap == nil && bMap == nil && !initials && sceneBoost == nil {
+        if uMap.isEmpty && bMap == nil && !initials && sceneBoost == nil {
             return (visible.map(\.element), visible.map(\.offset))
         }
 
-        let scored: [(origIdx: Int, item: RimeCandidateItem, score: Double)] = visible.map { idx, item in
-            let base = Double(candidates.count - idx)
-            let uBoost = (uMap?[item.text] ?? 0.0)
-            let bBoost = (bMap?[item.text] ?? 0.0)
+        let scored: [(origIdx: Int, item: RimeCandidateItem, score: Double, context: Double)] = visible.map { idx, item in
+            // Give recalled and already visible personal suggestions the same
+            // starting position. Keep each native item's true selection index.
+            let base = Double(candidates.count - (suggested.contains(item.text) ? 0 : idx))
+            let uBoost = uMap[item.text] ?? 0
+            let allowed = usePersonal && (uMap[item.text] != nil ||
+                ((bMap?[item.text] != nil || sceneBoost != nil) && permitsTerm(item.text)))
+            let bBoost = allowed ? bMap?[item.text] ?? 0 : 0
             // Stronger gradient boost curve so synced habits from other devices reliably take effect on page 1
             let effectiveU: Double = uBoost >= 1.2 ? min(12.0, uBoost * 1.45 + 0.8) : (uBoost >= 0.4 ? uBoost * 0.8 : 0.0)
             let effectiveB: Double = bBoost >= 0.8 ? min(8.0, bBoost * 1.2) : 0.0
-            let scene = sceneBoost?(item.text) ?? 0
-            return (idx, item, base + effectiveU + effectiveB + scene + (initials && item.text.count == cleanCode.count ? 2.5 : 0))
+            let scene = allowed ? sceneBoost?(item.text) ?? 0 : 0
+            let score = base + effectiveU + effectiveB + scene + (initials && item.text.count == cleanCode.count ? 2.5 : 0)
+            return (idx, item, score, suggested.contains(item.text) && bBoost >= 0.8 ? bBoost : 0)
         }
 
         let sorted = scored.sorted { lhs, rhs in
+            if lhs.context != rhs.context { return lhs.context > rhs.context }
             if abs(lhs.score - rhs.score) > 0.001 {
                 return lhs.score > rhs.score
+            }
+            if lhs.origIdx == -2 || rhs.origIdx == -2 {
+                return lhs.origIdx != -2
             }
             return lhs.origIdx < rhs.origIdx
         }
@@ -269,33 +305,32 @@ public final class LocalCandidateReranker {
         return (sorted.map(\.item), sorted.map(\.origIdx))
     }
 
-    public func suggestedPersonalTerms(forCode code: String, limit: Int = 2) -> [String] {
+    public func suggestedPersonalTerms(forCode code: String, prevText: String = "", limit: Int = 2) -> [String] {
         guard limit > 0 else { return [] }
         let cleanCode = Self.compactCode(code)
-        guard !cleanCode.isEmpty else { return [] }
-
+        let previous = prevText.trimmingCharacters(in: .whitespacesAndNewlines)
         lock.lock()
-        let exactU = Self.combined(unigramBoost[cleanCode], localUnigrams[cleanCode])
-        let merged = Self.combined(exactU, initialsBoost[cleanCode])
         let cutoff = Self.cutoff
-        guard let merged, !merged.isEmpty else {
+        guard !excluded(cleanCode), !excluded(previous) else {
             lock.unlock()
             return []
         }
-        let filtered = merged.filter { text, score in
-            score >= 0.4 && !isBlockedLocked(code: cleanCode, text: text, cutoff: cutoff)
+        let merged = index.matches(for: cleanCode).filter {
+            !isBlockedLocked(code: cleanCode, text: $0.key, cutoff: cutoff)
         }
+        let context = Self.combined(contextBigrams[previous], localBigrams[previous])
         lock.unlock()
+        return Self.suggestions(merged, context: context, limit: limit)
+    }
 
-        return filtered
-            .sorted { lhs, rhs in
-                if abs(lhs.value - rhs.value) > 0.001 {
-                    return lhs.value > rhs.value
-                }
-                return lhs.key < rhs.key
-            }
-            .prefix(limit)
-            .map(\.key)
+    private static func suggestions(_ scores: [String: Double], context: [String: Double]?, limit: Int) -> [String] {
+        guard limit > 0 else { return [] }
+        return scores.filter { $0.value >= 0.4 }.sorted { lhs, rhs in
+            let left = context?[lhs.key] ?? 0
+            let right = context?[rhs.key] ?? 0
+            if max(left, right) >= 0.8, left != right { return left > right }
+            return lhs.value == rhs.value ? lhs.key < rhs.key : lhs.value > rhs.value
+        }.prefix(limit).map(\.key)
     }
 
     public func topNextTerms(after prevText: String, limit: Int = 5) -> [String] {
@@ -305,14 +340,14 @@ public final class LocalCandidateReranker {
 
         lock.lock()
         let cutoff = Self.cutoff
-        guard !isBlockedLocked(code: "", text: cleanPrev, cutoff: cutoff),
+        guard !excluded(cleanPrev), !isBlockedLocked(code: "", text: cleanPrev, cutoff: cutoff),
               let merged = Self.combined(contextBigrams[cleanPrev], localBigrams[cleanPrev]),
               !merged.isEmpty else {
             lock.unlock()
             return []
         }
         let filtered = merged.filter { text, score in
-            score >= 1.0 && !isBlockedLocked(code: "", text: text, cutoff: cutoff)
+            score >= 0.8 && !excluded(text) && !isBlockedLocked(code: "", text: text, cutoff: cutoff)
         }
         lock.unlock()
 
@@ -327,180 +362,21 @@ public final class LocalCandidateReranker {
             .map(\.key)
     }
 
-    private func rebuildInitialsBoostLocked() {
-        var rebuilt: Scores = [:]
-        let cutoff = Self.cutoff
-        func ingest(_ source: Scores) {
-            for (code, entries) in source {
-                for (text, score) in entries {
-                    guard !isBlockedLocked(code: code, text: text, cutoff: cutoff),
-                          let initials = Self.extractInitials(code: code, text: text),
-                          !isBlockedLocked(code: initials, text: text, cutoff: cutoff) else {
-                        continue
-                    }
-                    let existing = rebuilt[initials]?[text] ?? 0
-                    if score > existing {
-                        rebuilt[initials, default: [:]][text] = score
-                    }
-                }
+    private func rebuildIndexLocked() {
+        var scores = unigramBoost
+        for (code, words) in localUnigrams {
+            scores[code, default: [:]].merge(words, uniquingKeysWith: max)
+        }
+        if !exclusions.isEmpty {
+            for (code, words) in scores {
+                scores[code] = excluded(code) ? nil : words.filter { !excluded($0.key) }
             }
         }
-        ingest(unigramBoost)
-        ingest(localUnigrams)
-        initialsBoost = rebuilt
-    }
-
-    private static let validSyllables: Set<String> = [
-        // Zero-initial
-        "a", "o", "e", "ai", "ei", "ao", "ou", "an", "en", "ang", "eng", "er",
-        "yi", "ya", "yo", "ye", "yao", "you", "yan", "yin", "yang", "ying", "yong",
-        "wu", "wa", "wo", "wai", "wei", "wan", "wen", "wang", "weng",
-        "yu", "yue", "yuan", "yun",
-        // b
-        "ba", "bo", "bai", "bei", "bao", "ban", "ben", "bang", "beng",
-        "bi", "bie", "biao", "bian", "bin", "bing", "bu",
-        // p
-        "pa", "po", "pai", "pei", "pao", "pou", "pan", "pen", "pang", "peng",
-        "pi", "pie", "piao", "pian", "pin", "ping", "pu",
-        // m
-        "ma", "mo", "me", "mai", "mei", "mao", "mou", "man", "men", "mang", "meng",
-        "mi", "mie", "miao", "miu", "mian", "min", "ming", "mu",
-        // f
-        "fa", "fo", "fei", "fou", "fan", "fen", "fang", "feng", "fu",
-        // d
-        "da", "de", "dai", "dei", "dao", "dou", "dan", "den", "dang", "deng",
-        "di", "dia", "die", "diao", "diu", "dian", "ding", "dong",
-        "du", "duo", "dui", "duan", "dun",
-        // t
-        "ta", "te", "tai", "tei", "tao", "tou", "tan", "tang", "teng",
-        "ti", "tie", "tiao", "tian", "ting", "tong",
-        "tu", "tuo", "tui", "tuan", "tun",
-        // n
-        "na", "ne", "nai", "nei", "nao", "nou", "nan", "nen", "nang", "neng",
-        "ni", "nie", "niao", "niu", "nian", "nin", "niang", "ning", "nong",
-        "nu", "nuo", "nuan", "nv", "nve",
-        // l
-        "la", "lo", "le", "lai", "lei", "lao", "lou", "lan", "lang", "leng",
-        "li", "lia", "lie", "liao", "liu", "lian", "lin", "liang", "ling", "long",
-        "lu", "luo", "luan", "lun", "lv", "lve",
-        // g
-        "ga", "ge", "gai", "gei", "gao", "gou", "gan", "gen", "gang", "geng", "gong",
-        "gu", "gua", "guo", "guai", "gui", "guan", "gun", "guang",
-        // k
-        "ka", "ke", "kai", "kei", "kao", "kou", "kan", "ken", "kang", "keng", "kong",
-        "ku", "kua", "kuo", "kuai", "kui", "kuan", "kun", "kuang",
-        // h
-        "ha", "he", "hai", "hei", "hao", "hou", "han", "hen", "hang", "heng", "hong",
-        "hu", "hua", "huo", "huai", "hui", "huan", "hun", "huang",
-        // j
-        "ji", "jia", "jie", "jiao", "jiu", "jian", "jin", "jiang", "jing", "jiong",
-        "ju", "jue", "juan", "jun",
-        // q
-        "qi", "qia", "qie", "qiao", "qiu", "qian", "qin", "qiang", "qing", "qiong",
-        "qu", "que", "quan", "qun",
-        // x
-        "xi", "xia", "xie", "xiao", "xiu", "xian", "xin", "xiang", "xing", "xiong",
-        "xu", "xue", "xuan", "xun",
-        // zh
-        "zha", "zhe", "zhi", "zhai", "zhei", "zhao", "zhou", "zhan", "zhen", "zhang", "zheng", "zhong",
-        "zhu", "zhua", "zhuo", "zhuai", "zhui", "zhuan", "zhun", "zhuang",
-        // ch
-        "cha", "che", "chi", "chai", "chao", "chou", "chan", "chen", "chang", "cheng", "chong",
-        "chu", "chua", "chuo", "chuai", "chui", "chuan", "chun", "chuang",
-        // sh
-        "sha", "she", "shi", "shai", "shei", "shao", "shou", "shan", "shen", "shang", "sheng",
-        "shu", "shua", "shuo", "shuai", "shui", "shuan", "shun", "shuang",
-        // r
-        "re", "ri", "rao", "rou", "ran", "ren", "rang", "reng", "rong",
-        "ru", "rua", "ruo", "rui", "ruan", "run",
-        // z
-        "za", "ze", "zi", "zai", "zei", "zao", "zou", "zan", "zen", "zang", "zeng", "zong",
-        "zu", "zuo", "zui", "zuan", "zun",
-        // c
-        "ca", "ce", "ci", "cai", "cao", "cou", "can", "cen", "cang", "ceng", "cong",
-        "cu", "cuo", "cui", "cuan", "cun",
-        // s
-        "sa", "se", "si", "sai", "sao", "sou", "san", "sen", "sang", "seng", "song",
-        "su", "suo", "sui", "suan", "sun"
-    ]
-
-    private static func isHanWord(_ text: String) -> Bool {
-        let count = text.unicodeScalars.count
-        guard (2...6).contains(count) else { return false }
-        return text.unicodeScalars.allSatisfy { (0x4E00...0x9FFF).contains($0.value) }
-    }
-
-    private static func segmentSyllables(_ lowerWord: String) -> [String]? {
-        let chars = Array(lowerWord)
-        let n = chars.count
-        guard n > 0 else { return nil }
-
-        var bestCount = Array(repeating: Int.max, count: n + 1)
-        var bestPenalty = Array(repeating: Int.max, count: n + 1)
-        var prevIndex = Array(repeating: -1, count: n + 1)
-        bestCount[0] = 0
-        bestPenalty[0] = 0
-
-        for i in 0..<n {
-            guard bestCount[i] != Int.max else { continue }
-            let maxLen = min(6, n - i)
-            for len in 1...maxLen {
-                let candidate = String(chars[i..<(i + len)])
-                guard validSyllables.contains(candidate) else { continue }
-                let newCount = bestCount[i] + 1
-                let newPenalty = bestPenalty[i] + (len == 1 ? 1 : 0)
-                let next = i + len
-                if newCount < bestCount[next] || (newCount == bestCount[next] && newPenalty < bestPenalty[next]) {
-                    bestCount[next] = newCount
-                    bestPenalty[next] = newPenalty
-                    prevIndex[next] = i
-                }
-            }
-        }
-
-        guard bestCount[n] != Int.max else { return nil }
-        var syllables: [String] = []
-        syllables.reserveCapacity(bestCount[n])
-        var cursor = n
-        while cursor > 0 {
-            let start = prevIndex[cursor]
-            syllables.append(String(chars[start..<cursor]))
-            cursor = start
-        }
-        syllables.reverse()
-        return syllables
+        index.rebuild(scores)
     }
 
     public static func extractInitials(code: String, text: String) -> String? {
-        let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isHanWord(cleanText) else { return nil }
-        let charCount = cleanText.unicodeScalars.count
-
-        let lowered = code.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !lowered.isEmpty else { return nil }
-
-        let compact = compactCode(lowered)
-        guard compact.count > charCount else { return nil }
-
-        if lowered.contains(" ") || lowered.contains("'") {
-            let parts = lowered.split { $0 == " " || $0 == "'" }.map { part in
-                part.filter { $0 >= "a" && $0 <= "z" }
-            }.filter { !$0.isEmpty }
-            if parts.count == charCount {
-                let initials = String(parts.compactMap(\.first))
-                if initials.count == charCount && initials != compact {
-                    return initials
-                }
-            }
-        }
-
-        if let syllables = segmentSyllables(compact), syllables.count == charCount {
-            let initials = String(syllables.compactMap(\.first))
-            if initials.count == charCount && initials != compact {
-                return initials
-            }
-        }
-        return nil
+        PersonalPinyinIndex.initials(code: code, text: text)
     }
 
     private static func combined(_ remote: [String: Double]?, _ local: [String: Double]?) -> [String: Double]? {
@@ -520,7 +396,9 @@ public final class LocalCandidateReranker {
         self.localTombstones = payload.localTombstones ?? [:]
         localUnigrams = payload.localUnigrams ?? [:]
         localBigrams = payload.localBigrams ?? [:]
-        rebuildInitialsBoostLocked()
+        pruneTombstonesLocked()
+        removeBlockedBoostsLocked()
+        rebuildIndexLocked()
     }
 
     private func saveCacheLocked() {

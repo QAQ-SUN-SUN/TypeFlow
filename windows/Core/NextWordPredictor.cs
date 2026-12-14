@@ -79,7 +79,7 @@ internal static class NextWordPredictor
         LocalCandidateReranker ranker,
         SessionPreferences? hints,
         string category,
-        int limit = 5)
+        int limit = 5, bool personalize = true, Func<string, bool>? allowed = null)
     {
         previous = (previous ?? "").Trim();
         if (previous.Length == 0 || limit <= 0) return [];
@@ -98,13 +98,14 @@ internal static class NextWordPredictor
             return true;
         }
 
-        // 1. Learned / synced context bigrams
-        foreach (var term in ranker.TopNextTerms(previous, limit))
-            TryAdd(term);
-
-        // 2. Short-lived session pair hints
-        if (results.Count < limit && hints != null && !string.IsNullOrEmpty(category))
-            TryAdd(hints.NextWord(category, previous));
+        if (personalize && allowed?.Invoke(previous) != false && !ranker.IsBlocked("", previous))
+        {
+            foreach (var term in ranker.TopNextTerms(previous, limit))
+                if (allowed?.Invoke(term) != false) TryAdd(term);
+            if (results.Count < limit && !string.IsNullOrEmpty(category) &&
+                hints?.NextWord(category, previous) is { } hint && allowed?.Invoke(hint) != false)
+                TryAdd(hint);
+        }
 
         // 3. Curated exact / 2-char suffix match
         if (results.Count < limit && previous.Length > 2 && CuratedNextWords.TryGetValue(previous, out var exact))

@@ -13,6 +13,7 @@ internal static class TypingExperienceTests
     internal static async Task Run()
     {
         CheckInitialsAndBlocking();
+        PersonalPinyinTests.Run();
         CheckNextWordPrediction();
         CheckOfflineSpacingAndAutoPair();
         CheckConfigParity();
