@@ -235,7 +235,7 @@ public sealed class UpdateManager
     }
 
     internal async Task ApplyUpdateAsync(TypeFlowConfig config, UpdateCheckResult update, QuietAppUpdate? prepared, bool confirmedHttp,
-        Action<string>? onProgress = null, CancellationToken ct = default)
+        Action<string>? onProgress = null, CancellationToken ct = default, bool includeTsf = true)
     {
         var pending = prepared;
         try
@@ -250,7 +250,17 @@ public sealed class UpdateManager
 
             // The helper owns the staged files once it has started. A normal exit
             // without an explicit install request must never relaunch the app.
-            await UpdateInstalledTsfAsync(config, update.TsfPackageAsset, confirmedHttp, onProgress, ct);
+            if (includeTsf)
+            {
+                try
+                {
+                    await UpdateInstalledTsfAsync(config, update.TsfPackageAsset, confirmedHttp, onProgress, ct);
+                }
+                catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+                {
+                    onProgress?.Invoke("已跳过 TSF 管理员授权，继续静默更新主程序…");
+                }
+            }
             onProgress?.Invoke("正在替换主程序并重启 TypeFlow…");
             pending.ApplyAfterExit(restart: true);
         }
@@ -261,7 +271,37 @@ public sealed class UpdateManager
         }
     }
 
+    internal async Task UpgradeInstalledTsfOnlyAsync(TypeFlowConfig config, UpdateAssetInfo? asset,
+        bool confirmedHttp, Action<string>? onProgress = null, CancellationToken ct = default)
+    {
+        if (!NeedsTsfUpgrade(asset))
+        {
+            onProgress?.Invoke("TSF 底层组件已是最新，无需管理员授权。");
+            return;
+        }
+        await UpdateInstalledTsfAsync(config, asset, confirmedHttp, onProgress, ct);
+        onProgress?.Invoke("TSF 底层组件更新完成（已打开的应用需重开以加载新 DLL）。");
+    }
+
     private const string TsfDll = "TypeFlowTSF.dll";
+
+    private static string DefaultTsfRoot =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "TypeFlow");
+
+    internal static bool HasInstalledTsf(string? root = null)
+    {
+        var effectiveRoot = string.IsNullOrWhiteSpace(root) ? DefaultTsfRoot : root;
+        return File.Exists(Path.Combine(effectiveRoot, TsfDll)) ||
+            File.Exists(Path.Combine(effectiveRoot, "x86", TsfDll));
+    }
+
+    internal static bool NeedsTsfUpgrade(UpdateAssetInfo? asset, string? root = null)
+    {
+        if (asset == null || string.IsNullOrWhiteSpace(asset.Url)) return false;
+        var effectiveRoot = string.IsNullOrWhiteSpace(root) ? DefaultTsfRoot : root;
+        if (!HasInstalledTsf(effectiveRoot)) return false;
+        return !TsfIsCurrent(effectiveRoot, asset);
+    }
 
     private static bool MatchesDll(string path, string hash) =>
         File.Exists(path) && string.Equals(ComputeSha256(path), hash, StringComparison.OrdinalIgnoreCase);
@@ -304,10 +344,8 @@ public sealed class UpdateManager
     private async Task UpdateInstalledTsfAsync(TypeFlowConfig config, UpdateAssetInfo? asset,
         bool confirmedHttp, Action<string>? onProgress, CancellationToken ct)
     {
-        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "TypeFlow");
-        if (asset == null || string.IsNullOrWhiteSpace(asset.Url) ||
-            (!File.Exists(Path.Combine(root, TsfDll)) && !File.Exists(Path.Combine(root, "x86", TsfDll))) ||
-            TsfIsCurrent(root, asset)) return;
+        var root = DefaultTsfRoot;
+        if (asset == null || !NeedsTsfUpgrade(asset, root)) return;
 
         var host = HostClient.ParseBaseUrl(config.HostUrl);
         if (!Uri.TryCreate(asset.Url, UriKind.Absolute, out var download) || !QuietAppUpdate.AllowedDownload(download, host, confirmedHttp) ||

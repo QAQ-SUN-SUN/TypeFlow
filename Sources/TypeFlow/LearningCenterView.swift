@@ -1,5 +1,19 @@
 import SwiftUI
 
+@MainActor
+final class LearningCenterWindowController {
+    static let shared = LearningCenterWindowController()
+    private(set) var isVisible = false
+
+    func setVisible(_ visible: Bool) {
+        isVisible = visible
+        if !visible {
+            DesktopUpdater.shared.evaluateSilentApplyIfNeeded()
+            DesktopUpdater.shared.scheduleDelayedEvaluate()
+        }
+    }
+}
+
 struct LearningCenterView: View {
     let config: TypeFlowConfig
     @Environment(\.dismiss) private var dismiss
@@ -127,7 +141,11 @@ struct LearningCenterView: View {
         .padding(20).background(DesktopStyle.background).tint(DesktopStyle.accent)
         .frame(minWidth: 630, idealWidth: 880, minHeight: 420, idealHeight: 600)
         .task(id: section) { query = ""; await load() }
-        .onDisappear { session.invalidateAndCancel() }
+        .onAppear { LearningCenterWindowController.shared.setVisible(true) }
+        .onDisappear {
+            session.invalidateAndCancel()
+            LearningCenterWindowController.shared.setVisible(false)
+        }
         .alert("修改主机学习记录", isPresented: $confirming, presenting: current) { row in
             Button("取消", role: .cancel) {}
             Button(pin ? "置顶记忆" : (row.action ?? "确认")) { Task { await change(row, shouldPin: pin) } }

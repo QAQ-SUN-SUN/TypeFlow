@@ -155,7 +155,7 @@
                             <WrapPanel Margin="0,6,0,0">
                                 <CheckBox x:Name="AutoCheckUpdatesCheck" Content="自动检查" Margin="0,6,24,6"
                                           Checked="AutoCheckUpdatesCheck_Changed" Unchecked="AutoCheckUpdatesCheck_Changed"/>
-                                <CheckBox x:Name="SilentUpdatesCheck" Content="退出时更新主程序" ToolTip="后台下载，正常退出后安装，下次启动生效"
+                                <CheckBox x:Name="SilentUpdatesCheck" Content="静默更新主程序" ToolTip="后台下载，空闲约 2 分钟后自动无感重启生效，日常主程序更新无需 PowerShell 管理员确认；主动退出时也会在退出后安装"
                                           IsEnabled="{Binding IsChecked, ElementName=AutoCheckUpdatesCheck}"
                                           Checked="AutoCheckUpdatesCheck_Changed" Unchecked="AutoCheckUpdatesCheck_Changed"/>
                             </WrapPanel>

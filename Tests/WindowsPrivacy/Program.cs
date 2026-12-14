@@ -4,6 +4,7 @@ using TypeFlow.Core;
 using TypeFlow.Native;
 
 TsfPackageTests.Run();
+SilentUpdateTests.Run();
 foreach (var (address, expected) in new[]
 {
     (" test.invalid:8788/ime/ ", "https://test.invalid:8788/ime/"),
