@@ -23,7 +23,7 @@ public final class ConsecutivePhraseTracker {
     private static let chainTimeoutSeconds: TimeInterval = 8.0
     private static let maxActiveSegments = 3
     private static let maxPersistedChains = 500
-    private static let promotionThreshold = 3.0
+    private static let promotionThreshold = 2.85
 
     private let lock = NSLock()
     private var storageURL: URL

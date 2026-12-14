@@ -8,7 +8,7 @@ internal sealed class ConsecutivePhraseTracker
 {
     private const double ChainTimeoutSeconds = 8.0;
     private const double HalfLifeSeconds = 14.0 * 24.0 * 3600.0;
-    private const double PromotionThreshold = 3.0;
+    private const double PromotionThreshold = 2.85;
     private const int MaxChainLength = 3;
     private const int MaxStoredChains = 500;
 

@@ -293,7 +293,7 @@ internal static class LearningV010Tests
             string metricsPath = Path.Combine(temp.FullName, "metrics.json");
             var store = new TypingMetricsStore(metricsPath);
 
-            store.RecordCommit("nihao", "绝密原文测试", rank: 0, wasRecalled: false, wasLearned: false, savedKeystrokes: 0);
+            store.RecordCommit("juemiyuanwenceshi", "绝密原文测试", rank: 0, wasRecalled: false, wasLearned: false, savedKeystrokes: 0);
             store.RecordCommit("wcq", "王楚淇", rank: 1, wasRecalled: true, wasLearned: true, savedKeystrokes: 6);
             store.RecordCommit("TypeFlow", "TypeFlow", rank: 0, wasRecalled: false, wasLearned: true, savedKeystrokes: 0);
 
