@@ -56,6 +56,26 @@ _CN_ADDR_UNIT_RE = re.compile(r"(?:\d+|[一二三四五六七八九十百]+)\s*(
 # 6. High-entropy token candidate
 _TOKEN_CANDIDATE_RE = re.compile(r"[A-Za-z0-9!@#$%^&*()_+\-=\[\]{};:,.<>?/~`|\\]{12,}")
 
+# 7. Sensitive application categories that must never enter learning
+SENSITIVE_APP_CATEGORIES = frozenset({
+    "password",
+    "password_manager",
+    "keychain",
+    "vault",
+    "bank",
+    "banking",
+    "finance",
+    "payment",
+    "wallet",
+    "incognito",
+    "private",
+    "auth",
+    "otp",
+    "secret",
+    "medical",
+    "health",
+})
+
 
 def _luhn_valid(digits: str) -> bool:
     if not digits.isdigit() or not (16 <= len(digits) <= 19):
@@ -194,28 +214,47 @@ def is_event_sensitive(
     检查一条打字学习事件是否包含任何敏感字段。
     只要任一字段触发敏感判定，整条事件应直接静默丢弃。
     """
+    app_category = str(event.get("app_category", "") or "").strip().lower()
+    if app_category and app_category in SENSITIVE_APP_CATEGORIES:
+        return True, "sensitive_app_category"
+
     prev_text = str(event.get("prev_text", "") or "")
+    prev_context = str(event.get("prev_context", "") or "")
+    previous = str(event.get("previous", "") or "")
+    hint_ctx = prev_text or prev_context or previous
     fields_to_check = [
-        (str(event.get("text", "") or ""), prev_text),
-        (str(event.get("code", "") or ""), prev_text),
-        (str(event.get("top1", "") or ""), prev_text),
+        (str(event.get("text", "") or ""), hint_ctx),
+        (str(event.get("code", "") or ""), hint_ctx),
+        (str(event.get("top1", "") or ""), hint_ctx),
         (prev_text, ""),
-        (str(event.get("abandoned_code", "") or ""), prev_text),
-        (str(event.get("final_code", "") or ""), prev_text),
-        (str(event.get("final_text", "") or ""), prev_text),
-        (str(event.get("raw_code", "") or ""), prev_text),
-        (str(event.get("rejected", "") or ""), prev_text),
-        (str(event.get("accepted", "") or ""), prev_text),
-        (str(event.get("original_code", "") or ""), prev_text),
-        (str(event.get("original_text", "") or ""), prev_text),
-        (str(event.get("kept_text", "") or ""), prev_text),
+        (prev_context, ""),
+        (previous, ""),
+        (str(event.get("wrong_text", "") or ""), hint_ctx),
+        (str(event.get("right_text", "") or ""), hint_ctx),
+        (str(event.get("abandoned_code", "") or ""), hint_ctx),
+        (str(event.get("final_code", "") or ""), hint_ctx),
+        (str(event.get("final_text", "") or ""), hint_ctx),
+        (str(event.get("raw_code", "") or ""), hint_ctx),
+        (str(event.get("rejected", "") or ""), hint_ctx),
+        (str(event.get("accepted", "") or ""), hint_ctx),
+        (str(event.get("original_code", "") or ""), hint_ctx),
+        (str(event.get("original_text", "") or ""), hint_ctx),
+        (str(event.get("kept_text", "") or ""), hint_ctx),
     ]
+    prev_words = event.get("prev_words")
+    joined_prev_words = ""
+    if isinstance(prev_words, list):
+        word_parts = [w for w in prev_words if isinstance(w, str) and w.strip()]
+        fields_to_check.extend((w, "") for w in word_parts)
+        if word_parts:
+            joined_prev_words = "".join(word_parts)
+            fields_to_check.append((joined_prev_words, ""))
     drafts = event.get("drafts")
     if isinstance(drafts, list):
-        fields_to_check.extend((draft, prev_text) for draft in drafts if isinstance(draft, str))
+        fields_to_check.extend((draft, hint_ctx) for draft in drafts if isinstance(draft, str))
         for draft in drafts:
             if isinstance(draft, dict):
-                fields_to_check.extend((str(draft.get(key) or ""), prev_text) for key in ("text", "code"))
+                fields_to_check.extend((str(draft.get(key) or ""), hint_ctx) for key in ("text", "code"))
     for value, hint in fields_to_check:
         if not value:
             continue
@@ -223,12 +262,19 @@ def is_event_sensitive(
         if flagged:
             return True, reason
 
-    # Also check combined prev_text + text for split Chinese home addresses
+    # Also check combined previous context + text for split Chinese home addresses
     text = str(event.get("text", "") or event.get("final_text", "") or "")
-    if prev_text and text:
-        flagged, reason = is_sensitive(prev_text + text, custom_terms=custom_terms)
-        if flagged:
-            return True, reason
+    right_text = str(event.get("right_text", "") or "")
+    wrong_text = str(event.get("wrong_text", "") or "")
+    for prefix in (prev_text, prev_context, previous, joined_prev_words):
+        if not prefix:
+            continue
+        for suffix in (text, right_text, wrong_text):
+            if not suffix:
+                continue
+            flagged, reason = is_sensitive(prefix + suffix, custom_terms=custom_terms)
+            if flagged:
+                return True, reason
 
     return False, None
 

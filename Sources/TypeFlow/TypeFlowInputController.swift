@@ -59,8 +59,39 @@ public final class TypeFlowInputController: IMKInputController {
     private var learningGeneration: UUID?
     private var sessionHints = SessionPreferences()
     private var pendingSelectedRank: Int?
+    private let misselectionTracker = MisselectionTracker()
+    private var recentCommittedWords: [String] = []
     private func displayedRank(_ index: Int) -> Int {
         ShortLearning.rank(page: lastRimeSnapshot.pageNo, pageSize: lastRimeSnapshot.pageSize, displayIndex: index)
+    }
+
+    private var currentPrevContext: String {
+        let joined = recentCommittedWords.joined()
+        var scalars: [UnicodeScalar] = []
+        for scalar in joined.unicodeScalars.reversed() {
+            if (0x4E00...0x9FFF).contains(scalar.value) {
+                scalars.append(scalar)
+                if scalars.count == 12 { break }
+            } else {
+                break
+            }
+        }
+        guard !scalars.isEmpty else { return "" }
+        return String(String.UnicodeScalarView(scalars.reversed()))
+    }
+
+    private func appendRecentCommittedWord(_ word: String) {
+        let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.unicodeScalars.allSatisfy({ (0x4E00...0x9FFF).contains($0.value) }),
+              trimmed.count <= 6 else {
+            recentCommittedWords.removeAll()
+            return
+        }
+        recentCommittedWords.append(trimmed)
+        if recentCommittedWords.count > 3 {
+            recentCommittedWords.removeFirst(recentCommittedWords.count - 3)
+        }
     }
     private var numericPunctuation = NumericPunctuationState()
     private var retypeDrafts = RetypeDraftBuffer()
@@ -77,6 +108,11 @@ public final class TypeFlowInputController: IMKInputController {
     private var recentCommitPrevText: String = ""
     private var recentCommitTime: TimeInterval = 0
     private var recentCommitDeletedChars: Int = 0
+
+    // Post-commit zero-keystroke next-word predictions & CJK spacing boundary
+    private var activePredictions: [String] = []
+    private var predictionAnchor: String = ""
+    private var compositionPrecedingChar: Character?
 
     // Double-tap Right Shift detection
     private var rightShiftDownAlone = false
@@ -223,6 +259,8 @@ public final class TypeFlowInputController: IMKInputController {
         rightShiftDownAlone = false
         leftShiftDownAlone = false
         wasComposingInRime = false
+        compositionPrecedingChar = nil
+        clearPredictions()
         capitalizedWord.reset()
         resetTypingContext()
         Task { @MainActor in
@@ -234,6 +272,10 @@ public final class TypeFlowInputController: IMKInputController {
         numericPunctuation.observe(nil)
         lastCommittedWord = ""
         abandonedPreeditCode = ""
+        recentCommittedWords.removeAll()
+        misselectionTracker.reset()
+        ConsecutivePhraseTracker.shared.resetChain()
+        clearPredictions()
         clearRecentTrimCommit()
         resetRetypeDrafts()
     }
@@ -331,6 +373,23 @@ public final class TypeFlowInputController: IMKInputController {
         preview?.task.cancel()
         preview = nil
 
+        // 3.5. Zero-keystroke post-commit next-word predictions
+        if !wasComposingInRime && !activePredictions.isEmpty {
+            if event.keyCode == 53 && flags.isEmpty {
+                clearPredictions(hideHUD: true)
+                return true
+            }
+            if flags.isEmpty,
+               let chars = event.charactersIgnoringModifiers,
+               let digit = Int(chars),
+               digit >= 1 && digit <= activePredictions.count {
+                let chosen = activePredictions[digit - 1]
+                commitPredictedWord(chosen, client: client)
+                return true
+            }
+            clearPredictions(hideHUD: true)
+        }
+
         // 4. Local Rime fast path (<10ms offline typing + CN/EN mixed input)
         if config.enableLocalRime && RimeEngine.shared.isAvailable {
             Task { @MainActor in HostSyncClient.shared.markTypingActivity() }
@@ -345,6 +404,8 @@ public final class TypeFlowInputController: IMKInputController {
 
             // Track Backspace-trim right after committing a multi-char word (when not composing)
             if !wasComposingInRime && event.keyCode == 51 && flags.isEmpty {
+                misselectionTracker.recordBackspace()
+                ConsecutivePhraseTracker.shared.resetChain()
                 let now = ProcessInfo.processInfo.systemUptime
                 if recentCommitText.count >= 2 && (now - recentCommitTime) <= 3.5 {
                     recentCommitDeletedChars += 1
@@ -354,6 +415,19 @@ public final class TypeFlowInputController: IMKInputController {
                 }
             } else if !wasComposingInRime && recentCommitDeletedChars > 0 {
                 flushPendingTrimCommit(bundleID: bundleID)
+            }
+
+            // Reset adaptive context trackers on non-composing cursor navigation or punctuation keys
+            if !wasComposingInRime {
+                let isCursorNavKey = [36, 76, 48, 53, 115, 116, 119, 121, 123, 124, 125, 126].contains(event.keyCode)
+                let isPunctuationKey = event.characters.map { chars in
+                    !chars.isEmpty && chars.unicodeScalars.allSatisfy(CharacterSet.punctuationCharacters.contains)
+                } ?? false
+                if isCursorNavKey || isPunctuationKey {
+                    misselectionTracker.reset()
+                    ConsecutivePhraseTracker.shared.resetChain()
+                    recentCommittedWords.removeAll()
+                }
             }
 
             let previousSession = rimeSessionID
@@ -452,6 +526,9 @@ public final class TypeFlowInputController: IMKInputController {
 
                 // Preserve the app's shortcuts and Return when there is no active composition.
                 if flags.contains(.command) || (!wasComposingInRime && (hasShortcutModifier || returnKey || shiftSpace)) {
+                    misselectionTracker.reset()
+                    ConsecutivePhraseTracker.shared.resetChain()
+                    recentCommittedWords.removeAll()
                     numericPunctuation.observe(nil)
                     observePassthrough(event, client: client)
                     return false
@@ -474,6 +551,9 @@ public final class TypeFlowInputController: IMKInputController {
                         _ = applyRimeKeyResult(RimeKeyResult(handled: true, committedText: text, snapshot: .empty), client: client)
                     }
                     client.insertText(punctuation, replacementRange: NSRange(location: NSNotFound, length: 0))
+                    misselectionTracker.reset()
+                    ConsecutivePhraseTracker.shared.resetChain()
+                    recentCommittedWords.removeAll()
                     numericPunctuation.observe(nil)
                     shadowBuffer = ""
                     return true
@@ -521,8 +601,25 @@ public final class TypeFlowInputController: IMKInputController {
                         _ = applyRimeKeyResult(RimeKeyResult(handled: true, committedText: text, snapshot: .empty), client: client)
                     }
                     client.insertText(punctuation, replacementRange: NSRange(location: NSNotFound, length: 0))
+                    misselectionTracker.reset()
+                    ConsecutivePhraseTracker.shared.resetChain()
+                    recentCommittedWords.removeAll()
                     numericPunctuation.observe(nil)
                     updateShadowBuffer(with: event)
+                    return true
+                }
+
+                if !wasComposingInRime && isChinese && config.enableAutoPairPunctuation && flags.subtracting(.shift).isEmpty,
+                   let key = event.characters,
+                   let pair = OfflineTools.autoPairPunctuation(for: key) {
+                    client.insertText(pair, replacementRange: NSRange(location: NSNotFound, length: 0))
+                    sendLeftArrow()
+                    misselectionTracker.reset()
+                    ConsecutivePhraseTracker.shared.resetChain()
+                    recentCommittedWords.removeAll()
+                    clearPredictions(hideHUD: true)
+                    numericPunctuation.observe(nil)
+                    shadowBuffer = ""
                     return true
                 }
 
@@ -580,6 +677,10 @@ public final class TypeFlowInputController: IMKInputController {
                             client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
                             return true
                         }
+                        if origIdx == -2 {
+                            commitPersonalSuggestion(at: choice, client: client)
+                            return true
+                        }
                         pendingSelectedRank = displayedRank(choice)
                         let selRes = RimeEngine.shared.selectCandidate(index: origIdx, sessionID: rimeSessionID)
                         if applyRimeKeyResult(selRes, client: client) {
@@ -597,7 +698,13 @@ public final class TypeFlowInputController: IMKInputController {
                     return false
                 }
                 pendingSelectedRank = nil
+                if !wasComposingInRime {
+                    compositionPrecedingChar = precedingCharacter(in: client)
+                }
                 let result = RimeEngine.shared.processEvent(event, sessionID: rimeSessionID, unshiftSpace: shiftSpace)
+                if !result.snapshot.isComposing && result.committedText == nil {
+                    compositionPrecedingChar = nil
+                }
                 if !result.snapshot.isComposing, let draft = deletingCompositionDraft {
                     if result.committedText == nil {
                         retypeDrafts.append(draft, at: ProcessInfo.processInfo.systemUptime)
@@ -628,17 +735,23 @@ public final class TypeFlowInputController: IMKInputController {
     }
 
     private func commitRawComposition(_ text: String?, client: IMKTextInput & NSObjectProtocol) {
+        let isChinese = rimeSessionID != 0 && !RimeEngine.shared.isAsciiMode(sessionID: rimeSessionID)
+        let preceding = compositionPrecedingChar
         RimeEngine.shared.clearComposition(sessionID: rimeSessionID)
         resetTypingContext()
         clearCompositionUI(client: client, clearMarkedText: text == nil)
         if let text {
-            client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+            let outputText = (isChinese && ConfigStore.shared.config.addCJKSpacing)
+                ? OfflineTools.applyCJKSpacing(text, precedingCharacter: preceding)
+                : text
+            client.insertText(outputText, replacementRange: NSRange(location: NSNotFound, length: 0))
         }
         shadowBuffer = text ?? ""
     }
 
-    private func clearCompositionUI(client: IMKTextInput & NSObjectProtocol, clearMarkedText: Bool) {
+    private func clearCompositionUI(client: IMKTextInput & NSObjectProtocol, clearMarkedText: Bool, hideHUD: Bool = true) {
         wasComposingInRime = false
+        compositionPrecedingChar = nil
         activePreeditCode = ""
         activeOriginalTop1 = ""
         currentRerankedIndexMap = []
@@ -652,7 +765,16 @@ public final class TypeFlowInputController: IMKInputController {
                 replacementRange: NSRange(location: NSNotFound, length: 0)
             )
         }
-        Task { @MainActor in FloatingCandidatePanel.shared.hide() }
+        if hideHUD {
+            Task { @MainActor in FloatingCandidatePanel.shared.hide() }
+        }
+    }
+
+    private func precedingCharacter(in client: IMKTextInput & NSObjectProtocol) -> Character? {
+        let selection = client.selectedRange()
+        guard selection.location != NSNotFound, selection.location > 0 else { return nil }
+        let range = NSRange(location: selection.location - 1, length: 1)
+        return client.attributedSubstring(from: range)?.string.last
     }
 
     private func caretStillFollowsDigit(_ client: IMKTextInput & NSObjectProtocol) -> Bool {
@@ -729,11 +851,7 @@ public final class TypeFlowInputController: IMKInputController {
     }
 
     private func refreshFilteredCandidates(client: IMKTextInput & NSObjectProtocol) {
-        let reranked = LocalCandidateReranker.shared.rerank(
-            candidates: lastRimeSnapshot.candidates, code: activePreeditCode, prevText: lastCommittedWord
-        )
-        currentDisplayedCandidates = reranked.items
-        currentRerankedIndexMap = reranked.indexMap
+        _ = rankCurrentPage(bundleID: client.bundleIdentifier())
         if lastRimeSnapshot.pageNo == 0 {
             let injected = EmojiSuggester.inject(
                 into: currentDisplayedCandidates,
@@ -867,6 +985,7 @@ public final class TypeFlowInputController: IMKInputController {
     }
 
     private func applyRimeKeyResult(_ result: RimeKeyResult, client: IMKTextInput & NSObjectProtocol) -> Bool {
+        var justCommitted: String? = nil
         if let committed = result.committedText, !committed.isEmpty {
             let visible = removingBlockedCandidate(from: committed)
             if visible != committed {
@@ -879,7 +998,14 @@ public final class TypeFlowInputController: IMKInputController {
                 }
                 return true
             }
-            client.insertText(committed, replacementRange: NSRange(location: NSNotFound, length: 0))
+            let settings = ConfigStore.shared.config
+            let preceding = compositionPrecedingChar
+            let outputText = (!result.snapshot.isAsciiMode && settings.addCJKSpacing)
+                ? OfflineTools.applyCJKSpacing(committed, precedingCharacter: preceding)
+                : committed
+            client.insertText(outputText, replacementRange: NSRange(location: NSNotFound, length: 0))
+            compositionPrecedingChar = result.snapshot.isComposing ? committed.last : nil
+            justCommitted = committed
             if client.bundleIdentifier() != Bundle.main.bundleIdentifier {
                 Task { @MainActor in CompatibilityDiagnostics.shared.observe(commit: true) }
             }
@@ -892,19 +1018,34 @@ public final class TypeFlowInputController: IMKInputController {
             let top1Used = activeOriginalTop1
             let rankUsed = pendingSelectedRank ?? displayedRank(currentDisplayedCandidates.firstIndex { $0.text == committed } ?? 0)
             let prevUsed = lastCommittedWord
+            let prevCtxUsed = currentPrevContext
             let now = ProcessInfo.processInfo.systemUptime
             let abandoned = (now - abandonedPreeditTime <= 4.0) ? abandonedPreeditCode : ""
+            let isPurePunctuation = !committed.isEmpty && committed.unicodeScalars.allSatisfy(CharacterSet.punctuationCharacters.contains)
 
-            let settings = ConfigStore.shared.config
-            if !(settings.enableLocalLearning || settings.enableLearningUpload) || !settings.permitsLearning(
-                [committed, codeUsed, top1Used], context: prevUsed, bundleID: bundleID
+            if isPurePunctuation || !(settings.enableLocalLearning || settings.enableLearningUpload) || !settings.permitsLearning(
+                [committed, codeUsed, top1Used], context: prevCtxUsed.isEmpty ? prevUsed : prevCtxUsed, bundleID: bundleID
             ) {
                 lastCommittedWord = ""
                 abandonedPreeditCode = ""
+                recentCommittedWords.removeAll()
+                misselectionTracker.reset()
+                ConsecutivePhraseTracker.shared.resetChain()
                 clearRecentTrimCommit()
                 resetRetypeDrafts()
             } else {
                 flushPendingTrimCommit(bundleID: bundleID)
+                let correction = !codeUsed.isEmpty
+                    ? misselectionTracker.consumeCorrectionIfMatched(code: codeUsed, rightText: committed)
+                    : nil
+                if let correction {
+                    let wrongWasLearned = LocalCandidateReranker.shared.isPinned(code: correction.code, text: correction.wrongText)
+                        || LocalCandidateReranker.shared.suggestedPersonalTerms(
+                            forCode: correction.code, prevText: correction.prevText, limit: 5
+                        ).contains(correction.wrongText)
+                    TypingMetricsStore.shared.recordQuickDeleteRetype(wasLearned: wrongWasLearned)
+                    TypingMetricsStore.shared.recordLearnedCorrectionOrBlock()
+                }
                 let multiRetype = trackDraftCommit(
                     text: committed, code: activePreeditCode, prev: prevUsed, now: now, client: client
                 )
@@ -913,7 +1054,31 @@ public final class TypeFlowInputController: IMKInputController {
                     sessionHints.record(category: MacAppCategory.classify(bundleID), code: codeUsed,
                                         word: committed, previous: prevUsed)
                 }
+                if !codeUsed.isEmpty {
+                    let wasLearned = LocalCandidateReranker.shared.isPinned(code: codeUsed, text: committed)
+                        || LocalCandidateReranker.shared.suggestedPersonalTerms(
+                            forCode: codeUsed, prevText: prevUsed, limit: 5
+                        ).contains(committed)
+                    let isInitials = TypingMetricsStore.classifyMode(code: codeUsed, text: committed) == .initials
+                    let savedKeys = isInitials ? max(0, committed.count * 2 - codeUsed.count) : 0
+                    TypingMetricsStore.shared.recordCommit(
+                        code: codeUsed,
+                        text: committed,
+                        rank: rankUsed,
+                        wasRecalled: false,
+                        wasLearned: wasLearned,
+                        savedKeystrokes: savedKeys
+                    )
+                    misselectionTracker.recordCommit(code: codeUsed, text: committed, rank: rankUsed, prevText: prevUsed)
+                    if settings.enableLocalLearning {
+                        let promoted = ConsecutivePhraseTracker.shared.recordCommit(code: codeUsed, text: committed)
+                        for item in promoted {
+                            LocalCandidateReranker.shared.registerSpeculativePhrase(code: item.code, text: item.phrase)
+                        }
+                    }
+                }
                 lastCommittedWord = ShortLearning.word(committed, limit: 6) ? committed : ""
+                appendRecentCommittedWord(committed)
                 if committed.count >= 2 && committed.count <= 4 && !codeUsed.isEmpty {
                     recentCommitText = committed
                     recentCommitCode = codeUsed
@@ -925,6 +1090,17 @@ public final class TypeFlowInputController: IMKInputController {
                 }
                 Task { @MainActor in
                     guard settings.learningGeneration == ConfigStore.shared.config.learningGeneration else { return }
+                    if let correction {
+                        HostSyncClient.shared.recordMisselect(
+                            code: correction.code,
+                            wrongText: correction.wrongText,
+                            rightText: correction.rightText,
+                            wrongRank: correction.wrongRank,
+                            rightRank: rankUsed,
+                            prevText: correction.prevText,
+                            bundleID: bundleID ?? ""
+                        )
+                    }
                     if !multiRetype && !codeUsed.isEmpty {
                         HostSyncClient.shared.recordCommit(
                             code: codeUsed,
@@ -932,6 +1108,7 @@ public final class TypeFlowInputController: IMKInputController {
                             rank: rankUsed,
                             top1: top1Used,
                             prevText: prevUsed,
+                            prevContext: prevCtxUsed,
                             bundleID: bundleID
                         )
                     }
@@ -960,6 +1137,7 @@ public final class TypeFlowInputController: IMKInputController {
             InputModeStatusBar.shared.update(isAsciiMode: asciiNow)
         }
         if snap.isComposing {
+            clearPredictions()
             numericPunctuation.observe(nil)
             let preeditOrPageChanged = (snap.preedit != activePreeditCode) || (snap.pageNo != lastRimeSnapshot.pageNo) || !wasComposingInRime
             wasComposingInRime = true
@@ -970,17 +1148,8 @@ public final class TypeFlowInputController: IMKInputController {
             let settings = ConfigStore.shared.config
             let bundleID = client.bundleIdentifier()
             let category = MacAppCategory.classify(bundleID)
-            let useHints = settings.enableLocalLearning && learningGeneration == settings.learningGeneration &&
-                settings.permitsLearning([snap.preedit], context: lastCommittedWord, bundleID: bundleID)
+            let useHints = rankCurrentPage(bundleID: bundleID)
             let hints = sessionHints
-            let reranked = LocalCandidateReranker.shared.rerank(
-                candidates: snap.candidates,
-                code: snap.preedit,
-                prevText: lastCommittedWord,
-                sceneBoost: useHints ? { hints.boost(category: category, code: snap.preedit, word: $0) } : nil
-            )
-            currentDisplayedCandidates = reranked.items
-            currentRerankedIndexMap = reranked.indexMap
             if snap.pageNo == 0, let value = OfflineTools.calendar(snap.preedit.replacingOccurrences(of: " ", with: "")),
                !LocalCandidateReranker.shared.isBlocked(code: snap.preedit, text: value) {
                 currentDisplayedCandidates.insert(RimeCandidateItem(id: -1, text: value, comment: ""), at: 0)
@@ -1039,11 +1208,303 @@ public final class TypeFlowInputController: IMKInputController {
             return true
         }
 
+        let willShowPredictions = justCommitted.map {
+            !snap.isAsciiMode && ConfigStore.shared.config.enableNextWordPrediction && ShortLearning.word($0, limit: 6)
+        } ?? false
         if wasComposingInRime {
-            clearCompositionUI(client: client, clearMarkedText: result.committedText == nil)
+            clearCompositionUI(client: client, clearMarkedText: result.committedText == nil, hideHUD: !willShowPredictions)
+        }
+        if let committed = justCommitted, willShowPredictions {
+            showNextWordPredictions(after: committed, client: client)
         }
 
         return result.handled
+    }
+
+    private func rankCurrentPage(bundleID: String?) -> Bool {
+        let settings = ConfigStore.shared.config
+        let previous = lastCommittedWord
+        let prevCtx = currentPrevContext
+        let snap = lastRimeSnapshot
+        let useHints = settings.enableLocalLearning && learningGeneration == settings.learningGeneration &&
+            settings.permitsLearning([snap.preedit], context: prevCtx.isEmpty ? previous : prevCtx, bundleID: bundleID)
+        let hints = sessionHints
+        let category = MacAppCategory.classify(bundleID)
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        let ranked = LocalCandidateReranker.shared.rerank(
+            candidates: snap.candidates, code: snap.preedit, prevText: previous,
+            personalized: useHints, recallLimit: snap.pageNo == 0 ? 2 : 0,
+            permitsTerm: { settings.permitsLearning([$0], context: prevCtx.isEmpty ? previous : prevCtx, bundleID: bundleID) },
+            sceneBoost: useHints ? { hints.boost(category: category, code: snap.preedit, word: $0) } : nil,
+            prevContext: prevCtx,
+            appCategory: category
+        )
+        currentDisplayedCandidates = ranked.items
+        currentRerankedIndexMap = ranked.indexMap
+
+        if MixedInputHelper.hasDeliberateMixedCase(snap.preedit) {
+            let segments = MixedInputHelper.splitMixedSegments(snap.preedit)
+            let literal = segments.map(\.text).joined()
+            if !literal.isEmpty && !currentDisplayedCandidates.contains(where: { $0.text == literal }) {
+                currentDisplayedCandidates.insert(RimeCandidateItem(id: -1, text: literal, comment: ""), at: 0)
+                currentRerankedIndexMap.insert(-1, at: 0)
+            }
+        }
+
+        let latencyMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+        if useHints && !snap.preedit.isEmpty
+            && !LocalPrivacyRedactor.shouldDropEvent(fields: [snap.preedit], contextHint: previous, bundleID: bundleID) {
+            TypingMetricsStore.shared.recordCandidateGeneration(
+                code: snap.preedit,
+                prevText: previous,
+                top1: currentDisplayedCandidates.first?.text ?? "",
+                latencyMs: latencyMs,
+                hadInitialsRecall: currentRerankedIndexMap.contains(-2)
+            )
+        }
+        return useHints
+    }
+
+    private func commitPersonalSuggestion(at choice: Int, client: IMKTextInput & NSObjectProtocol) {
+        guard currentDisplayedCandidates.indices.contains(choice) else { return }
+        let committed = currentDisplayedCandidates[choice].text
+        let codeUsed = activePreeditCode.replacingOccurrences(of: " ", with: "")
+        let top1Used = activeOriginalTop1
+        let rankUsed = displayedRank(choice)
+        let prevUsed = lastCommittedWord
+        let prevCtxUsed = currentPrevContext
+        let bundleID = client.bundleIdentifier()
+        let settings = ConfigStore.shared.config
+        let preceding = compositionPrecedingChar
+        let isAscii = RimeEngine.shared.isAsciiMode(sessionID: rimeSessionID)
+        let willShowPredictions = !isAscii && settings.enableNextWordPrediction && ShortLearning.word(committed, limit: 6)
+
+        RimeEngine.shared.clearComposition(sessionID: rimeSessionID)
+        clearCompositionUI(client: client, clearMarkedText: false, hideHUD: !willShowPredictions)
+        let outputText = (!isAscii && settings.addCJKSpacing)
+            ? OfflineTools.applyCJKSpacing(committed, precedingCharacter: preceding)
+            : committed
+        client.insertText(outputText, replacementRange: NSRange(location: NSNotFound, length: 0))
+        if client.bundleIdentifier() != Bundle.main.bundleIdentifier {
+            Task { @MainActor in CompatibilityDiagnostics.shared.observe(commit: true) }
+        }
+        numericPunctuation.observe(committed)
+        shadowBuffer = ""
+
+        if !(settings.enableLocalLearning || settings.enableLearningUpload) || !settings.permitsLearning(
+            [committed, codeUsed, top1Used], context: prevCtxUsed.isEmpty ? prevUsed : prevCtxUsed, bundleID: bundleID
+        ) {
+            lastCommittedWord = ""
+            abandonedPreeditCode = ""
+            recentCommittedWords.removeAll()
+            misselectionTracker.reset()
+            ConsecutivePhraseTracker.shared.resetChain()
+            clearRecentTrimCommit()
+            resetRetypeDrafts()
+        } else {
+            flushPendingTrimCommit(bundleID: bundleID)
+            let correction = !codeUsed.isEmpty
+                ? misselectionTracker.consumeCorrectionIfMatched(code: codeUsed, rightText: committed)
+                : nil
+            if let correction {
+                let wrongWasLearned = LocalCandidateReranker.shared.isPinned(code: correction.code, text: correction.wrongText)
+                    || LocalCandidateReranker.shared.suggestedPersonalTerms(
+                        forCode: correction.code, prevText: correction.prevText, limit: 5
+                    ).contains(correction.wrongText)
+                TypingMetricsStore.shared.recordQuickDeleteRetype(wasLearned: wrongWasLearned)
+                TypingMetricsStore.shared.recordLearnedCorrectionOrBlock()
+            }
+            if settings.enableLocalLearning && !LocalCandidateReranker.shared.isBlocked(code: codeUsed, text: committed) {
+                sessionHints.record(category: MacAppCategory.classify(bundleID), code: codeUsed,
+                                    word: committed, previous: prevUsed)
+            }
+            if !codeUsed.isEmpty {
+                let isInitials = TypingMetricsStore.classifyMode(code: codeUsed, text: committed) == .initials
+                let savedKeys = isInitials ? max(0, committed.count * 2 - codeUsed.count) : 0
+                TypingMetricsStore.shared.recordCommit(
+                    code: codeUsed,
+                    text: committed,
+                    rank: rankUsed,
+                    wasRecalled: true,
+                    wasLearned: true,
+                    savedKeystrokes: savedKeys
+                )
+                misselectionTracker.recordCommit(code: codeUsed, text: committed, rank: rankUsed, prevText: prevUsed)
+                if settings.enableLocalLearning {
+                    let promoted = ConsecutivePhraseTracker.shared.recordCommit(code: codeUsed, text: committed)
+                    for item in promoted {
+                        LocalCandidateReranker.shared.registerSpeculativePhrase(code: item.code, text: item.phrase)
+                    }
+                }
+            }
+            lastCommittedWord = ShortLearning.word(committed, limit: 6) ? committed : ""
+            appendRecentCommittedWord(committed)
+            let now = ProcessInfo.processInfo.systemUptime
+            if committed.count >= 2 && committed.count <= 4 && !codeUsed.isEmpty {
+                recentCommitText = committed
+                recentCommitCode = codeUsed
+                recentCommitPrevText = prevUsed
+                recentCommitTime = now
+                recentCommitDeletedChars = 0
+            } else {
+                clearRecentTrimCommit()
+            }
+            Task { @MainActor in
+                guard settings.learningGeneration == ConfigStore.shared.config.learningGeneration else { return }
+                if let correction {
+                    HostSyncClient.shared.recordMisselect(
+                        code: correction.code,
+                        wrongText: correction.wrongText,
+                        rightText: correction.rightText,
+                        wrongRank: correction.wrongRank,
+                        rightRank: rankUsed,
+                        prevText: correction.prevText,
+                        bundleID: bundleID ?? ""
+                    )
+                }
+                if !codeUsed.isEmpty {
+                    HostSyncClient.shared.recordCommit(
+                        code: codeUsed,
+                        text: committed,
+                        rank: rankUsed,
+                        top1: top1Used,
+                        prevText: prevUsed,
+                        prevContext: prevCtxUsed,
+                        bundleID: bundleID
+                    )
+                }
+            }
+            abandonedPreeditCode = ""
+        }
+
+        if willShowPredictions {
+            showNextWordPredictions(after: committed, client: client)
+        }
+    }
+
+    private func clearPredictions(hideHUD: Bool = false) {
+        activePredictions = []
+        predictionAnchor = ""
+        if hideHUD {
+            Task { @MainActor in FloatingCandidatePanel.shared.hide() }
+        }
+    }
+
+    private func showNextWordPredictions(after anchor: String, client: IMKTextInput & NSObjectProtocol) {
+        let settings = ConfigStore.shared.config
+        guard settings.enableNextWordPrediction, ShortLearning.word(anchor, limit: 6) else {
+            clearPredictions(hideHUD: true)
+            return
+        }
+        let bundleID = client.bundleIdentifier()
+        let category = MacAppCategory.classify(bundleID)
+        let predContext = currentPrevContext.isEmpty ? anchor : currentPrevContext
+        let useHints = settings.enableLocalLearning && learningGeneration == settings.learningGeneration
+            && settings.permitsLearning([anchor], context: predContext, bundleID: bundleID)
+        let preds = NextWordPredictor.predict(
+            after: predContext,
+            reranker: LocalCandidateReranker.shared,
+            personalized: useHints,
+            sessionHints: useHints ? sessionHints : nil,
+            category: category,
+            limit: 5
+        ).filter { settings.permitsLearning([$0], context: predContext, bundleID: bundleID) }
+
+        guard !preds.isEmpty else {
+            clearPredictions(hideHUD: true)
+            return
+        }
+        activePredictions = preds
+        predictionAnchor = anchor
+        let rect = caretRect(for: client)
+        let expectedAnchor = anchor
+        let expectedPreds = preds
+        Task { @MainActor [weak self, weak client] in
+            let hud = FloatingCandidatePanel.shared
+            hud.model.hasContextForControl = !expectedAnchor.isEmpty
+            hud.model.isCandidatePinned = { _ in false }
+            hud.model.onControlCandidate = { [weak self, weak client] idx, action in
+                guard let self, let client,
+                      self.predictionAnchor == expectedAnchor,
+                      self.activePredictions == expectedPreds,
+                      expectedPreds.indices.contains(idx) else { return }
+                self.handleCandidateControl(
+                    action: action,
+                    code: "",
+                    text: expectedPreds[idx],
+                    isPrediction: true,
+                    client: client
+                )
+            }
+            hud.model.onSelectCandidate = { [weak self, weak client] idx in
+                guard let self, let client,
+                      self.predictionAnchor == expectedAnchor,
+                      self.activePredictions == expectedPreds,
+                      expectedPreds.indices.contains(idx) else { return }
+                self.commitPredictedWord(expectedPreds[idx], client: client)
+            }
+            hud.show(
+                state: .predictions(anchor: expectedAnchor, candidates: expectedPreds),
+                near: rect,
+                autoHideAfter: 4.0
+            ) { [weak self] in
+                guard let self, self.predictionAnchor == expectedAnchor else { return }
+                self.activePredictions = []
+                self.predictionAnchor = ""
+            }
+        }
+    }
+
+    private func commitPredictedWord(_ word: String, client: IMKTextInput & NSObjectProtocol) {
+        let prev = predictionAnchor.isEmpty ? lastCommittedWord : predictionAnchor
+        let prevCtx = currentPrevContext
+        let settings = ConfigStore.shared.config
+        let bundleID = client.bundleIdentifier()
+        let willChain = settings.enableNextWordPrediction && ShortLearning.word(word, limit: 6)
+        clearPredictions(hideHUD: !willChain)
+
+        let preceding = precedingCharacter(in: client)
+        let outputText = settings.addCJKSpacing
+            ? OfflineTools.applyCJKSpacing(word, precedingCharacter: preceding)
+            : word
+        client.insertText(outputText, replacementRange: NSRange(location: NSNotFound, length: 0))
+        numericPunctuation.observe(word)
+        shadowBuffer = ""
+        clearRecentTrimCommit()
+        resetRetypeDrafts()
+
+        if (settings.enableLocalLearning || settings.enableLearningUpload)
+            && settings.permitsLearning([word], context: prevCtx.isEmpty ? prev : prevCtx, bundleID: bundleID) {
+            if settings.enableLocalLearning && !prev.isEmpty {
+                LocalCandidateReranker.shared.recordLocalCommit(
+                    code: "",
+                    text: word,
+                    rank: 1,
+                    prevText: prev,
+                    prevContext: prevCtx,
+                    category: MacAppCategory.classify(bundleID)
+                )
+            }
+            TypingMetricsStore.shared.recordCommit(
+                code: "",
+                text: word,
+                rank: 1,
+                wasRecalled: true,
+                wasLearned: false,
+                savedKeystrokes: word.count * 2
+            )
+            lastCommittedWord = ShortLearning.word(word, limit: 6) ? word : ""
+            appendRecentCommittedWord(word)
+        } else {
+            lastCommittedWord = ""
+            recentCommittedWords.removeAll()
+            misselectionTracker.reset()
+            ConsecutivePhraseTracker.shared.resetChain()
+        }
+
+        if willChain {
+            showNextWordPredictions(after: word, client: client)
+        }
     }
 
     private func removingBlockedCandidate(from text: String) -> String {
@@ -1097,6 +1558,84 @@ public final class TypeFlowInputController: IMKInputController {
         }
     }
 
+    private func handleCandidateControl(
+        action: CandidateControlAction,
+        code: String,
+        text: String,
+        isPrediction: Bool,
+        client: IMKTextInput & NSObjectProtocol
+    ) {
+        let bundleID = client.bundleIdentifier() ?? ""
+        let prev = isPrediction
+            ? predictionAnchor
+            : (lastCommittedWord.isEmpty ? currentPrevContext : lastCommittedWord)
+        guard !text.isEmpty,
+              !LocalPrivacyRedactor.shouldDropEvent(
+                  fields: [code, text, prev], contextHint: prev, bundleID: bundleID.isEmpty ? nil : bundleID
+              ) else { return }
+
+        let reranker = LocalCandidateReranker.shared
+        let op: String
+        var sendCode = code
+        var sendPrev = ""
+
+        switch action {
+        case .pin:
+            guard !code.isEmpty else { return }
+            reranker.pinLocal(code: code, text: text)
+            op = "pin"
+        case .unpin:
+            guard !code.isEmpty else { return }
+            reranker.unpinLocal(code: code)
+            op = "unpin"
+        case .demote:
+            guard !code.isEmpty else { return }
+            reranker.demoteLocal(code: code, text: text)
+            TypingMetricsStore.shared.recordLearnedCorrectionOrBlock()
+            op = "demote"
+        case .resetDefault:
+            reranker.resetLocal(code: code, text: text)
+            TypingMetricsStore.shared.recordLearnedCorrectionOrBlock()
+            op = "reset"
+        case .blockContext:
+            guard !prev.isEmpty else { return }
+            reranker.blockLocalContext(prevText: prev, text: text)
+            TypingMetricsStore.shared.recordLearnedCorrectionOrBlock()
+            op = "block_context"
+            sendCode = ""
+            sendPrev = prev
+        case .blockCode:
+            guard !code.isEmpty else { return }
+            reranker.resetLocal(code: code, text: text)
+            reranker.demoteLocal(code: code, text: text)
+            TypingMetricsStore.shared.recordLearnedCorrectionOrBlock()
+            op = "block"
+        case .blockWord:
+            reranker.blockLocalTerm(text)
+            TypingMetricsStore.shared.recordLearnedCorrectionOrBlock()
+            op = "block"
+            sendCode = ""
+        }
+
+        if isPrediction {
+            showNextWordPredictions(after: predictionAnchor, client: client)
+        } else {
+            refreshFilteredCandidates(client: client)
+        }
+
+        let settings = ConfigStore.shared.config
+        Task { @MainActor in
+            guard settings.learningGeneration == ConfigStore.shared.config.learningGeneration else { return }
+            HostSyncClient.shared.sendControl(
+                op: op,
+                code: sendCode,
+                text: text,
+                prevText: sendPrev,
+                bundleID: bundleID
+            )
+        }
+    }
+
     private func refreshComposingHUD(client: IMKTextInput & NSObjectProtocol) {
         let snap = lastRimeSnapshot
         let displayPreedit = snap.preedit.isEmpty ? snap.commitTextPreview : snap.preedit
@@ -1104,10 +1643,29 @@ public final class TypeFlowInputController: IMKInputController {
         let displayItems = currentDisplayedCandidates
         let idxMap = currentRerankedIndexMap
         let highlighted = min(max(0, currentHighlightedDisplayIndex), max(0, displayItems.count - 1))
+        let hasContext = !lastCommittedWord.isEmpty || !currentPrevContext.isEmpty
         Task { @MainActor [weak self, weak client] in
             let hud = FloatingCandidatePanel.shared
             if client?.bundleIdentifier() != Bundle.main.bundleIdentifier {
                 CompatibilityDiagnostics.shared.observe(panel: true, caret: rect != .zero)
+            }
+            hud.model.hasContextForControl = hasContext
+            hud.model.isCandidatePinned = { displayIdx in
+                guard displayItems.indices.contains(displayIdx) else { return false }
+                return LocalCandidateReranker.shared.isPinned(code: snap.preedit, text: displayItems[displayIdx].text)
+            }
+            hud.model.onControlCandidate = { displayIdx, action in
+                guard let self, let client, self.rimeSessionID != 0, self.wasComposingInRime,
+                      self.lastRimeSnapshot == snap, self.currentRerankedIndexMap == idxMap,
+                      displayItems.indices.contains(displayIdx)
+                else { return }
+                self.handleCandidateControl(
+                    action: action,
+                    code: snap.preedit,
+                    text: displayItems[displayIdx].text,
+                    isPrediction: false,
+                    client: client
+                )
             }
             hud.model.onSelectCandidate = { displayIdx in
                 guard let self, let client, self.rimeSessionID != 0, self.wasComposingInRime,
@@ -1125,6 +1683,10 @@ public final class TypeFlowInputController: IMKInputController {
                     self.clearCompositionUI(client: client, clearMarkedText: false)
                     self.shadowBuffer = ""
                     client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+                    return
+                }
+                if origIdx == -2, displayItems.indices.contains(displayIdx) {
+                    self.commitPersonalSuggestion(at: displayIdx, client: client)
                     return
                 }
                 self.updateRimePrivacy(client)
@@ -1735,6 +2297,14 @@ public final class TypeFlowInputController: IMKInputController {
             down?.post(tap: .cghidEventTap)
             up?.post(tap: .cghidEventTap)
         }
+    }
+
+    private func sendLeftArrow() {
+        guard let source = CGEventSource(stateID: .hidSystemState) else { return }
+        let down = CGEvent(keyboardEventSource: source, virtualKey: 123, keyDown: true)
+        let up = CGEvent(keyboardEventSource: source, virtualKey: 123, keyDown: false)
+        down?.post(tap: .cghidEventTap)
+        up?.post(tap: .cghidEventTap)
     }
 
     private func caretRect(for client: IMKTextInput & NSObjectProtocol) -> NSRect {

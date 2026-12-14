@@ -1,16 +1,19 @@
 namespace TypeFlow.Core;
 
-internal sealed record LocalPreference(string Code, string Word, int Rank, string Previous = "");
+internal sealed record LocalPreference(string Code, string Word, int Rank, string Previous = "",
+    string Top1 = "", string PrevContext = "", string Category = "");
 internal sealed record LearningSignal(object Event, LocalPreference Preference);
-internal sealed record ConfirmedWord(string Code, string Word, int Rank, string Previous, string? Edge, string Original)
+internal sealed record ConfirmedWord(string Code, string Word, int Rank, string Previous, string? Edge, string Original,
+    string Top1 = "", string PrevContext = "", string Category = "")
 {
     internal LearningSignal? Signal()
     {
         var code = LearningPolicy.Compact(Code);
         if (!LearningPolicy.ValidCode(code) || !LearningPolicy.ShortWord(Word)) return null;
         if (Edge == null)
-            return new(new { type = "commit", code, text = Word, rank = Rank, prev_text = Previous },
-                new(code, Word, Rank, Previous));
+            return new(new { type = "commit", code, text = Word, rank = Rank, prev_text = Previous,
+                top1 = Top1, prev_context = PrevContext },
+                new(code, Word, Rank, Previous, Top1, PrevContext, Category));
         if (!LearningPolicy.ShortWord(Original) || Original.Length <= Word.Length ||
             !(Edge == "last" ? Original.EndsWith(Word, StringComparison.Ordinal) : Original.StartsWith(Word, StringComparison.Ordinal)))
             return null;

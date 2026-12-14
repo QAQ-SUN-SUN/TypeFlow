@@ -47,6 +47,53 @@ internal static class OfflineTools
     internal static bool UseAscii(char key, bool programmer, bool afterDigit) =>
         programmer || afterDigit && key is '.' or ':' or ',';
 
+    internal static (string Pair, int CaretBack)? TryAutoPair(char key) => key switch
+    {
+        '(' => ("（）", 1),
+        '[' => ("【】", 1),
+        '"' => ("“”", 1),
+        '\'' => ("‘’", 1),
+        '<' => ("《》", 1),
+        _ => null
+    };
+
+    internal static string ApplyCjkSpacing(string text, char precedingChar = '\0')
+    {
+        if (string.IsNullOrEmpty(text)) return text;
+        if (text.Contains("://", StringComparison.Ordinal) ||
+            text.Contains('@') ||
+            text.Contains('/') ||
+            text.Contains('\\'))
+            return text;
+
+        static bool IsCjk(char c) => c is >= '\u4E00' and <= '\u9FFF';
+        static bool IsAsciiAlnum(char c) =>
+            (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        static bool NeedsSpace(char left, char right) =>
+            (IsCjk(left) && IsAsciiAlnum(right)) || (IsAsciiAlnum(left) && IsCjk(right));
+
+        bool needLeading = precedingChar != '\0' && NeedsSpace(precedingChar, text[0]);
+        bool needInternal = false;
+        for (int i = 1; i < text.Length; i++)
+        {
+            if (NeedsSpace(text[i - 1], text[i]))
+            {
+                needInternal = true;
+                break;
+            }
+        }
+        if (!needLeading && !needInternal) return text;
+
+        var sb = new System.Text.StringBuilder(text.Length + 4);
+        if (needLeading) sb.Append(' ');
+        for (int i = 0; i < text.Length; i++)
+        {
+            if (i > 0 && NeedsSpace(text[i - 1], text[i])) sb.Append(' ');
+            sb.Append(text[i]);
+        }
+        return sb.ToString();
+    }
+
     internal static (string Text, string Code) Trim(string text, string preedit, bool tail)
     {
         var offsets = StringInfo.ParseCombiningCharacters(text);

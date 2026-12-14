@@ -81,6 +81,28 @@ def segment_pinyin_syllables(compact: str) -> Optional[List[str]]:
     return dp[n]
 
 
+def learned_pinyin(term: str, code: str) -> str:
+    """Only infer readings from one complete Mandarin syllable per Han character."""
+    if not re.fullmatch(r"[一-鿿]{1,16}", term) or not re.fullmatch(r"[a-z]+", code):
+        return ""
+    parts = segment_pinyin_syllables(code)
+    if not parts or len(parts) > len(term):
+        return ""
+    if len(parts) == len(term):
+        return " ".join(parts)
+    # xian → xi an. Never pad a short reading with single vowels (ni hao → ni ha o).
+    paths = {0: []}
+    for _ in term:
+        following = {}
+        for start, prefix in paths.items():
+            for end in range(start + 2, min(start + 6, len(code)) + 1):
+                syllable = code[start:end]
+                if syllable in _MANDARIN_SYLLABLES:
+                    following[end] = prefix + [syllable]
+        paths = following
+    return " ".join(paths.get(len(code), []))
+
+
 def format_rime_pinyin(raw_pinyin: str, term: str = "") -> str:
     """Normalize pinyin to Rime dictionary code format (space-separated syllables for CJK)."""
     cleaned = _NON_PINYIN_TOKEN_RE.sub(" ", (raw_pinyin or "").lower()).strip()
@@ -197,6 +219,9 @@ class LexiconSyncStore:
 
         existing = self._find_by_term_locked(term_clean)
         if existing is not None:
+            if (source_clean in ("commit_learned", "trim_learned") and not existing.get("deleted")
+                    and existing.get("source") not in ("commit_learned", "trim_learned")):
+                return None  # Automatic learning must not replace a manual or pinned reading.
             existing_ts = int(existing.get("updated_at", 0))
             if int(existing.get("learning_blocked_until", 0)) > time.time():
                 # A local pin or asynchronous pinyin completion may arrive while
@@ -363,6 +388,35 @@ class LexiconSyncStore:
             entry.update(version=self._version, updated_at=int(time.time()))
             self._save_locked()
 
+    def reset_learning_term(self, term: str, code: str = "", device_id: str = "learning-reset") -> bool:
+        """Remove an auto-learned or pinned lexicon entry without adding a block guard."""
+        term_clean = _sanitize_rime_cell(term or "")
+        if not term_clean:
+            return False
+        comp = compact_pinyin(code) if code else ""
+        with self._lock:
+            entry = self._find_by_term_locked(term_clean)
+            if entry is None or entry.get("deleted"):
+                return False
+            if comp and entry.get("compact_pinyin") != comp:
+                return False
+            if entry.get("source") not in ("commit_learned", "trim_learned", "ai_learned", "pinned"):
+                return False
+            entry.pop("learning_blocked_until", None)
+            entry.pop("learning_restore_pin", None)
+            self._version += 1
+            entry.update(
+                deleted=True,
+                weight=0,
+                note="",
+                source="client_sync",
+                device_id=str(device_id or "learning-reset").strip() or "learning-reset",
+                version=self._version,
+                updated_at=int(time.time()),
+            )
+            self._save_locked()
+            return True
+
     def list_entries(self, include_deleted: bool = False) -> Dict[str, Any]:
         with self._lock:
             items = [
@@ -503,6 +557,9 @@ class LexiconSyncStore:
         for entry in active:
             term = _sanitize_rime_cell(str(entry.get("term", "")))
             code = _sanitize_rime_cell(str(entry.get("pinyin", "")))
+            if entry.get("source") in ("commit_learned", "trim_learned"):
+                # Old clients may already have promoted a short code to a dictionary reading.
+                code = learned_pinyin(term, compact_pinyin(code))
             weight = max(1, int(entry.get("weight", 100)))
             if not term or not code:
                 continue

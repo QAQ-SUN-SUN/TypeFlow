@@ -2,6 +2,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using TypeFlow.Native;
 
 namespace TypeFlow.Core;
 
@@ -57,7 +58,7 @@ internal sealed class LearningSyncManager
 
     internal static IEnumerable<string> TextFields(JsonElement item) => item.EnumerateObject()
         .Where(p => p.Value.ValueKind == JsonValueKind.String &&
-            p.Name is not ("type" or "event_id" or "app_category" or "edge" or "outcome"))
+            p.Name is not ("type" or "event_id" or "app_category" or "edge" or "outcome" or "op"))
         .Select(p => p.Value.GetString()!);
     internal static void AppendBounded(List<JsonElement> queue, JsonElement item)
     {
@@ -131,6 +132,20 @@ internal sealed class LearningSyncManager
         return true;
     }
 
+    // A confirmed prediction is a local pair only. It has no typed code or upload event.
+    internal void RecordPrediction(ConfirmedWord word, TypeFlowConfig config, string process)
+    {
+        lock (gate)
+        {
+            var current = ConfigStore.Shared.Config;
+            if (!config.EnableLearning || !current.EnableLearning || config.LearningRevision != current.LearningRevision ||
+                Destination(config) != destination || !LearningPolicy.SameHost(config, current) ||
+                !LearningPolicy.AllowsApp(current, process) ||
+                !LearningPolicy.AllowsText(current, word.Previous, word.Word)) return;
+            Ranker.Record("", word.Word, 1, word.Previous);
+        }
+    }
+
     internal void Record(object value, TypeFlowConfig config, string process, LocalPreference? preference = null)
     {
         lock (gate)
@@ -149,7 +164,157 @@ internal sealed class LearningSyncManager
                 if (full) Ranker.Settle(queue.Ids, new HashSet<string>(), 0);
             }
             if (preference is { } p && config.EnableLearning && current.EnableLearning)
-                Ranker.Record(p.Code, p.Word, p.Rank, p.Previous, id);
+            {
+                var cat = string.IsNullOrEmpty(p.Category) ? WindowsAppCategory.Classify(process) : p.Category;
+                Ranker.Record(p.Code, p.Word, p.Rank, p.Previous, id, p.Top1, p.PrevContext, cat);
+            }
+        }
+    }
+
+    internal void RecordCommit(TypeFlowConfig config, string process, string code, string text, int rank,
+        string previous = "", string top1 = "", string prevContext = "", string category = "")
+    {
+        var compact = LearningPolicy.Compact(code ?? "");
+        text = (text ?? "").Trim();
+        if (!LearningPolicy.ValidCode(compact) || text.Length == 0) return;
+        var cleanRank = Math.Max(1, rank);
+        var cleanPrev = (previous ?? "").Trim();
+        var cleanTop1 = (top1 ?? "").Trim();
+        var cleanPrevCtx = (prevContext ?? "").Trim();
+        var cleanCat = string.IsNullOrWhiteSpace(category) ? WindowsAppCategory.Classify(process) : category.Trim().ToLowerInvariant();
+        var ev = new
+        {
+            type = "commit",
+            code = compact,
+            text,
+            rank = cleanRank,
+            prev_text = cleanPrev,
+            top1 = cleanTop1,
+            prev_context = cleanPrevCtx,
+            app_category = cleanCat,
+            ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+        };
+        Record(ev, config, process, new LocalPreference(compact, text, cleanRank, cleanPrev, cleanTop1, cleanPrevCtx, cleanCat));
+    }
+
+    internal void RecordMisselect(TypeFlowConfig config, string code, string wrongText, string rightText,
+        int wrongRank, int rightRank, string prevText, string category, string process = "")
+    {
+        var compact = LearningPolicy.Compact(code ?? "");
+        wrongText = (wrongText ?? "").Trim();
+        rightText = (rightText ?? "").Trim();
+        prevText = (prevText ?? "").Trim();
+        category = (category ?? "").Trim().ToLowerInvariant();
+        if (!LearningPolicy.ValidCode(compact) || wrongText.Length == 0 || rightText.Length == 0 || wrongText == rightText)
+            return;
+
+        lock (gate)
+        {
+            var current = ConfigStore.Shared.Config;
+            if (config.LearningRevision != current.LearningRevision || Destination(config) != destination ||
+                !LearningPolicy.SameHost(config, current)) return;
+            if (!string.IsNullOrWhiteSpace(process) &&
+                (!LearningPolicy.AllowsApp(current, process) || !LearningPolicy.AllowsApp(config, process))) return;
+            if (!LearningPolicy.AllowsText(config, compact, wrongText, rightText, prevText) ||
+                !LearningPolicy.AllowsText(current, compact, wrongText, rightText, prevText)) return;
+
+            if (config.EnableLearning && current.EnableLearning)
+                Ranker.RecordMisselect(compact, wrongText, rightText, Math.Max(1, wrongRank), prevText, category);
+
+            var item = JsonSerializer.SerializeToElement(new
+            {
+                type = "misselect",
+                code = compact,
+                wrong_text = wrongText,
+                right_text = rightText,
+                wrong_rank = Math.Max(1, wrongRank),
+                right_rank = Math.Max(1, rightRank),
+                prev_text = prevText,
+                app_category = category,
+                ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            });
+            if (LearningPolicy.CanUpload(config, item) && LearningPolicy.CanUpload(current, item))
+            {
+                var full = queue.Full;
+                queue.Enqueue(current, item, string.IsNullOrWhiteSpace(process) ? "typeflow" : process);
+                if (full) Ranker.Settle(queue.Ids, new HashSet<string>(), 0);
+            }
+        }
+    }
+
+    internal async Task<bool> ApplyControlAsync(TypeFlowConfig config, string op, string code, string text,
+        string prevText = "", CancellationToken ct = default)
+    {
+        var normalizedOp = (op ?? "").Trim().ToLowerInvariant();
+        var compactCode = LearningPolicy.Compact(code ?? "");
+        var cleanText = (text ?? "").Trim();
+        var cleanPrev = (prevText ?? "").Trim();
+
+        switch (normalizedOp)
+        {
+            case "pin":
+                Ranker.PinLocal(compactCode, cleanText);
+                break;
+            case "unpin":
+                Ranker.UnpinLocal(compactCode);
+                break;
+            case "demote":
+                Ranker.DemoteLocal(compactCode, cleanText);
+                break;
+            case "reset":
+                Ranker.ResetLocal(compactCode, cleanText);
+                break;
+            case "block_context":
+                Ranker.BlockContextLocal(cleanPrev, cleanText);
+                break;
+            case "block":
+            case "delete":
+                Ranker.BlockLocalTerm(cleanText);
+                break;
+            default:
+                return false;
+        }
+
+        try
+        {
+            await HostClient.Shared.SendControlAsync(config, normalizedOp, compactCode, cleanText, cleanPrev, ct)
+                .ConfigureAwait(false);
+            return true;
+        }
+        catch (HostClientException)
+        {
+            // Blocked by local privacy gate — do not queue for upload.
+            return false;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            // Host offline or unreachable: fall back to queuing an explicit event with unique event_id.
+            lock (gate)
+            {
+                var current = ConfigStore.Shared.Config;
+                if (Destination(config) != destination || !LearningPolicy.SameHost(config, current))
+                    return false;
+                var item = JsonSerializer.SerializeToElement(new
+                {
+                    type = "explicit",
+                    op = normalizedOp,
+                    code = compactCode,
+                    text = cleanText,
+                    prev_text = cleanPrev,
+                    ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                });
+                if (LearningPolicy.CanUpload(config, item) && LearningPolicy.CanUpload(current, item))
+                {
+                    var full = queue.Full;
+                    queue.Enqueue(current, item, "typeflow");
+                    if (full) Ranker.Settle(queue.Ids, new HashSet<string>(), 0);
+                }
+            }
+            return false;
         }
     }
 

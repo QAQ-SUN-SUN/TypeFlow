@@ -74,6 +74,8 @@ LearningCenterTests.Run();
 CompatibilityDiagnosticsTests.Run();
 await LocalInputTests.Run();
 LearningTests.Run();
+LearningV010Tests.Run();
+await TypingExperienceTests.Run();
 await ClipboardSyncTests.Run();
 var queue = new List<System.Text.Json.JsonElement>();
 for (int i = 0; i < 205; i++)

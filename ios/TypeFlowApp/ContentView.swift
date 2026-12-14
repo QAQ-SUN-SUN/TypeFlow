@@ -524,6 +524,7 @@ private struct BehaviorSettingsView: View {
                 Section("输出与标点规则") {
                     Toggle("禁止句尾自动加句号（。 / .）", isOn: $store.config.suppressTrailingPeriod)
                     Toggle("中英文与数字间自动加空格", isOn: $store.config.addCJKSpacing)
+                    Toggle("成对中文标点自动闭合（光标居中）", isOn: $store.config.enableAutoPairPunctuation)
                     Toggle("存在歧义时显示多候选切换条", isOn: $store.config.enableMultiCandidates)
                 }
 

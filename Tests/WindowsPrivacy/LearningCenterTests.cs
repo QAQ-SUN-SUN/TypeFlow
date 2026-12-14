@@ -53,7 +53,7 @@ internal static class LearningCenterTests
             {
                 // Instantiate the compiled WPF resources without showing a window or contacting a host.
                 var window = new TypeFlow.UI.LearningCenterWindow();
-                if (window.Category.Items.Count != 7) throw new Exception("Missing learning center categories");
+                if (window.Category.Items.Count != 8) throw new Exception("Missing learning center categories");
                 window.Close();
             }
             catch (Exception ex) { error = ex; }

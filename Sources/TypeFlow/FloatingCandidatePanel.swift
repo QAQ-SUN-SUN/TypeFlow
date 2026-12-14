@@ -11,10 +11,15 @@ public enum CandidateHUDState: Equatable {
         isLastPage: Bool,
         isAsciiMode: Bool
     )
+    case predictions(anchor: String, candidates: [String])
     case loading(action: TransformAction, preview: String)
     case ready(action: TransformAction, candidates: [String], selectedIndex: Int, latencyMs: Int?)
     case error(message: String)
     case modeIndicator(isAsciiMode: Bool)
+}
+
+public enum CandidateControlAction: Equatable {
+    case pin, unpin, demote, resetDefault, blockContext, blockCode, blockWord
 }
 
 @MainActor
@@ -22,6 +27,9 @@ public final class CandidateHUDModel: ObservableObject {
     @Published public var state: CandidateHUDState = .hidden
     public var onSelectCandidate: ((Int) -> Void)?
     public var onRevert: (() -> Void)?
+    public var onControlCandidate: ((Int, CandidateControlAction) -> Void)?
+    public var isCandidatePinned: ((Int) -> Bool)?
+    public var hasContextForControl: Bool = false
 }
 
 // Wrap complete choices, preserving display indices and the rerank mapping.
@@ -117,8 +125,47 @@ struct CandidateHUDView: View {
                         ForEach(Array(candidates.enumerated()), id: \.offset) { i, item in
                             CandidateChoice(index: i, text: item.text, comment: item.comment,
                                             selected: i == selected, wide: false) { model.onSelectCandidate?(i) }
+                                .contextMenu {
+                                    if model.isCandidatePinned?(i) == true {
+                                        Button("取消此编码置顶") { model.onControlCandidate?(i, .unpin) }
+                                    } else {
+                                        Button("固定此编码首位") { model.onControlCandidate?(i, .pin) }
+                                    }
+                                    Button("降低优先级") { model.onControlCandidate?(i, .demote) }
+                                    Button("恢复默认词频") { model.onControlCandidate?(i, .resetDefault) }
+                                    if model.hasContextForControl {
+                                        Button("不再推荐此搭配") { model.onControlCandidate?(i, .blockContext) }
+                                    }
+                                    Divider()
+                                    Button("屏蔽此编码") { model.onControlCandidate?(i, .blockCode) }
+                                    Button("屏蔽整词") { model.onControlCandidate?(i, .blockWord) }
+                                }
                         }
                     }
+                }
+            }.frame(minWidth: 214, maxWidth: 440, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 8)
+        case .predictions(let anchor, let candidates):
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text("联想 · \(anchor)").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color(rgb: 0xD0C9FF))
+                        .lineLimit(1).truncationMode(.head)
+                    Spacer(minLength: 4)
+                }.padding(.horizontal, 4).padding(.vertical, 1)
+                if !candidates.isEmpty {
+                    Rectangle().fill(.white.opacity(0.15)).frame(height: 1)
+                    CandidateRows {
+                        ForEach(Array(candidates.enumerated()), id: \.offset) { i, word in
+                            CandidateChoice(index: i, text: word, comment: "",
+                                            selected: false, wide: false) { model.onSelectCandidate?(i) }
+                                .contextMenu {
+                                    Button("不再推荐此搭配") { model.onControlCandidate?(i, .blockContext) }
+                                    Button("屏蔽整词") { model.onControlCandidate?(i, .blockWord) }
+                                }
+                        }
+                    }
+                    Rectangle().fill(.white.opacity(0.14)).frame(height: 1)
+                    Text("1–\(candidates.count) 选词 · Esc 关闭")
+                        .font(.system(size: 11)).foregroundStyle(meta).padding(.horizontal, 4)
                 }
             }.frame(minWidth: 214, maxWidth: 440, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 8)
         case .loading(let action, let preview):

@@ -131,6 +131,8 @@ public sealed class TypeFlowConfig
     public bool FuzzyRL { get; set; } = false;
     public bool FuzzyIangUang { get; set; } = false;
     public bool EnableEmojiSuggestions { get; set; } = true;
+    public bool EnableNextWordPrediction { get; set; } = true;
+    public bool EnableAutoPairPunctuation { get; set; } = true;
     public bool ProgrammerPunctuation { get; set; }
     // Existing EnableLearning represented combined consent. Keep local learning only
     // on upgrade. Upload now includes new correction signals and needs an explicit opt-in.
@@ -193,6 +195,8 @@ public sealed class TypeFlowConfig
         FuzzyRL = false,
         FuzzyIangUang = false,
         EnableEmojiSuggestions = true,
+        EnableNextWordPrediction = true,
+        EnableAutoPairPunctuation = true,
         EnableClipboardSync = true,
         EnableAutoPauseTrigger = false,
         AutoPauseDelayMs = 500,
@@ -236,6 +240,8 @@ public sealed class TypeFlowConfig
         FuzzyRL = FuzzyRL,
         FuzzyIangUang = FuzzyIangUang,
         EnableEmojiSuggestions = EnableEmojiSuggestions,
+        EnableNextWordPrediction = EnableNextWordPrediction,
+        EnableAutoPairPunctuation = EnableAutoPairPunctuation,
         ProgrammerPunctuation = ProgrammerPunctuation,
         EnableLearning = EnableLearning,
         EnableLearningUpload = EnableLearningUpload,
