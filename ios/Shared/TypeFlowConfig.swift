@@ -145,6 +145,8 @@ public struct TypeFlowConfig: Codable, Equatable {
     public var enableHaptics: Bool
     public var enableKeyClicks: Bool
     public var enableEmojiSuggestions: Bool
+    public var enableAdaptiveHitTarget: Bool
+    public var enableAdaptiveHitTargetDebugOverlay: Bool
     public var enableLocalPinyin: Bool
     public var keyboardLayout: KeyboardLayoutMode
     public var pinyinScheme: PinyinScheme
@@ -246,6 +248,8 @@ public struct TypeFlowConfig: Codable, Equatable {
             enableHaptics: true,
             enableKeyClicks: true,
             enableEmojiSuggestions: true,
+            enableAdaptiveHitTarget: true,
+            enableAdaptiveHitTargetDebugOverlay: false,
             enableLocalPinyin: true,
             keyboardLayout: .qwerty26,
             pinyinScheme: .quanpin,
@@ -283,6 +287,8 @@ public struct TypeFlowConfig: Codable, Equatable {
         enableHaptics: Bool = true,
         enableKeyClicks: Bool = true,
         enableEmojiSuggestions: Bool = true,
+        enableAdaptiveHitTarget: Bool = true,
+        enableAdaptiveHitTargetDebugOverlay: Bool = false,
         enableLocalPinyin: Bool = true,
         keyboardLayout: KeyboardLayoutMode = .qwerty26,
         pinyinScheme: PinyinScheme = .quanpin,
@@ -317,6 +323,8 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.enableHaptics = enableHaptics
         self.enableKeyClicks = enableKeyClicks
         self.enableEmojiSuggestions = enableEmojiSuggestions
+        self.enableAdaptiveHitTarget = enableAdaptiveHitTarget
+        self.enableAdaptiveHitTargetDebugOverlay = enableAdaptiveHitTargetDebugOverlay
         self.enableLocalPinyin = enableLocalPinyin
         self.keyboardLayout = keyboardLayout
         self.pinyinScheme = pinyinScheme
@@ -342,7 +350,7 @@ public struct TypeFlowConfig: Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case hostURL, accessToken, selectedProfileID, cachedProfiles
         case preserveColloquial, suppressTrailingPeriod, addCJKSpacing, enableAutoPairPunctuation, enableMultiCandidates
-        case enableProgrammerPunctuation, enableHaptics, enableKeyClicks, enableEmojiSuggestions, enableLocalPinyin, keyboardLayout, pinyinScheme, enableFuzzyPinyin
+        case enableProgrammerPunctuation, enableHaptics, enableKeyClicks, enableEmojiSuggestions, enableAdaptiveHitTarget, enableAdaptiveHitTargetDebugOverlay, enableLocalPinyin, keyboardLayout, pinyinScheme, enableFuzzyPinyin
         case fuzzyZhChSh, fuzzyNasal, fuzzyLN, fuzzyFH, fuzzyRL, fuzzyIangUang
         case enablePausePreview, enableAutoPauseTrigger, autoPauseDelayMs
         case enableAutoLexiconSync, enableClipboardSync, enableLocalLearning, enableLearningUpload, enableAIFeedback
@@ -365,6 +373,8 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.enableHaptics = try c.decodeIfPresent(Bool.self, forKey: .enableHaptics) ?? def.enableHaptics
         self.enableKeyClicks = try c.decodeIfPresent(Bool.self, forKey: .enableKeyClicks) ?? def.enableKeyClicks
         self.enableEmojiSuggestions = try c.decodeIfPresent(Bool.self, forKey: .enableEmojiSuggestions) ?? def.enableEmojiSuggestions
+        self.enableAdaptiveHitTarget = try c.decodeIfPresent(Bool.self, forKey: .enableAdaptiveHitTarget) ?? def.enableAdaptiveHitTarget
+        self.enableAdaptiveHitTargetDebugOverlay = try c.decodeIfPresent(Bool.self, forKey: .enableAdaptiveHitTargetDebugOverlay) ?? def.enableAdaptiveHitTargetDebugOverlay
         self.enableLocalPinyin = try c.decodeIfPresent(Bool.self, forKey: .enableLocalPinyin) ?? def.enableLocalPinyin
         self.keyboardLayout = try c.decodeIfPresent(KeyboardLayoutMode.self, forKey: .keyboardLayout) ?? def.keyboardLayout
         self.pinyinScheme = try c.decodeIfPresent(PinyinScheme.self, forKey: .pinyinScheme) ?? def.pinyinScheme
