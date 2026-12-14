@@ -105,48 +105,64 @@ enum NextWordPredictor {
         let trimmed = previous.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        let cjkChars = trimmed.unicodeScalars
-            .filter { (0x4E00...0x9FFF).contains($0.value) }
-            .map(Character.init)
-        guard !cjkChars.isEmpty else { return [] }
+        // Extract uninterrupted trailing CJK context (up to 12 Han chars)
+        var trailingScalars: [UnicodeScalar] = []
+        for scalar in trimmed.unicodeScalars.reversed() {
+            if (0x4E00...0x9FFF).contains(scalar.value) {
+                trailingScalars.append(scalar)
+                if trailingScalars.count == 12 { break }
+            } else {
+                break
+            }
+        }
+        guard !trailingScalars.isEmpty else { return [] }
 
+        let cjkChars = trailingScalars.reversed().map(Character.init)
+        let cjkTail = String(cjkChars)
         let tail2: String? = cjkChars.count >= 2 ? String(cjkChars.suffix(2)) : nil
         let tail1 = String(cjkChars.suffix(1))
 
         var results: [String] = []
         var seen = Set<String>()
 
-        func appendIfValid(_ term: String) {
+        func isContextBlockedAny(_ term: String, context: String) -> Bool {
+            if reranker.isContextBlocked(prevText: context, text: term) { return true }
+            if context != cjkTail && reranker.isContextBlocked(prevText: cjkTail, text: term) { return true }
+            if let t2 = tail2, t2 != context, t2 != cjkTail, reranker.isContextBlocked(prevText: t2, text: term) { return true }
+            if tail1 != context, tail1 != cjkTail, tail1 != tail2, reranker.isContextBlocked(prevText: tail1, text: term) { return true }
+            return false
+        }
+
+        func appendIfValid(_ term: String, context: String) {
             guard !term.isEmpty,
                   results.count < limit,
                   !reranker.isBlocked(text: term),
+                  !isContextBlockedAny(term, context: context),
                   seen.insert(term).inserted else { return }
             results.append(term)
         }
 
         if personalized {
-            // 1. Personal bigram history (full previous -> 2-char suffix -> 1-char suffix)
-            for term in reranker.topNextTerms(after: trimmed, limit: limit) {
-                appendIfValid(term)
+            // 1. Personal multi-word context n-gram & bigram history (up to 12 trailing CJK chars down to 1)
+            for term in reranker.topNextTerms(after: cjkTail, limit: limit) {
+                appendIfValid(term, context: cjkTail)
             }
-            if let t2 = tail2, t2 != trimmed {
-                for term in reranker.topNextTerms(after: t2, limit: limit) {
-                    appendIfValid(term)
-                }
-            }
-            if tail1 != trimmed && tail1 != tail2 {
-                for term in reranker.topNextTerms(after: tail1, limit: limit) {
-                    appendIfValid(term)
+            if trimmed != cjkTail {
+                for term in reranker.topNextTerms(after: trimmed, limit: limit) {
+                    appendIfValid(term, context: trimmed)
                 }
             }
 
             // 2. Session-level transient hints
             if let hints = sessionHints {
-                if let word = hints.nextWord(category: category, previous: trimmed) {
-                    appendIfValid(word)
+                if let word = hints.nextWord(category: category, previous: cjkTail) {
+                    appendIfValid(word, context: cjkTail)
                 }
-                if let t2 = tail2, t2 != trimmed, let word = hints.nextWord(category: category, previous: t2) {
-                    appendIfValid(word)
+                if trimmed != cjkTail, let word = hints.nextWord(category: category, previous: trimmed) {
+                    appendIfValid(word, context: trimmed)
+                }
+                if let t2 = tail2, t2 != cjkTail, let word = hints.nextWord(category: category, previous: t2) {
+                    appendIfValid(word, context: t2)
                 }
             }
         }
@@ -154,14 +170,14 @@ enum NextWordPredictor {
         // 3. Curated 2-char conversational continuations
         if let t2 = tail2, let list = curatedNextWords[t2] {
             for term in list {
-                appendIfValid(term)
+                appendIfValid(term, context: t2)
             }
         }
 
         // 4. Curated 1-char conversational continuations
         if let list = curatedNextWords[tail1] {
             for term in list {
-                appendIfValid(term)
+                appendIfValid(term, context: tail1)
             }
         }
 

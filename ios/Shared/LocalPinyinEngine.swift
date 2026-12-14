@@ -609,6 +609,8 @@ public final class LocalPinyinEngine {
     ) -> PinyinQueryResult {
         ensureLoaded()
 
+        let rawLetters = rawInput.filter { ($0 >= "a" && $0 <= "z") || ($0 >= "A" && $0 <= "Z") }
+        let deliberateMixedCase = MixedInputHelper.hasDeliberateMixedCase(rawLetters)
         let cleaned = rawInput.lowercased().filter { ($0 >= "a" && $0 <= "z") || $0 == "'" }
         let compact = cleaned.filter { $0 != "'" }
         guard !compact.isEmpty else {
@@ -616,8 +618,9 @@ public final class LocalPinyinEngine {
         }
 
         let allowLearning = learning.allowsLearning(code: compact, context: prevText)
+        let prevCtx = LocalLearningStore.trailingHan(prevText, maxLength: 12)
         if scheme != .quanpin {
-            return queryShuangpin(rawCompact: compact, prevText: prevText, scheme: scheme, limit: limit, allowLearning: allowLearning)
+            return queryShuangpin(rawCompact: compact, rawLetters: rawLetters, prevText: prevText, prevContext: prevCtx, scheme: scheme, limit: limit, allowLearning: allowLearning)
         }
 
         let resolvedFuzzy = fuzzyOptions ?? (allowFuzzy ? .default : .disabled)
@@ -651,13 +654,37 @@ public final class LocalPinyinEngine {
             appendCandidate(calendarText, consumed: compact.count, score: 124.0)
         }
 
-        // 1. Personal synced / learned entries matching full input (or canonicalized fuzzy input)
+        // 1. Pinned abbreviations, mixed terms, and personal synced/learned entries matching full input
+        if allowLearning, let pinned = learning.activePin(forCode: compact) {
+            appendCandidate(pinned, consumed: compact.count, score: 150.0, personal: true)
+        }
+        if allowLearning, canonicalCompact != compact, let pinned = learning.activePin(forCode: canonicalCompact) {
+            appendCandidate(pinned, consumed: compact.count, score: 148.0, personal: true)
+        }
+        if allowLearning {
+            for (idx, item) in learning.mixedTermsForCode(compact, allowLearning: allowLearning).enumerated() {
+                appendCandidate(item.term, consumed: compact.count, score: 133.0 - Double(idx), personal: true)
+            }
+        }
         for (idx, item) in learning.personalTerms(forCompactCode: compact, allowLearning: allowLearning).enumerated() {
             appendCandidate(item.term, consumed: compact.count, score: 132.0 - Double(idx), personal: true)
         }
         if canonicalCompact != compact {
             for (idx, item) in learning.personalTerms(forCompactCode: canonicalCompact, allowLearning: allowLearning).enumerated() {
                 appendCandidate(item.term, consumed: compact.count, score: 128.0 - Double(idx), personal: true)
+            }
+        }
+
+        // 1.5 Deliberate mixed CJK-English input (e.g. "woquKTVla" -> "我去KTV啦", "AIshurufa" -> "AI输入法", "GitHub", "TypeFlow")
+        if deliberateMixedCase {
+            let mixedCandidates = composeMixedCJKAndEnglish(
+                rawLetters: rawLetters,
+                compact: compact,
+                fuzzyMask: fuzzyMask,
+                allowLearning: allowLearning
+            )
+            for (idx, text) in mixedCandidates.enumerated() {
+                appendCandidate(text, consumed: compact.count, score: 136.0 - Double(idx) * 1.5)
             }
         }
 
@@ -680,7 +707,9 @@ public final class LocalPinyinEngine {
         if compact.count >= 2, let enWords = englishExactMap[compact] {
             let primaryHasUpper = enWords[0].contains(where: \.isUppercase)
             let baseScore: Double
-            if !hasExactChinese && !allRawSegmentsValid {
+            if deliberateMixedCase {
+                baseScore = 134.0
+            } else if !hasExactChinese && !allRawSegmentsValid {
                 baseScore = 123.0
             } else if !hasExactChinese && primaryHasUpper {
                 baseScore = 113.0
@@ -688,13 +717,21 @@ public final class LocalPinyinEngine {
                 baseScore = 106.0
             }
             for (idx, w) in enWords.prefix(2).enumerated() {
-                appendCandidate(w, consumed: compact.count, score: baseScore - Double(idx) * 1.5)
+                let guarded = !deliberateMixedCase
+                    && MixedInputHelper.isShortASCIIGuarded(code: compact, text: w)
+                    && !learning.isPinned(code: compact, text: w)
+                let adjustedBase = guarded ? min(baseScore, 88.0) : baseScore
+                appendCandidate(w, consumed: compact.count, score: adjustedBase - Double(idx) * 1.5)
             }
         }
         if compact.count >= 3 && !hasExactChinese, let enPrefixes = englishPrefixMap[compact] {
             let prefixBase: Double = allRawSegmentsValid ? 68.0 : 94.0
             for (idx, w) in enPrefixes.prefix(4).enumerated() {
-                appendCandidate(w, consumed: compact.count, score: prefixBase - Double(idx) * 1.5)
+                let guarded = !deliberateMixedCase
+                    && MixedInputHelper.isShortASCIIGuarded(code: compact, text: w)
+                    && !learning.isPinned(code: compact, text: w)
+                let adjustedBase = guarded ? min(prefixBase, 84.0) : prefixBase
+                appendCandidate(w, consumed: compact.count, score: adjustedBase - Double(idx) * 1.5)
             }
         }
 
@@ -848,28 +885,144 @@ public final class LocalPinyinEngine {
             }
         }
 
-        let reranked = learning.rerank(
+        var reranked = learning.rerank(
             candidates: collected,
             code: canonicalCompact,
             prevText: prevText,
             allowLearning: allowLearning,
-            fullConsumeCount: compact.count
+            fullConsumeCount: compact.count,
+            prevContext: prevCtx
         )
+        // Speculative anti-pollution safeguard: never allow a speculative phrase to displace a non-speculative Top-1
+        if reranked.count >= 2,
+           learning.isSpeculative(code: canonicalCompact, text: reranked[0].text),
+           !learning.isPinned(code: canonicalCompact, text: reranked[0].text),
+           let firstNonSpecIdx = reranked.firstIndex(where: { !learning.isSpeculative(code: canonicalCompact, text: $0.text) }) {
+            let promoted = reranked.remove(at: firstNonSpecIdx)
+            reranked.insert(promoted, at: 0)
+        }
         let withEmojis = Self.injectEmojiSuggestions(
             into: reranked,
             compactCode: canonicalCompact,
             fullConsumeCount: compact.count
         )
         return PinyinQueryResult(
-            segmentedDisplay: display,
+            segmentedDisplay: deliberateMixedCase ? rawLetters : display,
             candidates: Array(withEmojis.prefix(limit)),
             t9Syllables: []
         )
     }
 
+    private func composeMixedCJKAndEnglish(
+        rawLetters: String,
+        compact: String,
+        fuzzyMask: FuzzyRuleMask,
+        allowLearning: Bool
+    ) -> [String] {
+        var results: [String] = []
+        var seen = Set<String>()
+        func add(_ text: String) {
+            guard !text.isEmpty, seen.insert(text).inserted else { return }
+            results.append(text)
+        }
+
+        let runs = MixedInputHelper.splitMixedSegments(rawLetters)
+        let hasMultiCharUpperRun = runs.contains { $0.isUppercaseRun && $0.text.count >= 2 }
+        let hasLowerRun = runs.contains { !$0.isUppercaseRun }
+
+        if hasMultiCharUpperRun && hasLowerRun {
+            // Interleaved uppercase acronym + lowercase pinyin (e.g. "woquKTVla" -> "我去KTV啦", "AIshurufa" -> "AI输入法")
+            var partsOptions: [[String]] = []
+            var decodedAnyChinese = false
+            for run in runs {
+                if run.isUppercaseRun {
+                    partsOptions.append([run.text])
+                } else {
+                    let lower = run.text.lowercased()
+                    let decoded = decodeLowercaseMixedSegment(lower, fuzzyMask: fuzzyMask, allowLearning: allowLearning)
+                    if !decoded.isEmpty {
+                        decodedAnyChinese = true
+                        partsOptions.append(decoded)
+                    } else {
+                        partsOptions.append([run.text])
+                    }
+                }
+            }
+            if decodedAnyChinese {
+                var combos: [String] = [""]
+                for opts in partsOptions {
+                    var next: [String] = []
+                    for prefix in combos {
+                        for opt in opts.prefix(2) {
+                            next.append(prefix + opt)
+                            if next.count >= 4 { break }
+                        }
+                        if next.count >= 4 { break }
+                    }
+                    combos = next
+                }
+                for item in combos {
+                    add(item)
+                }
+            }
+        }
+
+        if let enWords = englishExactMap[compact] {
+            for w in enWords.prefix(2) {
+                add(w)
+            }
+        }
+        add(rawLetters)
+        return results
+    }
+
+    private func decodeLowercaseMixedSegment(
+        _ lower: String,
+        fuzzyMask: FuzzyRuleMask,
+        allowLearning: Bool
+    ) -> [String] {
+        guard !lower.isEmpty else { return [] }
+        var out: [String] = []
+        var seen = Set<String>()
+        func add(_ text: String) {
+            guard !text.isEmpty, seen.insert(text).inserted else { return }
+            out.append(text)
+        }
+
+        if let words = exactMap[lower] {
+            for w in words.prefix(2) { add(w) }
+        }
+        let segs = segment(lower, fuzzyMask: fuzzyMask).map { seg -> String in
+            if validSyllables.contains(seg) { return seg }
+            if !fuzzyMask.isEmpty, let canon = fuzzyAlternatives(for: seg, mask: fuzzyMask).first { return canon }
+            return seg
+        }
+        let canon = segs.joined()
+        if canon != lower, let words = exactMap[canon] {
+            for w in words.prefix(2) { add(w) }
+        }
+        if segs.count >= 2 {
+            for composed in composeSentences(segments: segs, maxResults: 2, allowLearning: allowLearning) {
+                add(composed)
+            }
+        }
+        if out.isEmpty, lower.count == 1, let sc = Self.singleLetterShortcodes[lower] {
+            add(sc)
+        }
+        return out
+    }
+
     // MARK: - Shuangpin (双拼) Query Engine (Flypy / Ziranma / MSPY / Sogou)
 
-    private func queryShuangpin(rawCompact: String, prevText: String, scheme: PinyinScheme, limit: Int, allowLearning: Bool) -> PinyinQueryResult {
+    private func queryShuangpin(
+        rawCompact: String,
+        rawLetters: String = "",
+        prevText: String,
+        prevContext: String = "",
+        scheme: PinyinScheme,
+        limit: Int,
+        allowLearning: Bool
+    ) -> PinyinQueryResult {
         let chars = Array(rawCompact)
         var pairSyllables: [[String]] = []
         var pairLengths: [Int] = []
@@ -940,11 +1093,19 @@ public final class LocalPinyinEngine {
         }
 
         // 1.5 Mixed Chinese-English candidates in Shuangpin mode (e.g. "iphone", "docker", "github", "ok")
+        let deliberateMixedCase = MixedInputHelper.hasDeliberateMixedCase(rawLetters)
+        if deliberateMixedCase {
+            appendCandidate(rawLetters, consumed: rawCompact.count, score: 134.0)
+        }
         if rawCompact.count >= 2, let enWords = englishExactMap[rawCompact] {
             let allPairsComplete = pairLengths.allSatisfy { $0 == 2 }
-            let enScore: Double = (!hasShuangpinExact && !allPairsComplete) ? 120.0 : (hasShuangpinExact ? 104.0 : 114.0)
+            let enScore: Double = deliberateMixedCase ? 134.0 : ((!hasShuangpinExact && !allPairsComplete) ? 120.0 : (hasShuangpinExact ? 104.0 : 114.0))
             for (idx, w) in enWords.prefix(2).enumerated() {
-                appendCandidate(w, consumed: rawCompact.count, score: enScore - Double(idx) * 1.5)
+                let guarded = !deliberateMixedCase
+                    && MixedInputHelper.isShortASCIIGuarded(code: rawCompact, text: w)
+                    && !learning.isPinned(code: rawCompact, text: w)
+                let adjusted = guarded ? min(enScore, 88.0) : enScore
+                appendCandidate(w, consumed: rawCompact.count, score: adjusted - Double(idx) * 1.5)
             }
         }
 
@@ -990,7 +1151,8 @@ public final class LocalPinyinEngine {
             code: primaryCompact,
             prevText: prevText,
             allowLearning: allowLearning,
-            fullConsumeCount: rawCompact.count
+            fullConsumeCount: rawCompact.count,
+            prevContext: prevContext
         )
         let withEmojis = Self.injectEmojiSuggestions(
             into: reranked,
@@ -1261,12 +1423,14 @@ public final class LocalPinyinEngine {
         }
 
         let topDisplay = selectedSyllable ?? matchedSyllables.first ?? digits
+        let prevCtx = LocalLearningStore.trailingHan(prevText, maxLength: 12)
         let reranked = learning.rerank(
             candidates: collected,
             code: topDisplay,
             prevText: prevText,
             allowLearning: allowLearning,
-            fullConsumeCount: digits.count
+            fullConsumeCount: digits.count,
+            prevContext: prevCtx
         )
         let withEmojis = Self.injectEmojiSuggestions(
             into: reranked,
@@ -1378,7 +1542,7 @@ public final class LocalPinyinEngine {
         ensureLoaded()
         guard limit > 0 else { return [] }
 
-        let cjkChars = LocalLearningStore.trailingHan(context)
+        let cjkChars = LocalLearningStore.trailingHan(context, maxLength: 12)
         guard !cjkChars.isEmpty else { return [] }
 
         let tail2: String? = cjkChars.count >= 2 ? String(cjkChars.suffix(2)) : nil
@@ -1387,17 +1551,19 @@ public final class LocalPinyinEngine {
         var results: [String] = []
         var seen = Set<String>()
 
-        func appendIfValid(_ term: String) {
+        func appendIfValid(_ term: String, matchedPrev: String? = nil) {
             guard !term.isEmpty,
                   term != tail1,
                   term != tail2,
                   results.count < limit,
                   !learning.isBlocked(text: term),
+                  !learning.isContextBlocked(prevText: cjkChars, text: term),
+                  (matchedPrev == nil || !learning.isContextBlocked(prevText: matchedPrev!, text: term)),
                   seen.insert(term).inserted else { return }
             results.append(term)
         }
 
-        // Personal continuations prefer the longest uninterrupted context.
+        // Personal continuations prefer the longest uninterrupted context (up to 12 CJK chars).
         for term in learning.topNextTerms(after: context, limit: limit + 2) {
             appendIfValid(term)
         }
@@ -1405,24 +1571,24 @@ public final class LocalPinyinEngine {
         // b) Curated high-frequency conversational continuations (2-char context first, then 1-char)
         if let t2 = tail2, let list = Self.curatedNextWords[t2] {
             for term in list {
-                appendIfValid(term)
+                appendIfValid(term, matchedPrev: t2)
             }
         }
         if let list = Self.curatedNextWords[tail1] {
             for term in list {
-                appendIfValid(term)
+                appendIfValid(term, matchedPrev: tail1)
             }
         }
 
         // c) Lightweight dictionary continuation index (2-char prefix first, then 1-char prefix)
         if let t2 = tail2, let list = nextWordContinuationMap[t2] {
             for term in list {
-                appendIfValid(term)
+                appendIfValid(term, matchedPrev: t2)
             }
         }
         if let list = nextWordContinuationMap[tail1] {
             for term in list {
-                appendIfValid(term)
+                appendIfValid(term, matchedPrev: tail1)
             }
         }
 

@@ -74,6 +74,16 @@ internal static class NextWordPredictor
         ["不"] = ["知道", "好意思", "行", "错", "用"]
     };
 
+    private static string ExtractTrailingCjk(string text, int maxLen = 12)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        int end = text.Length;
+        int start = end;
+        while (start > 0 && end - start < maxLen && text[start - 1] is >= '\u4E00' and <= '\u9FFF')
+            start--;
+        return start < end ? text[start..end] : "";
+    }
+
     internal static string[] Predict(
         string previous,
         LocalCandidateReranker ranker,
@@ -84,44 +94,66 @@ internal static class NextWordPredictor
         previous = (previous ?? "").Trim();
         if (previous.Length == 0 || limit <= 0) return [];
 
+        var trailingCjk = ExtractTrailingCjk(previous, 12);
+        var query = trailingCjk.Length > 0 ? trailingCjk : previous;
+
         var results = new List<string>(limit);
         var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        bool IsBlockedInContext(string candidate)
+        {
+            if (ranker.IsContextBlocked(previous, candidate)) return true;
+            if (trailingCjk.Length > 0)
+            {
+                for (int len = trailingCjk.Length; len >= 1; len--)
+                {
+                    if (ranker.IsContextBlocked(trailingCjk[^len..], candidate))
+                        return true;
+                }
+            }
+            return false;
+        }
 
         bool TryAdd(string? term)
         {
             if (results.Count >= limit) return false;
             var clean = (term ?? "").Trim();
-            if (clean.Length == 0 || clean == previous) return false;
-            if (LocalPrivacyGate.IsSensitive(clean) || ranker.IsBlocked("", clean)) return false;
+            if (clean.Length == 0 || clean == previous || clean == query) return false;
+            if (LocalPrivacyGate.IsSensitive(clean) || ranker.IsBlocked("", clean) || IsBlockedInContext(clean)) return false;
             if (!seen.Add(clean)) return false;
             results.Add(clean);
             return true;
         }
 
-        if (personalize && allowed?.Invoke(previous) != false && !ranker.IsBlocked("", previous))
+        if (personalize && allowed?.Invoke(previous) != false && allowed?.Invoke(query) != false &&
+            !ranker.IsBlocked("", previous) && !ranker.IsBlocked("", query))
         {
-            foreach (var term in ranker.TopNextTerms(previous, limit))
+            foreach (var term in ranker.TopNextTerms(query, limit))
                 if (allowed?.Invoke(term) != false) TryAdd(term);
-            if (results.Count < limit && !string.IsNullOrEmpty(category) &&
-                hints?.NextWord(category, previous) is { } hint && allowed?.Invoke(hint) != false)
-                TryAdd(hint);
+            if (results.Count < limit && !string.IsNullOrEmpty(category))
+            {
+                var hint = hints?.NextWord(category, previous) ??
+                    (query != previous ? hints?.NextWord(category, query) : null);
+                if (hint != null && allowed?.Invoke(hint) != false)
+                    TryAdd(hint);
+            }
         }
 
         // 3. Curated exact / 2-char suffix match
-        if (results.Count < limit && previous.Length > 2 && CuratedNextWords.TryGetValue(previous, out var exact))
+        if (results.Count < limit && query.Length > 2 && CuratedNextWords.TryGetValue(query, out var exact))
         {
             foreach (var term in exact)
                 if (!TryAdd(term) && results.Count >= limit) break;
         }
-        if (results.Count < limit && previous.Length >= 2 &&
-            CuratedNextWords.TryGetValue(previous[^2..], out var twoChar))
+        if (results.Count < limit && query.Length >= 2 &&
+            CuratedNextWords.TryGetValue(query[^2..], out var twoChar))
         {
             foreach (var term in twoChar)
                 if (!TryAdd(term) && results.Count >= limit) break;
         }
 
         // 4. Curated 1-char suffix match
-        if (results.Count < limit && CuratedNextWords.TryGetValue(previous[^1..], out var oneChar))
+        if (results.Count < limit && CuratedNextWords.TryGetValue(query[^1..], out var oneChar))
         {
             foreach (var term in oneChar)
                 if (!TryAdd(term) && results.Count >= limit) break;

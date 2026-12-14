@@ -388,6 +388,35 @@ class LexiconSyncStore:
             entry.update(version=self._version, updated_at=int(time.time()))
             self._save_locked()
 
+    def reset_learning_term(self, term: str, code: str = "", device_id: str = "learning-reset") -> bool:
+        """Remove an auto-learned or pinned lexicon entry without adding a block guard."""
+        term_clean = _sanitize_rime_cell(term or "")
+        if not term_clean:
+            return False
+        comp = compact_pinyin(code) if code else ""
+        with self._lock:
+            entry = self._find_by_term_locked(term_clean)
+            if entry is None or entry.get("deleted"):
+                return False
+            if comp and entry.get("compact_pinyin") != comp:
+                return False
+            if entry.get("source") not in ("commit_learned", "trim_learned", "ai_learned", "pinned"):
+                return False
+            entry.pop("learning_blocked_until", None)
+            entry.pop("learning_restore_pin", None)
+            self._version += 1
+            entry.update(
+                deleted=True,
+                weight=0,
+                note="",
+                source="client_sync",
+                device_id=str(device_id or "learning-reset").strip() or "learning-reset",
+                version=self._version,
+                updated_at=int(time.time()),
+            )
+            self._save_locked()
+            return True
+
     def list_entries(self, include_deleted: bool = False) -> Dict[str, Any]:
         with self._lock:
             items = [

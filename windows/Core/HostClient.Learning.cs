@@ -54,6 +54,19 @@ public sealed partial class HostClient
         LearningRequest(c, HttpMethod.Delete, "/v1/learning/item?code=&text=" + Uri.EscapeDataString(term),
             privateFields: [term]);
 
+    internal Task<string> SendControlAsync(TypeFlowConfig c, string op, string code, string text,
+        string prevText = "", CancellationToken ct = default) =>
+        LearningRequest(c, HttpMethod.Post, "/v1/learning/control",
+            () => new
+            {
+                op = (op ?? "").Trim().ToLowerInvariant(),
+                code = code ?? "",
+                text = text ?? "",
+                prev_text = prevText ?? "",
+                device_id = LearningSyncManager.DeviceId(c),
+            },
+            [code ?? "", text ?? "", prevText ?? ""], ct);
+
     internal Task<string> SendEvents(TypeFlowConfig c, JsonElement[] events, CancellationToken token) =>
         LearningRequest(c, HttpMethod.Post, "/v1/learning/events", () => new { device_id = LearningSyncManager.DeviceId(c), events },
             events.SelectMany(LearningSyncManager.TextFields), token);

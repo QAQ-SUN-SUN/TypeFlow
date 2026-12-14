@@ -30,9 +30,10 @@
                 <ComboBoxItem Tag="memory">AI 记忆</ComboBoxItem>
                 <ComboBoxItem Tag="blocked">屏蔽记录</ComboBoxItem>
                 <ComboBoxItem Tag="device">同步设备</ComboBoxItem>
+                <ComboBoxItem Tag="metrics">输入体验统计</ComboBoxItem>
             </ComboBox>
             <TextBlock DockPanel.Dock="Right" VerticalAlignment="Center" x:Name="Total" Foreground="{StaticResource Muted}" Margin="12,0,0,0"/>
-            <TextBlock Text="搜索" Margin="16,0,8,0" VerticalAlignment="Center"/>
+            <TextBlock x:Name="SearchLabel" Text="搜索" Margin="16,0,8,0" VerticalAlignment="Center"/>
             <TextBox x:Name="Query" AutomationProperties.Name="按词语、拼音、上文或来源搜索" TextChanged="FilterChanged"/>
         </DockPanel>
         <Border Grid.Row="2" Style="{StaticResource Section}" Padding="8">
@@ -42,20 +43,95 @@
                     AutoGenerateColumns="False" HeadersVisibility="Column" RowHeight="36" ColumnHeaderHeight="34"
                     SelectionMode="Single" SelectionChanged="SelectRow" EnableRowVirtualization="True">
                     <DataGrid.Columns>
-                        <DataGridTextColumn Header="内容" Binding="{Binding Text}" MinWidth="90" Width="1.3*"/>
-                        <DataGridTextColumn Header="拼音 / 搭配" Binding="{Binding Detail}" MinWidth="100" Width="1.5*"/>
-                        <DataGridTextColumn Header="次数" Binding="{Binding Count}" Width="62"/>
-                        <DataGridTextColumn Header="权重" Binding="{Binding Score, StringFormat=F2}" Width="76"/>
-                        <DataGridTextColumn Header="来源" Binding="{Binding Label}" Width="100"/>
-                        <DataGridTextColumn Header="最近记录" Binding="{Binding Date}" SortMemberPath="Timestamp" Width="146"/>
+                        <DataGridTextColumn Header="内容" Binding="{Binding Text}" MinWidth="90" Width="1.2*"/>
+                        <DataGridTextColumn Header="拼音 / 搭配" Binding="{Binding Detail}" MinWidth="100" Width="1.4*"/>
+                        <DataGridTextColumn Header="状态" Binding="{Binding StatusBadge}" Width="66"/>
+                        <DataGridTextColumn Header="次数" Binding="{Binding Count}" Width="58"/>
+                        <DataGridTextColumn Header="权重" Binding="{Binding Score, StringFormat=F2}" Width="72"/>
+                        <DataGridTextColumn Header="来源" Binding="{Binding Label}" Width="92"/>
+                        <DataGridTextColumn Header="最近记录" Binding="{Binding Date}" SortMemberPath="Timestamp" Width="140"/>
                     </DataGrid.Columns>
                 </DataGrid>
                 <TextBlock x:Name="Empty" Style="{StaticResource Subtitle}" HorizontalAlignment="Center" IsHitTestVisible="False"/>
+                <ScrollViewer x:Name="MetricsPanel" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Padding="12,8">
+                    <StackPanel>
+                        <UniformGrid Columns="3" Margin="0,0,0,12">
+                            <Border Background="#FAFBFE" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,8,8">
+                                <StackPanel>
+                                    <TextBlock Text="首选命中率" Style="{StaticResource Hint}"/>
+                                    <TextBlock x:Name="MetricTop1Rate" FontSize="20" FontWeight="SemiBold" Foreground="{StaticResource Ink}" Margin="0,4,0,0" Text="—"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Background="#FAFBFE" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,8,8">
+                                <StackPanel>
+                                    <TextBlock Text="首屏命中率" Style="{StaticResource Hint}"/>
+                                    <TextBlock x:Name="MetricPage1Rate" FontSize="20" FontWeight="SemiBold" Foreground="{StaticResource Ink}" Margin="0,4,0,0" Text="—"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Background="#FAFBFE" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,0,8">
+                                <StackPanel>
+                                    <TextBlock Text="手动改选率" Style="{StaticResource Hint}"/>
+                                    <TextBlock x:Name="MetricReselectRate" FontSize="20" FontWeight="SemiBold" Foreground="{StaticResource Ink}" Margin="0,4,0,0" Text="—"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Background="#FAFBFE" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,8,8">
+                                <StackPanel>
+                                    <TextBlock Text="回删重打率 / 每千词" Style="{StaticResource Hint}"/>
+                                    <TextBlock x:Name="MetricQdrRate" FontSize="20" FontWeight="SemiBold" Foreground="{StaticResource Ink}" Margin="0,4,0,0" Text="—"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Background="#FAFBFE" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,8,8">
+                                <StackPanel>
+                                    <TextBlock Text="简拼召回率" Style="{StaticResource Hint}"/>
+                                    <TextBlock x:Name="MetricInitialsRecall" FontSize="20" FontWeight="SemiBold" Foreground="{StaticResource Ink}" Margin="0,4,0,0" Text="—"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Background="#FAFBFE" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,0,8">
+                                <StackPanel>
+                                    <TextBlock Text="首选稳定度" Style="{StaticResource Hint}"/>
+                                    <TextBlock x:Name="MetricStability" FontSize="20" FontWeight="SemiBold" Foreground="{StaticResource Ink}" Margin="0,4,0,0" Text="—"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Background="#FAFBFE" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,8,0">
+                                <StackPanel>
+                                    <TextBlock Text="误学习率" Style="{StaticResource Hint}"/>
+                                    <TextBlock x:Name="MetricMislearning" FontSize="20" FontWeight="SemiBold" Foreground="{StaticResource Ink}" Margin="0,4,0,0" Text="—"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Background="#FAFBFE" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,8,0">
+                                <StackPanel>
+                                    <TextBlock Text="候选耗时 P50 / P95" Style="{StaticResource Hint}"/>
+                                    <TextBlock x:Name="MetricLatency" FontSize="20" FontWeight="SemiBold" Foreground="{StaticResource Ink}" Margin="0,4,0,0" Text="—"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Background="#FAFBFE" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Padding="12,10">
+                                <StackPanel>
+                                    <TextBlock Text="节省按键数" Style="{StaticResource Hint}"/>
+                                    <TextBlock x:Name="MetricSavedKeys" FontSize="20" FontWeight="SemiBold" Foreground="{StaticResource Ink}" Margin="0,4,0,0" Text="—"/>
+                                </StackPanel>
+                            </Border>
+                        </UniformGrid>
+                        <Border Background="#FAFBFE" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Padding="14,10" Margin="0,0,0,12">
+                            <StackPanel>
+                                <TextBlock Text="按输入模式拆分" FontWeight="SemiBold" Foreground="{StaticResource Ink}" Margin="0,0,0,8"/>
+                                <TextBlock x:Name="MetricFullBreakdown" Foreground="{StaticResource Ink}" Margin="0,0,0,4" Text="全拼：暂无数据"/>
+                                <TextBlock x:Name="MetricInitialsBreakdown" Foreground="{StaticResource Ink}" Margin="0,0,0,4" Text="简拼：暂无数据"/>
+                                <TextBlock x:Name="MetricMixedBreakdown" Foreground="{StaticResource Ink}" Text="混拼：暂无数据"/>
+                            </StackPanel>
+                        </Border>
+                        <DockPanel>
+                            <Button DockPanel.Dock="Right" x:Name="ResetMetricsButton" Content="清空本机统计" Click="ResetMetrics" VerticalAlignment="Center"/>
+                            <TextBlock Text="统计仅保留本机聚合数字，不保存原文、完整拼音或应用名称" Style="{StaticResource Hint}" Margin="0,0,12,0"/>
+                        </DockPanel>
+                    </StackPanel>
+                </ScrollViewer>
             </Grid>
         </Border>
         <DockPanel Grid.Row="3">
             <Button DockPanel.Dock="Right" x:Name="Change" Click="ChangeItem" Visibility="Collapsed" Margin="8,0,0,0" VerticalAlignment="Center"/>
-            <Button DockPanel.Dock="Right" x:Name="Pin" Click="PinItem" Visibility="Collapsed" VerticalAlignment="Center" Content="置顶记忆"/>
+            <Button DockPanel.Dock="Right" x:Name="ResetDefaultButton" Click="ResetDefaultItem" Visibility="Collapsed" Margin="8,0,0,0" VerticalAlignment="Center" Content="恢复默认词频"/>
+            <Button DockPanel.Dock="Right" x:Name="DemoteButton" Click="DemoteItem" Visibility="Collapsed" Margin="8,0,0,0" VerticalAlignment="Center" Content="降低优先级"/>
+            <Button DockPanel.Dock="Right" x:Name="Pin" Click="PinItem" Visibility="Collapsed" VerticalAlignment="Center" Content="置顶"/>
             <TextBlock x:Name="Status" Style="{StaticResource Hint}" Margin="0,0,10,0" AutomationProperties.LiveSetting="Polite"/>
         </DockPanel>
     </Grid>

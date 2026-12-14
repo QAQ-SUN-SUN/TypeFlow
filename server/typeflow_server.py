@@ -627,6 +627,7 @@ class ServerState:
             on_lexicon_block=self.lexicon.block_learning_term,
             on_lexicon_unblock=self.lexicon.reconcile_learning_block,
             lexicon_revision=self.lexicon.revision,
+            on_lexicon_reset=self.lexicon.reset_learning_term,
         )
         self.memory = user_memory.UserMemoryStore(
             data_dir=self.data_dir,
@@ -1167,6 +1168,10 @@ def make_handler(
                 self._handle_learning_events_post(req_json)
                 return
 
+            if path == "/v1/learning/control":
+                self._handle_learning_control_post(req_json)
+                return
+
             if path == "/v1/clipboard":
                 if state.clipboard is None:
                     self._send_json(500, {"error": "跨端剪贴板同步未初始化"})
@@ -1200,6 +1205,64 @@ def make_handler(
                 return
 
             self._send_json(404, {"error": f"未知路径: {path}"})
+
+        def _handle_learning_control_post(self, req_json: Dict[str, Any]) -> None:
+            if state.learning is None:
+                self._send_json(500, {"error": "持续学习引擎未初始化"})
+                return
+            op = str(req_json.get("op", "") or req_json.get("action", "") or "").strip().lower()
+            code = str(req_json.get("code", "") or "").strip()
+            text = str(req_json.get("text", "") or "").strip()
+            prev_text = str(req_json.get("prev_text", "") or req_json.get("previous", "") or "").strip()
+            raw_device = req_json.get("device_id") or self.headers.get("X-TypeFlow-Client", "") or "control"
+            device_id = raw_device.strip() if isinstance(raw_device, str) and raw_device.strip() else "control"
+
+            if op == "pin":
+                if not code or not text:
+                    self._send_json(400, {"error": "pin 需要 code 与 text"})
+                    return
+                changed = state.learning.pin_item(code=code, text=text, device_id=device_id)
+            elif op == "unpin":
+                if not code:
+                    self._send_json(400, {"error": "unpin 需要 code"})
+                    return
+                changed = state.learning.unpin_item(code=code, text=text, device_id=device_id)
+            elif op == "demote":
+                if not code or not text:
+                    self._send_json(400, {"error": "demote 需要 code 与 text"})
+                    return
+                changed = state.learning.demote_item(code=code, text=text, device_id=device_id)
+            elif op == "reset":
+                if not text:
+                    self._send_json(400, {"error": "reset 需要 text"})
+                    return
+                changed = state.learning.reset_item(code=code, text=text, device_id=device_id)
+            elif op == "block_context":
+                if not prev_text or not text:
+                    self._send_json(400, {"error": "block_context 需要 prev_text 与 text"})
+                    return
+                changed = state.learning.block_context(prev_text=prev_text, text=text, device_id=device_id)
+            elif op == "block":
+                if not text:
+                    self._send_json(400, {"error": "block 需要 text"})
+                    return
+                changed = state.learning.block_item(code=code, text=text, device_id=device_id)
+            elif op == "unblock":
+                try:
+                    changed = state.learning.unblock_item(code, text)
+                except ValueError as e:
+                    self._send_json(400, {"error": str(e)})
+                    return
+            else:
+                self._send_json(400, {"error": f"不支持的 learning control op: {op}"})
+                return
+
+            self._send_json(200, {
+                "ok": True,
+                "op": op,
+                "changed": bool(changed),
+                "bundle_version": state.learning.bundle_version(),
+            })
 
         def _handle_learning_events_post(self, req_json: Dict[str, Any]) -> None:
             if state.learning is None:

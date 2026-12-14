@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -39,8 +40,20 @@ internal sealed class LocalSessionClock
     }
 }
 
+internal enum CandidateControlAction
+{
+    Pin,
+    Unpin,
+    Demote,
+    ResetDefault,
+    BlockContext,
+    BlockCode,
+    BlockWord
+}
+
 internal sealed record ComposingView(string Preedit, string[] Items, int Highlight, int Page,
-    System.Drawing.Rectangle Caret, Action<int> Pick, bool IsPrediction = false);
+    System.Drawing.Rectangle Caret, Action<int> Pick, bool IsPrediction = false,
+    Action<int, CandidateControlAction>? Control = null, Func<int, bool>? IsPinned = null, bool HasContext = false);
 
 public sealed partial class TsfIpcServer
 {
@@ -150,7 +163,180 @@ public sealed partial class TsfIpcServer
         EndPreedit(hideHud: true);
         ClearPredictions(hideHud: true);
         ClearLearning();
+        ResetSessionTrackers();
         clock.End();
+    }
+
+    private ComposingView BuildPredictionView(long seq, LocalTarget target, nint hwnd, nint service, System.Drawing.Rectangle caret)
+    {
+        return new ComposingView(predictionAnchor, predictions, -1, 0, caret, index =>
+        {
+            lock (_stateLock)
+            {
+                if (clock.Revision != seq || clock.Target != target || _focusedWindow() != hwnd ||
+                    index < 0 || index >= 9 || index >= predictions.Length) return;
+                Win32Api.PostMessage(service, Win32Api.WM_APP + 0x106, 0x30 + index, (nint)seq);
+            }
+        },
+        IsPrediction: true,
+        Control: (index, action) => HandleCandidateControl(seq, target, hwnd, service, caret, index, action, isPrediction: true),
+        IsPinned: null,
+        HasContext: !string.IsNullOrEmpty(predictionAnchor));
+    }
+
+    private ComposingView BuildComposingView(long seq, LocalTarget target, nint hwnd, nint service, System.Drawing.Rectangle caret)
+    {
+        bool hasContext = !string.IsNullOrEmpty(PrevContextString());
+        return new ComposingView(preedit, choices, highlight, page, caret, index =>
+        {
+            lock (_stateLock)
+            {
+                if (clock.Revision != seq || clock.Target != target || _focusedWindow() != hwnd ||
+                    index < 0 || index >= 9 || index >= choices.Length) return;
+                if (commandCapable) QueueCommand(index);
+                else Win32Api.PostMessage(service, Win32Api.WM_APP + 0x106, index, (nint)seq);
+            }
+        },
+        IsPrediction: false,
+        Control: (index, action) => HandleCandidateControl(seq, target, hwnd, service, caret, index, action, isPrediction: false),
+        IsPinned: index =>
+        {
+            lock (_stateLock)
+            {
+                return clock.Revision == seq && clock.Target == target &&
+                    index >= 0 && index < choices.Length &&
+                    LocalCandidateReranker.Shared.IsPinned(preedit, choices[index]);
+            }
+        },
+        HasContext: hasContext);
+    }
+
+    private void HandleCandidateControl(long seq, LocalTarget target, nint hwnd, nint service,
+        System.Drawing.Rectangle caret, int index, CandidateControlAction action, bool isPrediction)
+    {
+        ComposingView? refreshedView = null;
+        bool shouldHide = false;
+
+        lock (_stateLock)
+        {
+            if (clock.Revision != seq || clock.Target != target || _focusedWindow() != hwnd) return;
+            var cfg = ConfigStore.Shared.Config.Clone();
+            string text;
+            string code;
+            string prev;
+            if (isPrediction)
+            {
+                if (index < 0 || index >= predictions.Length) return;
+                text = predictions[index].Trim();
+                code = "";
+                prev = predictionAnchor;
+            }
+            else
+            {
+                if (index < 0 || index >= choices.Length) return;
+                text = choices[index].Trim();
+                code = LearningPolicy.Compact(preedit);
+                prev = PrevContextString();
+            }
+
+            if (text.Length is < 1 or > 120 || text.Any(char.IsControl) || LocalPrivacyGate.IsSensitive(text))
+                return;
+
+            string op;
+            string opCode = code;
+            string opPrev = "";
+            bool recordCorrectionMetric = false;
+
+            switch (action)
+            {
+                case CandidateControlAction.Pin when !isPrediction && code.Length > 0:
+                    op = "pin";
+                    break;
+                case CandidateControlAction.Unpin when !isPrediction && code.Length > 0:
+                    op = "unpin";
+                    break;
+                case CandidateControlAction.Demote when !isPrediction && code.Length > 0:
+                    op = "demote";
+                    recordCorrectionMetric = true;
+                    break;
+                case CandidateControlAction.ResetDefault when !isPrediction && code.Length > 0:
+                    op = "reset";
+                    recordCorrectionMetric = true;
+                    break;
+                case CandidateControlAction.BlockContext when prev.Length > 0:
+                    op = "block_context";
+                    opCode = "";
+                    opPrev = prev;
+                    recordCorrectionMetric = true;
+                    break;
+                case CandidateControlAction.BlockCode when !isPrediction && code.Length > 0:
+                    op = "block";
+                    recordCorrectionMetric = true;
+                    break;
+                case CandidateControlAction.BlockWord:
+                    op = "block";
+                    opCode = "";
+                    recordCorrectionMetric = true;
+                    break;
+                default:
+                    return;
+            }
+
+            // Updates LocalCandidateReranker.Shared synchronously before awaiting host sync/queue.
+            _ = LearningSyncManager.Shared.ApplyControlAsync(cfg, op, opCode, text, opPrev);
+            if (recordCorrectionMetric)
+                TypingMetricsStore.Shared.RecordLearnedCorrectionOrBlock();
+
+            if (isPrediction)
+            {
+                predictions = predictions.Where(p => !string.Equals(p.Trim(), text, StringComparison.Ordinal)).ToArray();
+                if (predictions.Length == 0)
+                {
+                    ClearPredictions(hideHud: false);
+                    shouldHide = true;
+                }
+                else
+                {
+                    refreshedView = BuildPredictionView(seq, target, hwnd, service, caret);
+                }
+            }
+            else
+            {
+                if (action is CandidateControlAction.BlockCode or CandidateControlAction.BlockWord)
+                {
+                    var nextChoices = new List<string>(choices.Length);
+                    var nextIndices = new List<int>(indices.Length);
+                    for (int i = 0; i < choices.Length; i++)
+                    {
+                        if (string.Equals(choices[i].Trim(), text, StringComparison.Ordinal)) continue;
+                        nextChoices.Add(choices[i]);
+                        if (i < indices.Length) nextIndices.Add(indices[i]);
+                    }
+                    choices = nextChoices.ToArray();
+                    indices = nextIndices.ToArray();
+                }
+                else if (choices.Length > 1)
+                {
+                    bool personalize = cfg.EnableLearning && learningCategory.Length > 0 &&
+                        LearningPolicy.AllowsText(cfg, preedit, previous);
+                    var order = LocalCandidateReranker.Shared.Rank(
+                        choices, preedit, previous, personalize ? sessionHints : null,
+                        learningCategory, personalize, term => LearningPolicy.AllowsText(cfg, term),
+                        prevContext: PrevContextString());
+                    choices = order.Select(i => choices[i]).ToArray();
+                    indices = order.Select(i => i < indices.Length ? indices[i] : -2).ToArray();
+                }
+
+                highlight = choices.Length == 0 ? 0 : Math.Clamp(highlight, 0, choices.Length - 1);
+                if (choices.Length == 0)
+                    shouldHide = true;
+                else
+                    refreshedView = BuildComposingView(seq, target, hwnd, service, caret);
+            }
+        }
+
+        if (shouldHide) HideHud?.Invoke();
+        else if (refreshedView != null) ShowComposing?.Invoke(refreshedView);
     }
 
     // Return must reach the schema's commit_raw_input binding, even with a highlighted choice.
@@ -216,9 +402,18 @@ public sealed partial class TsfIpcServer
             DiscardCommand(endSession: false);
             if (key < 0) { ResetLocal(); return "{}"; }
             Diagnostics.Observe(CompatibilitySignal.LocalRequest, hwnd, _activePid, service);
-            if (changed) { EndPreedit(); ClearPredictions(hideHud: true); ClearLearning(); }
+            if (changed) { EndPreedit(); ClearPredictions(hideHud: true); ClearLearning(); ResetSessionTrackers(); }
             if (preedit.Length == 0)
             {
+                if (key == 0xff08)
+                {
+                    misselectionTracker.RecordBackspace();
+                    ConsecutivePhraseTracker.Shared.ResetChain();
+                }
+                else if (key is 0xff50 or 0xff51 or 0xff52 or 0xff53 or 0xff54 or 0xff55 or 0xff56 or 0xff57)
+                {
+                    ResetSessionTrackers();
+                }
                 int rawPrev = GetInt32Property(root, "prevChar", 0);
                 compositionPrevChar = rawPrev is > 0 and <= 0xFFFF ? (char)rawPrev : '\0';
             }
@@ -229,7 +424,12 @@ public sealed partial class TsfIpcServer
                 char prevChar = compositionPrevChar;
                 if (learn && rawText.Length > 0)
                     PrepareLearning(seq, hwnd, rawText, edge, original);
-                else if (key != 0xff08) ClearLearning();
+                else if (key != 0xff08)
+                {
+                    ClearLearning();
+                    if (key is not (>= 0x10030 and < 0x10039))
+                        ResetSessionTrackers();
+                }
                 var cfg = ConfigStore.Shared.Config;
                 string emitText = cfg.AddCjkSpacing && caretBack == 0 && rawText.Length > 0
                     ? OfflineTools.ApplyCjkSpacing(rawText, prevChar)
@@ -244,8 +444,16 @@ public sealed partial class TsfIpcServer
                 {
                     bool predictPersonal = cfg.EnableLearning && learningCategory.Length > 0 &&
                         LearningPolicy.AllowsText(cfg, rawText, preedit);
-                    nextPreds = NextWordPredictor.Predict(rawText, LocalCandidateReranker.Shared, sessionHints,
+                    var predContext = BuildPredictionContext(rawText);
+                    var predSw = Stopwatch.StartNew();
+                    nextPreds = NextWordPredictor.Predict(predContext, LocalCandidateReranker.Shared, sessionHints,
                         learningCategory, 5, predictPersonal, term => LearningPolicy.AllowsText(cfg, term));
+                    predSw.Stop();
+                    if (predictPersonal && nextPreds.Length > 0)
+                    {
+                        TypingMetricsStore.Shared.RecordCandidateGeneration(
+                            "", predContext, nextPreds[0], predSw.Elapsed.TotalMilliseconds, hadInitialsRecall: false);
+                    }
                 }
 
                 if (nextPreds.Length > 0)
@@ -253,15 +461,7 @@ public sealed partial class TsfIpcServer
                     EndPreedit(hideHud: false);
                     predictions = nextPreds;
                     predictionAnchor = rawText;
-                    ShowComposing?.Invoke(new ComposingView(rawText, predictions, -1, 0, caret, index =>
-                    {
-                        lock (_stateLock)
-                        {
-                            if (clock.Revision != seq || clock.Target != target || _focusedWindow() != hwnd ||
-                                index < 0 || index >= 9 || index >= predictions.Length) return;
-                            Win32Api.PostMessage(service, Win32Api.WM_APP + 0x106, 0x30 + index, (nint)seq);
-                        }
-                    }, IsPrediction: true));
+                    ShowComposing?.Invoke(BuildPredictionView(seq, target, hwnd, service, caret));
                 }
                 else
                 {
@@ -285,16 +485,7 @@ public sealed partial class TsfIpcServer
                 _rime.SetComposing(true);
                 var signal = PrepareCommandPage(GetBoolProperty(root, "candidateUI", false) &&
                                                 GetBoolProperty(root, "commandV1", false));
-                var view = new ComposingView(preedit, choices, highlight, page, caret, index =>
-                {
-                    lock (_stateLock)
-                    {
-                        if (clock.Revision != seq || clock.Target != target || _focusedWindow() != hwnd ||
-                            index < 0 || index >= 9 || index >= choices.Length) return;
-                        if (commandCapable) QueueCommand(index);
-                        else Win32Api.PostMessage(service, Win32Api.WM_APP + 0x106, index, (nint)seq);
-                    }
-                });
+                var view = BuildComposingView(seq, target, hwnd, service, caret);
                 if (GetBoolProperty(root, "candidateUI", false))
                 {
                     deferredView = view;
@@ -435,10 +626,12 @@ public sealed partial class TsfIpcServer
             var hints = personalize ? sessionHints : null;
             bool Allowed(string value) => LearningPolicy.AllowsText(settings, value);
             var ranker = LocalCandidateReranker.Shared;
+            var prevCtx = PrevContextString();
             // Keep mixed-case names selectable as one literal unit.
             bool literal = page == 0 && preedit.Any(char.IsAsciiLetterUpper) && preedit.All(char.IsAsciiLetter);
+            var rankSw = Stopwatch.StartNew();
             (choices, indices) = ranker.RankPage(state.Items, preedit, previous, hints, learningCategory,
-                personalize, Allowed, recall: page == 0 && !literal);
+                personalize, Allowed, recall: page == 0 && !literal, prevContext: prevCtx);
             if (literal)
             {
                 indices = [-1, .. indices.Where(i => state.Items[i] != preedit).Take(8)];
@@ -455,6 +648,15 @@ public sealed partial class TsfIpcServer
                 !ranker.IsBlocked(preedit, next.Word) && !ranker.IsBlocked("", previous) &&
                 LearningPolicy.AllowsText(settings, next.Code, next.Word))
             { choices = [.. choices, next.Word]; indices = [.. indices, -1]; }
+            rankSw.Stop();
+            if (personalize && choices.Length > 0)
+            {
+                bool isInitialsQuery = page == 0 && !literal &&
+                    TypingMetricsStore.ClassifyMode(preedit, choices[0]) == InputModeBucket.Initials;
+                bool hadInitialsRecall = isInitialsQuery && indices.Contains(-2);
+                TypingMetricsStore.Shared.RecordCandidateGeneration(
+                    preedit, prevCtx, choices[0], rankSw.Elapsed.TotalMilliseconds, hadInitialsRecall);
+            }
             return Show(state.Commit);
         }
     }

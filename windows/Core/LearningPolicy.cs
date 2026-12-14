@@ -37,9 +37,36 @@ internal static class LearningPolicy
             ? new { type = "ai_fix", outcome, raw_code = code, accepted } : null;
     }
 
-    internal static bool CanUpload(TypeFlowConfig c, JsonElement item) =>
-        c.EnableLearningUpload && item.TryGetProperty("type", out var kind) &&
-        (kind.GetString() != "ai_fix" || c.EnableAiFeedback &&
-            item.TryGetProperty("outcome", out var outcome) && outcome.GetString() == "accepted_other") &&
-        AllowsText(c, LearningSyncManager.TextFields(item).ToArray());
+    internal static bool CanUpload(TypeFlowConfig c, JsonElement item)
+    {
+        if (!c.EnableLearningUpload || !item.TryGetProperty("type", out var kind) || kind.ValueKind != JsonValueKind.String)
+            return false;
+        var type = kind.GetString();
+        if (string.IsNullOrWhiteSpace(type)) return false;
+        if (type == "ai_fix")
+        {
+            if (!c.EnableAiFeedback || !item.TryGetProperty("outcome", out var outcome) ||
+                outcome.GetString() != "accepted_other")
+                return false;
+        }
+        else if (type == "misselect")
+        {
+            var code = item.TryGetProperty("code", out var cProp) && cProp.ValueKind == JsonValueKind.String
+                ? Compact(cProp.GetString() ?? "") : "";
+            var wrong = item.TryGetProperty("wrong_text", out var wProp) && wProp.ValueKind == JsonValueKind.String
+                ? (wProp.GetString() ?? "").Trim() : "";
+            var right = item.TryGetProperty("right_text", out var rProp) && rProp.ValueKind == JsonValueKind.String
+                ? (rProp.GetString() ?? "").Trim() : "";
+            if (!ValidCode(code) || wrong.Length == 0 || right.Length == 0 || wrong == right)
+                return false;
+        }
+        else if (type == "explicit")
+        {
+            var op = item.TryGetProperty("op", out var opProp) && opProp.ValueKind == JsonValueKind.String
+                ? (opProp.GetString() ?? "").Trim().ToLowerInvariant() : "";
+            if (op is not ("pin" or "unpin" or "demote" or "reset" or "block_context" or "block" or "delete"))
+                return false;
+        }
+        return AllowsText(c, LearningSyncManager.TextFields(item).ToArray());
+    }
 }

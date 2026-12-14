@@ -141,16 +141,190 @@ public final class HostSyncClient: ObservableObject {
         lastTypingUptime = ProcessInfo.processInfo.systemUptime
     }
 
-    func recordCommit(code: String, text: String, rank: Int, top1: String, prevText: String, bundleID: String?) {
-        guard let compact = ShortLearning.code(code), ShortLearning.word(text),
-              config.permitsLearning([code, text, top1], context: prevText, bundleID: bundleID),
+    private static func isPureCJK(_ text: String) -> Bool {
+        !text.isEmpty && text.unicodeScalars.allSatisfy { (0x4E00...0x9FFF).contains($0.value) }
+    }
+
+    private static func isValidLearningTerm(_ text: String) -> Bool {
+        if ShortLearning.word(text) { return true }
+        return !isPureCJK(text) && MixedInputHelper.isValidPersonalTerm(text)
+    }
+
+    private static func validPrevContext(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var scalars: [UnicodeScalar] = []
+        for scalar in trimmed.unicodeScalars.reversed() {
+            if (0x4E00...0x9FFF).contains(scalar.value) {
+                scalars.append(scalar)
+                if scalars.count == 12 { break }
+            } else {
+                break
+            }
+        }
+        guard (2...12).contains(scalars.count) else { return "" }
+        return String(String.UnicodeScalarView(scalars.reversed()))
+    }
+
+    func recordCommit(
+        code: String,
+        text: String,
+        rank: Int,
+        top1: String = "",
+        prevText: String,
+        prevContext: String = "",
+        bundleID: String?
+    ) {
+        guard let compact = ShortLearning.code(code), Self.isValidLearningTerm(text),
+              config.permitsLearning([code, text, top1], context: prevContext.isEmpty ? prevText : prevContext, bundleID: bundleID),
               !reranker.isBlocked(code: compact, text: text) else { return }
+        if !reranker.isPinned(code: compact, text: text) && MixedInputHelper.isShortASCIIGuarded(code: compact, text: text) {
+            return
+        }
+        let prev = ShortLearning.word(prevText, limit: 6) && !reranker.isBlocked(text: prevText) ? prevText : ""
+        let rawCtx = Self.validPrevContext(prevContext)
+        let ctx = !rawCtx.isEmpty && !reranker.isBlocked(text: rawCtx) ? rawCtx : ""
+        let cleanTop1 = Self.isValidLearningTerm(top1) ? top1 : ""
+        let category = MacAppCategory.classify(bundleID)
+        if config.enableLocalLearning {
+            reranker.recordLocalCommit(
+                code: compact,
+                text: text,
+                rank: rank,
+                prevText: prev,
+                top1: cleanTop1,
+                prevContext: ctx,
+                category: category
+            )
+        }
+        var fields: [String: Any] = [
+            "type": "commit",
+            "code": compact,
+            "text": text,
+            "rank": max(1, rank),
+            "top1": cleanTop1,
+            "prev_text": prev
+        ]
+        if !ctx.isEmpty {
+            fields["prev_context"] = ctx
+        }
+        enqueue(fields, bundleID: bundleID)
+    }
+
+    public func recordMisselect(
+        code: String,
+        wrongText: String,
+        rightText: String,
+        wrongRank: Int,
+        rightRank: Int,
+        prevText: String,
+        bundleID: String
+    ) {
+        let bundleOpt: String? = bundleID.isEmpty ? nil : bundleID
+        let cleanWrong = wrongText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRight = rightText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let compact = ShortLearning.code(code),
+              !cleanWrong.isEmpty, !cleanRight.isEmpty, cleanWrong != cleanRight,
+              Self.isValidLearningTerm(cleanWrong), Self.isValidLearningTerm(cleanRight),
+              config.permitsLearning([code, cleanWrong, cleanRight], context: prevText, bundleID: bundleOpt),
+              !LocalPrivacyRedactor.shouldDropEvent(fields: [code, cleanWrong, cleanRight], contextHint: prevText, bundleID: bundleOpt) else {
+            return
+        }
         let prev = ShortLearning.word(prevText, limit: 6) && !reranker.isBlocked(text: prevText) ? prevText : ""
         if config.enableLocalLearning {
-            reranker.recordLocalCommit(code: compact, text: text, rank: rank, prevText: prev)
+            reranker.recordLocalMisselect(
+                code: compact,
+                wrongText: cleanWrong,
+                rightText: cleanRight,
+                wrongRank: max(1, wrongRank),
+                prevText: prev,
+                category: MacAppCategory.classify(bundleOpt)
+            )
         }
-        enqueue(["type": "commit", "code": compact, "text": text, "rank": max(1, rank),
-                 "top1": ShortLearning.word(top1) ? top1 : "", "prev_text": prev], bundleID: bundleID)
+        enqueue([
+            "type": "misselect",
+            "code": compact,
+            "wrong_text": cleanWrong,
+            "right_text": cleanRight,
+            "wrong_rank": max(1, wrongRank),
+            "right_rank": max(1, rightRank),
+            "prev_text": prev
+        ], bundleID: bundleOpt)
+    }
+
+    public func sendControl(
+        op: String,
+        code: String = "",
+        text: String = "",
+        prevText: String = "",
+        bundleID: String = "",
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        let cleanOp = op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanCode = ShortLearning.code(code) ?? ""
+        let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPrev = prevText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bundleOpt: String? = bundleID.isEmpty ? nil : bundleID
+
+        guard !cleanOp.isEmpty,
+              !LocalPrivacyRedactor.shouldDropEvent(fields: [cleanCode, cleanText, cleanPrev], contextHint: cleanPrev, bundleID: bundleOpt) else {
+            completion?(false)
+            return
+        }
+
+        let queueableOps: Set<String> = ["pin", "unpin", "demote", "reset", "block_context", "block"]
+        let enqueueFallback = { [weak self] in
+            guard let self, queueableOps.contains(cleanOp) else { return }
+            var event: [String: Any] = ["type": "explicit", "op": cleanOp]
+            if !cleanCode.isEmpty { event["code"] = cleanCode }
+            if !cleanText.isEmpty { event["text"] = cleanText }
+            if !cleanPrev.isEmpty { event["prev_text"] = cleanPrev }
+            self.enqueue(event, bundleID: bundleOpt)
+        }
+
+        let snapshot = config
+        guard let base = HostEndpoint.base(snapshot.hostServerURL) else {
+            enqueueFallback()
+            completion?(false)
+            return
+        }
+
+        let url = base.appendingPathComponent("v1/learning/control")
+        var req = authorizedRequest(url: url, method: "POST", token: snapshot.hostAccessToken)
+        let body: [String: Any] = [
+            "op": cleanOp,
+            "code": cleanCode,
+            "text": cleanText,
+            "prev_text": cleanPrev,
+            "device_id": deviceID
+        ]
+        guard let encoded = try? JSONSerialization.data(withJSONObject: body) else {
+            enqueueFallback()
+            completion?(false)
+            return
+        }
+        req.httpBody = encoded
+
+        Task { @MainActor [weak self] in
+            guard let self else {
+                completion?(false)
+                return
+            }
+            do {
+                let (data, response) = try await self.session.data(for: req)
+                if let http = response as? HTTPURLResponse,
+                   (200...299).contains(http.statusCode),
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   json["ok"] as? Bool != false {
+                    completion?(true)
+                    return
+                }
+            } catch {
+                // Network unreachable or offline: fall back to queuing explicit event
+            }
+            enqueueFallback()
+            completion?(false)
+        }
     }
 
     func recordRetype(abandonedCode: String, finalCode: String, finalText: String, prevText: String, bundleID: String?) {
@@ -444,11 +618,33 @@ public final class HostSyncClient: ObservableObject {
                 result[id] = max(result[id] ?? 0, deletedAt)
             }
         }
+        let pinnedUnigrams = json["pinned_unigrams"] as? [String: String]
+        let speculativeUnigrams = json["speculative_unigrams"] as? [String: [String]]
+        let demotedUnigrams = json["demoted_unigrams"] as? [String: [[Any]]]
+        let resetStamps: [String: Int]? = (json["reset_stamps"] as? [String: Any])?.reduce(into: [String: Int]()) { acc, pair in
+            if let num = pair.value as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+                acc[pair.key] = num.intValue
+            }
+        }
+        let shortTermUnigrams = json["short_term_unigrams"] as? [String: [[Any]]]
+        let contextNgrams = json["context_ngrams"] as? [String: [[Any]]]
+        let sceneUnigrams = json["scene_unigrams"] as? [String: [String: [[Any]]]]
+        let mixedTerms = json["mixed_terms"] as? [String: [[Any]]]
+
         reranker.applySyncedBundle(
             version: remoteVer,
             unigramBoost: unigrams,
             contextBigrams: bigrams,
-            tombstones: tombstones, legacyDeletedIDs: json["deleted_ids"] as? [String]
+            tombstones: tombstones,
+            legacyDeletedIDs: json["deleted_ids"] as? [String],
+            pinnedUnigrams: pinnedUnigrams,
+            speculativeUnigrams: speculativeUnigrams,
+            demotedUnigrams: demotedUnigrams,
+            resetStamps: resetStamps,
+            shortTermUnigrams: shortTermUnigrams,
+            contextNgrams: contextNgrams,
+            sceneUnigrams: sceneUnigrams,
+            mixedTerms: mixedTerms
         )
 
         let dictYAML = json["rime_user_dict_yaml"] as? String

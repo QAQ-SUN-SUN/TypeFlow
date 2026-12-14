@@ -67,6 +67,16 @@ enum KeyboardBarState {
     case error(message: String)
 }
 
+enum CandidateControlAction: Equatable {
+    case pin
+    case unpin
+    case demote
+    case resetDefault
+    case blockContext
+    case blockCode
+    case blockWord
+}
+
 // MARK: - Shared Palette (Zero Offscreen Shadows, 1:1 Native iOS Colors)
 
 private struct NativePalette {
@@ -1809,6 +1819,9 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
     var onRevertAI: (() -> Void)?
     var onCancelAI: (() -> Void)?
     var onDismissError: (() -> Void)?
+    var onControlCandidate: ((Int, CandidateControlAction) -> Void)?
+    var isCandidatePinned: ((Int) -> Bool)?
+    var hasContextForControl: Bool = false
 
     private let row1 = ["q","w","e","r","t","y","u","i","o","p"]
     private let row2 = ["a","s","d","f","g","h","j","k","l"]
@@ -1897,6 +1910,20 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
     private let statusSpinner = UIActivityIndicatorView(style: .medium)
     private let statusLabel = UILabel()
     private let statusActionBtn = UIButton(type: .system)
+
+    // Inline long-press candidate control overlay (pure UIKit inside header, no UIAlertController)
+    private struct CandidateControlSession {
+        let index: Int
+        let title: String
+        let isPredictionMode: Bool
+    }
+    private let candidateControlOverlay = UIView()
+    private let controlTitleLabel = UILabel()
+    private let controlScrollView = UIScrollView()
+    private let controlButtonsStack = UIStackView()
+    private var activeControlSession: CandidateControlSession?
+    private var controlActionBindings: [Int: CandidateControlAction] = [:]
+    private let controlHaptic = UIImpactFeedbackGenerator(style: .light)
 
     // Unified 4-row keyboard canvas + T9 overlay
     private let keyboardCanvas = NativeKeyboardCanvasView()
@@ -2031,6 +2058,9 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         candidateCollection.delegate = self
         candidateCollection.register(CandidateChipCell.self, forCellWithReuseIdentifier: CandidateChipCell.reuseID)
         disableScrollEdgeEffects(candidateCollection)
+        let stripLongPress = UILongPressGestureRecognizer(target: self, action: #selector(handleCandidateLongPress(_:)))
+        stripLongPress.minimumPressDuration = 0.45
+        candidateCollection.addGestureRecognizer(stripLongPress)
         headerContainer.addSubview(candidateCollection)
 
         expandDivider.isHidden = true
@@ -2053,32 +2083,94 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         statusBanner.addSubview(statusActionBtn)
         headerContainer.addSubview(statusBanner)
 
+        // Inline candidate control overlay (sits over headerContainer when long-pressing a candidate)
+        candidateControlOverlay.isHidden = true
+        candidateControlOverlay.layer.cornerRadius = 8
+        candidateControlOverlay.layer.cornerCurve = .continuous
+        candidateControlOverlay.layer.borderWidth = 0.5
+        controlTitleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        controlTitleLabel.lineBreakMode = .byTruncatingTail
+        candidateControlOverlay.addSubview(controlTitleLabel)
+
+        controlScrollView.showsHorizontalScrollIndicator = false
+        controlScrollView.delaysContentTouches = false
+        disableScrollEdgeEffects(controlScrollView)
+        controlButtonsStack.axis = .horizontal
+        controlButtonsStack.alignment = .center
+        controlButtonsStack.spacing = 6
+        controlScrollView.addSubview(controlButtonsStack)
+        candidateControlOverlay.addSubview(controlScrollView)
+        headerContainer.addSubview(candidateControlOverlay)
+
         // 2. Unified 4-row keyboard canvas (covers ALL 4 rows with zero dead pixels!)
         keyboardCanvas.onKeyDownFeedback = { [weak self] in self?.onLetterDownFeedback?() }
         keyboardCanvas.onCommitKey = { [weak self] key in
             guard let self else { return }
+            self.dismissCandidateControlBar()
             if self.keyboardPage != .letters { self.onCommitSymbol?(key, false) } else { self.onCommitLetter?(key) }
         }
         keyboardCanvas.onLeftModifierTap = { [weak self] in self?.onShiftOrPunctToggle?() }
-        keyboardCanvas.onDeleteOne = { [weak self] in self?.onDeleteOne?() }
-        keyboardCanvas.onDeleteWordSwipe = { [weak self] in self?.onDeleteWordSwipe?() }
-        keyboardCanvas.onToggleSymbols = { [weak self] in self?.onToggleSymbols?() }
-        keyboardCanvas.onToggleLang = { [weak self] in self?.onToggleChineseEnglish?() }
-        keyboardCanvas.onNextKeyboard = { [weak self] in self?.onNextKeyboard?() }
-        keyboardCanvas.onSpaceTap = { [weak self] in self?.onSpaceTap?() }
+        keyboardCanvas.onDeleteOne = { [weak self] in
+            self?.dismissCandidateControlBar()
+            self?.onDeleteOne?()
+        }
+        keyboardCanvas.onDeleteWordSwipe = { [weak self] in
+            self?.dismissCandidateControlBar()
+            self?.onDeleteWordSwipe?()
+        }
+        keyboardCanvas.onToggleSymbols = { [weak self] in
+            self?.dismissCandidateControlBar()
+            self?.onToggleSymbols?()
+        }
+        keyboardCanvas.onToggleLang = { [weak self] in
+            self?.dismissCandidateControlBar()
+            self?.onToggleChineseEnglish?()
+        }
+        keyboardCanvas.onNextKeyboard = { [weak self] in
+            self?.dismissCandidateControlBar()
+            self?.onNextKeyboard?()
+        }
+        keyboardCanvas.onSpaceTap = { [weak self] in
+            self?.dismissCandidateControlBar()
+            self?.onSpaceTap?()
+        }
         keyboardCanvas.onSpaceMoveCursor = { [weak self] delta in self?.onSpaceMoveCursor?(delta) }
         keyboardCanvas.onSpaceStartTrackpad = { [weak self] in self?.onSpaceStartTrackpad?() }
-        keyboardCanvas.onReturnTap = { [weak self] in self?.onReturnTap?() }
+        keyboardCanvas.onReturnTap = { [weak self] in
+            self?.dismissCandidateControlBar()
+            self?.onReturnTap?()
+        }
         addSubview(keyboardCanvas)
 
         // T9 grid sits above upper 3 rows of keyboardCanvas when active (bottom row stays unified)
-        t9Grid.onDigit = { [weak self] d in self?.onT9Digit?(d) }
-        t9Grid.onSymbol = { [weak self] s in self?.onCommitSymbol?(s, true) }
-        t9Grid.onSelectSyllable = { [weak self] s in self?.onSelectT9Syllable?(s) }
-        t9Grid.onDeleteOne = { [weak self] in self?.onDeleteOne?() }
-        t9Grid.onDeleteWordSwipe = { [weak self] in self?.onDeleteWordSwipe?() }
-        t9Grid.onClearOrPeriod = { [weak self] in self?.onClearOrPeriod?() }
-        t9Grid.onAIConvert = { [weak self] in self?.onTriggerAction?(.convert) }
+        t9Grid.onDigit = { [weak self] d in
+            self?.dismissCandidateControlBar()
+            self?.onT9Digit?(d)
+        }
+        t9Grid.onSymbol = { [weak self] s in
+            self?.dismissCandidateControlBar()
+            self?.onCommitSymbol?(s, true)
+        }
+        t9Grid.onSelectSyllable = { [weak self] s in
+            self?.dismissCandidateControlBar()
+            self?.onSelectT9Syllable?(s)
+        }
+        t9Grid.onDeleteOne = { [weak self] in
+            self?.dismissCandidateControlBar()
+            self?.onDeleteOne?()
+        }
+        t9Grid.onDeleteWordSwipe = { [weak self] in
+            self?.dismissCandidateControlBar()
+            self?.onDeleteWordSwipe?()
+        }
+        t9Grid.onClearOrPeriod = { [weak self] in
+            self?.dismissCandidateControlBar()
+            self?.onClearOrPeriod?()
+        }
+        t9Grid.onAIConvert = { [weak self] in
+            self?.dismissCandidateControlBar()
+            self?.onTriggerAction?(.convert)
+        }
         t9Grid.isHidden = true
         addSubview(t9Grid)
 
@@ -2092,6 +2184,9 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         expandedGridCollection.delegate = self
         expandedGridCollection.register(ExpandedCandidateCell.self, forCellWithReuseIdentifier: ExpandedCandidateCell.reuseID)
         disableScrollEdgeEffects(expandedGridCollection)
+        let gridLongPress = UILongPressGestureRecognizer(target: self, action: #selector(handleCandidateLongPress(_:)))
+        gridLongPress.minimumPressDuration = 0.45
+        expandedGridCollection.addGestureRecognizer(gridLongPress)
         expandedPanel.addSubview(expandedGridCollection)
         addSubview(expandedPanel)
 
@@ -2116,6 +2211,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
 
     // Fast path for live pinyin text updates (0.01ms, zero view rebuilds, zero flicker)
     func updateComposingDisplayImmediately(_ displayText: String) {
+        dismissCandidateControlBar()
         let wasComposing = hasActiveComposing
         hasActiveComposing = !displayText.isEmpty
         if !displayText.isEmpty {
@@ -2246,6 +2342,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
 
             statusBanner.backgroundColor = p.pillFill
             statusActionBtn.setTitleColor(p.secondaryLabel, for: .normal)
+            styleCandidateControlOverlay(palette: p)
 
             // Update header mode & collection view (diff-guarded to eliminate rapid-typing reload flicker)
             let canExpand: Bool
@@ -2300,6 +2397,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
             case .loading(let action, let preview):
                 canExpand = false
                 isCandidatesExpanded = false
+                dismissCandidateControlBar()
                 idleToolsRow.isHidden = true
                 composingMetaRow.isHidden = true
                 aiReadyMetaRow.isHidden = true
@@ -2315,6 +2413,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
             case .ready(let candidates, let selectedIndex, let latencyMs):
                 canExpand = candidates.count > 1
                 if !canExpand { isCandidatesExpanded = false }
+                dismissCandidateControlBar()
                 idleToolsRow.isHidden = true
                 composingMetaRow.isHidden = true
                 aiReadyMetaRow.isHidden = false
@@ -2334,6 +2433,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
             case .error(let message):
                 canExpand = false
                 isCandidatesExpanded = false
+                dismissCandidateControlBar()
                 idleToolsRow.isHidden = true
                 composingMetaRow.isHidden = true
                 aiReadyMetaRow.isHidden = true
@@ -2482,6 +2582,9 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         statusSpinner.center = CGPoint(x: 18, y: bh / 2)
         statusLabel.frame = CGRect(x: spinnerX, y: 2, width: bw - spinnerX - 52, height: bh - 4)
 
+        candidateControlOverlay.frame = CGRect(x: 0, y: 1, width: hw, height: headerH - 2)
+        layoutCandidateControlOverlay()
+
         // Unified canvas fills 100% of the lower keyboard area (y = 50 .. bounds.height) — ZERO dead pixels!
         let canvasTop = topPad + headerH
         let lowerFrame = CGRect(x: 0, y: canvasTop, width: w, height: max(210, bounds.height - canvasTop))
@@ -2496,6 +2599,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
     // MARK: - Actions
 
     @objc private func tapToggleExpandCandidates() {
+        dismissCandidateControlBar()
         keyboardCanvas.flushPendingTouches()
         isCandidatesExpanded.toggle()
         refreshAppearanceAndData()
@@ -2505,17 +2609,152 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         }
     }
 
-    @objc private func tapConvert() { keyboardCanvas.flushPendingTouches(); onTriggerAction?(.convert) }
-    @objc private func tapPolish() { keyboardCanvas.flushPendingTouches(); onTriggerAction?(.polish) }
-    @objc private func tapTranslate() { keyboardCanvas.flushPendingTouches(); onTriggerAction?(.translate) }
-    @objc private func tapClipboard() { keyboardCanvas.flushPendingTouches(); onToggleClipboard?() }
-    @objc private func tapPreview() { onTogglePreview?() }
-    @objc private func tapLayout() { onToggleLayout?() }
-    @objc private func tapScheme() { onCycleScheme?() }
-    @objc private func tapModel() { onCycleModel?() }
-    @objc private func tapImport() { onImportConfig?() }
-    @objc private func tapClearComposing() { onClearComposing?() }
-    @objc private func tapRevert() { onRevertAI?() }
+    @objc private func tapConvert() { dismissCandidateControlBar(); keyboardCanvas.flushPendingTouches(); onTriggerAction?(.convert) }
+    @objc private func tapPolish() { dismissCandidateControlBar(); keyboardCanvas.flushPendingTouches(); onTriggerAction?(.polish) }
+    @objc private func tapTranslate() { dismissCandidateControlBar(); keyboardCanvas.flushPendingTouches(); onTriggerAction?(.translate) }
+    @objc private func tapClipboard() { dismissCandidateControlBar(); keyboardCanvas.flushPendingTouches(); onToggleClipboard?() }
+    @objc private func tapPreview() { dismissCandidateControlBar(); onTogglePreview?() }
+    @objc private func tapLayout() { dismissCandidateControlBar(); onToggleLayout?() }
+    @objc private func tapScheme() { dismissCandidateControlBar(); onCycleScheme?() }
+    @objc private func tapModel() { dismissCandidateControlBar(); onCycleModel?() }
+    @objc private func tapImport() { dismissCandidateControlBar(); onImportConfig?() }
+    @objc private func tapClearComposing() { dismissCandidateControlBar(); onClearComposing?() }
+    @objc private func tapRevert() { dismissCandidateControlBar(); onRevertAI?() }
+
+    // MARK: - Inline Long-Press Candidate Control Bar
+
+    func dismissCandidateControlBar() {
+        guard activeControlSession != nil || !candidateControlOverlay.isHidden else { return }
+        activeControlSession = nil
+        controlActionBindings.removeAll()
+        candidateControlOverlay.isHidden = true
+    }
+
+    private func styleCandidateControlOverlay(palette p: NativePalette) {
+        candidateControlOverlay.backgroundColor = p.isDark
+            ? UIColor(white: 0.16, alpha: 0.97)
+            : UIColor(white: 0.98, alpha: 0.98)
+        candidateControlOverlay.layer.borderColor = p.separator.cgColor
+        controlTitleLabel.textColor = p.labelColor
+    }
+
+    private func layoutCandidateControlOverlay() {
+        let ow = candidateControlOverlay.bounds.width
+        let oh = candidateControlOverlay.bounds.height
+        guard ow > 20, oh > 10 else { return }
+        let titleH: CGFloat = 17
+        controlTitleLabel.frame = CGRect(x: 8, y: 2, width: max(20, ow - 16), height: titleH)
+        let scrollY = titleH + 3
+        let scrollH = max(24, oh - scrollY - 2)
+        controlScrollView.frame = CGRect(x: 6, y: scrollY, width: max(20, ow - 12), height: scrollH)
+        let fitted = controlButtonsStack.systemLayoutSizeFitting(
+            CGSize(width: UIView.layoutFittingCompressedSize.width, height: scrollH),
+            withHorizontalFittingPriority: .fittingSizeLevel,
+            verticalFittingPriority: .required
+        )
+        controlButtonsStack.frame = CGRect(x: 0, y: 0, width: max(fitted.width, 10), height: scrollH)
+        controlScrollView.contentSize = CGSize(width: max(fitted.width + 6, controlScrollView.bounds.width), height: scrollH)
+    }
+
+    @objc private func handleCandidateLongPress(_ recognizer: UILongPressGestureRecognizer) {
+        guard recognizer.state == .began,
+              let cv = recognizer.view as? UICollectionView else { return }
+        let pt = recognizer.location(in: cv)
+        guard let indexPath = cv.indexPathForItem(at: pt) else { return }
+
+        let idx = indexPath.item
+        switch stripMode {
+        case .localCandidates(let list):
+            guard list.indices.contains(idx) else { return }
+            showCandidateControlBar(index: idx, title: list[idx].text, isPredictionMode: false)
+        case .idleStrip(let preds, _):
+            guard idx < preds.count else { return }
+            showCandidateControlBar(index: idx, title: preds[idx], isPredictionMode: true)
+        case .aiCandidates:
+            return
+        }
+    }
+
+    private func showCandidateControlBar(index: Int, title: String, isPredictionMode: Bool) {
+        if ConfigStore.shared.config.enableHaptics {
+            controlHaptic.prepare()
+            controlHaptic.impactOccurred()
+        }
+
+        activeControlSession = CandidateControlSession(index: index, title: title, isPredictionMode: isPredictionMode)
+        controlActionBindings.removeAll()
+        for view in controlButtonsStack.arrangedSubviews {
+            controlButtonsStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+
+        let p = palette
+        styleCandidateControlOverlay(palette: p)
+        controlTitleLabel.text = isPredictionMode ? "联想词「\(title)」" : "候选「\(title)」"
+
+        var items: [(title: String, action: CandidateControlAction?, tint: UIColor, fill: UIColor)] = []
+        if isPredictionMode {
+            items.append(("不推此搭配", .blockContext, .systemOrange, UIColor.systemOrange.withAlphaComponent(0.16)))
+            items.append(("屏蔽整词", .blockWord, .systemRed, UIColor.systemRed.withAlphaComponent(0.16)))
+            items.append(("取消", nil, p.secondaryLabel, p.pillFill))
+        } else {
+            let pinned = isCandidatePinned?(index) ?? false
+            if pinned {
+                items.append(("取消置顶", .unpin, .systemOrange, UIColor.systemOrange.withAlphaComponent(0.16)))
+            } else {
+                items.append(("固定首位", .pin, .systemBlue, UIColor.systemBlue.withAlphaComponent(0.16)))
+            }
+            items.append(("降权", .demote, .systemOrange, UIColor.systemOrange.withAlphaComponent(0.16)))
+            items.append(("恢复默认", .resetDefault, p.labelColor, p.pillFill))
+            if hasContextForControl {
+                items.append(("不推此搭配", .blockContext, .systemOrange, UIColor.systemOrange.withAlphaComponent(0.16)))
+            }
+            items.append(("屏蔽", .blockCode, .systemRed, UIColor.systemRed.withAlphaComponent(0.16)))
+            items.append(("取消", nil, p.secondaryLabel, p.pillFill))
+        }
+
+        for (tagIdx, item) in items.enumerated() {
+            let btn = UIButton(type: .system)
+            btn.tag = tagIdx + 1
+            btn.setTitle(item.title, for: .normal)
+            btn.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .semibold)
+            btn.setTitleColor(item.tint, for: .normal)
+            btn.backgroundColor = item.fill
+            btn.layer.cornerRadius = 11
+            btn.layer.cornerCurve = .continuous
+            btn.contentEdgeInsets = UIEdgeInsets(top: 3, left: 9, bottom: 3, right: 9)
+            btn.setContentCompressionResistancePriority(.required, for: .horizontal)
+            if let act = item.action {
+                controlActionBindings[btn.tag] = act
+                btn.addTarget(self, action: #selector(tapControlAction(_:)), for: .touchUpInside)
+            } else {
+                btn.addTarget(self, action: #selector(tapCancelControlBar), for: .touchUpInside)
+            }
+            controlButtonsStack.addArrangedSubview(btn)
+        }
+
+        candidateControlOverlay.isHidden = false
+        headerContainer.bringSubviewToFront(candidateControlOverlay)
+        layoutCandidateControlOverlay()
+        controlScrollView.setContentOffset(.zero, animated: false)
+    }
+
+    @objc private func tapControlAction(_ sender: UIButton) {
+        guard let session = activeControlSession,
+              let action = controlActionBindings[sender.tag] else {
+            dismissCandidateControlBar()
+            return
+        }
+        if ConfigStore.shared.config.enableHaptics {
+            controlHaptic.impactOccurred()
+        }
+        dismissCandidateControlBar()
+        onControlCandidate?(session.index, action)
+    }
+
+    @objc private func tapCancelControlBar() {
+        dismissCandidateControlBar()
+    }
 
     @objc private func tapStatusAction() {
         if case .loading = barState {
@@ -2617,6 +2856,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
     }
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+        dismissCandidateControlBar()
         keyboardCanvas.flushPendingTouches()
         if isCandidatesExpanded {
             isCandidatesExpanded = false

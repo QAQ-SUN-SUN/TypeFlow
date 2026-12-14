@@ -18,11 +18,18 @@ public enum CandidateHUDState: Equatable {
     case modeIndicator(isAsciiMode: Bool)
 }
 
+public enum CandidateControlAction: Equatable {
+    case pin, unpin, demote, resetDefault, blockContext, blockCode, blockWord
+}
+
 @MainActor
 public final class CandidateHUDModel: ObservableObject {
     @Published public var state: CandidateHUDState = .hidden
     public var onSelectCandidate: ((Int) -> Void)?
     public var onRevert: (() -> Void)?
+    public var onControlCandidate: ((Int, CandidateControlAction) -> Void)?
+    public var isCandidatePinned: ((Int) -> Bool)?
+    public var hasContextForControl: Bool = false
 }
 
 // Wrap complete choices, preserving display indices and the rerank mapping.
@@ -118,6 +125,21 @@ struct CandidateHUDView: View {
                         ForEach(Array(candidates.enumerated()), id: \.offset) { i, item in
                             CandidateChoice(index: i, text: item.text, comment: item.comment,
                                             selected: i == selected, wide: false) { model.onSelectCandidate?(i) }
+                                .contextMenu {
+                                    if model.isCandidatePinned?(i) == true {
+                                        Button("取消此编码置顶") { model.onControlCandidate?(i, .unpin) }
+                                    } else {
+                                        Button("固定此编码首位") { model.onControlCandidate?(i, .pin) }
+                                    }
+                                    Button("降低优先级") { model.onControlCandidate?(i, .demote) }
+                                    Button("恢复默认词频") { model.onControlCandidate?(i, .resetDefault) }
+                                    if model.hasContextForControl {
+                                        Button("不再推荐此搭配") { model.onControlCandidate?(i, .blockContext) }
+                                    }
+                                    Divider()
+                                    Button("屏蔽此编码") { model.onControlCandidate?(i, .blockCode) }
+                                    Button("屏蔽整词") { model.onControlCandidate?(i, .blockWord) }
+                                }
                         }
                     }
                 }
@@ -135,6 +157,10 @@ struct CandidateHUDView: View {
                         ForEach(Array(candidates.enumerated()), id: \.offset) { i, word in
                             CandidateChoice(index: i, text: word, comment: "",
                                             selected: false, wide: false) { model.onSelectCandidate?(i) }
+                                .contextMenu {
+                                    Button("不再推荐此搭配") { model.onControlCandidate?(i, .blockContext) }
+                                    Button("屏蔽整词") { model.onControlCandidate?(i, .blockWord) }
+                                }
                         }
                     }
                     Rectangle().fill(.white.opacity(0.14)).frame(height: 1)

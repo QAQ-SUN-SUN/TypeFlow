@@ -67,6 +67,51 @@ public partial class FloatingCandidateWindow : Window
         return choice;
     }
 
+    private ContextMenu BuildCandidateContextMenu(int index, ComposingView view)
+    {
+        var menu = new ContextMenu();
+        if (view.IsPrediction)
+        {
+            menu.Opened += (_, _) => _autoHideTimer.Stop();
+            menu.Closed += (_, _) =>
+            {
+                if (IsVisible && ComposingPanel.Visibility == Visibility.Visible)
+                {
+                    _autoHideTimer.Interval = TimeSpan.FromSeconds(4.0);
+                    _autoHideTimer.Start();
+                }
+            };
+        }
+
+        void AddAction(string header, CandidateControlAction action)
+        {
+            var item = new MenuItem { Header = header };
+            item.Click += (_, _) => view.Control?.Invoke(index, action);
+            menu.Items.Add(item);
+        }
+
+        if (view.IsPrediction)
+        {
+            AddAction("不再推荐此搭配", CandidateControlAction.BlockContext);
+            AddAction("屏蔽整词", CandidateControlAction.BlockWord);
+        }
+        else
+        {
+            bool pinned = view.IsPinned?.Invoke(index) == true;
+            AddAction(pinned ? "取消此编码置顶" : "固定此编码首位",
+                pinned ? CandidateControlAction.Unpin : CandidateControlAction.Pin);
+            AddAction("降低优先级", CandidateControlAction.Demote);
+            AddAction("恢复默认词频", CandidateControlAction.ResetDefault);
+            if (view.HasContext)
+                AddAction("不再推荐此搭配", CandidateControlAction.BlockContext);
+            menu.Items.Add(new Separator());
+            AddAction("屏蔽此编码", CandidateControlAction.BlockCode);
+            AddAction("屏蔽整词", CandidateControlAction.BlockWord);
+        }
+
+        return menu;
+    }
+
     internal void ShowComposing(ComposingView view)
     {
         _autoHideTimer.Stop();
@@ -76,7 +121,12 @@ public partial class FloatingCandidateWindow : Window
         PageText.Text = view.IsPrediction ? "1-5 选词 · Esc 隐藏" : $"第 {view.Page + 1} 页";
         LocalChoices.Children.Clear();
         for (int i = 0; i < view.Items.Length; i++)
-            LocalChoices.Children.Add(Choice(i, view.Items[i], !view.IsPrediction && i == view.Highlight, view.Pick, local: true));
+        {
+            var choice = Choice(i, view.Items[i], !view.IsPrediction && i == view.Highlight, view.Pick, local: true);
+            if (view.Control != null)
+                choice.ContextMenu = BuildCandidateContextMenu(i, view);
+            LocalChoices.Children.Add(choice);
+        }
         PositionAndShow(view.Caret);
         if (view.IsPrediction)
         {

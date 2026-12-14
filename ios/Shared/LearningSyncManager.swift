@@ -8,6 +8,7 @@ public enum LearningSection: String, CaseIterable, Identifiable {
     case memory = "AI 记忆"
     case blocked = "屏蔽记录"
     case device = "同步设备"
+    case metrics = "输入体验统计"
 
     public var id: String { rawValue }
 
@@ -31,12 +32,40 @@ public struct LearningCenterRow: Identifiable {
     public let count: Int?
     public let score: Double?
     public let time: Date?
+    public let pinned: Bool
+    public let isDemoted: Bool
+
+    public init(
+        section: LearningSection,
+        text: String,
+        code: String,
+        previous: String,
+        source: String,
+        remoteID: String,
+        count: Int?,
+        score: Double?,
+        time: Date?,
+        pinned: Bool = false,
+        isDemoted: Bool = false
+    ) {
+        self.section = section
+        self.text = text
+        self.code = code
+        self.previous = previous
+        self.source = source
+        self.remoteID = remoteID
+        self.count = count
+        self.score = score
+        self.time = time
+        self.pinned = pinned
+        self.isDemoted = isDemoted
+    }
 
     public var detail: String { previous.isEmpty ? code : "\(previous) → \(text)" }
 
     public var action: String? {
         switch section {
-        case .device: return nil
+        case .device, .metrics: return nil
         case .blocked: return "解除屏蔽"
         case .memory: return remoteID.isEmpty ? nil : "删除记忆"
         default: return code.isEmpty ? "屏蔽整词" : "屏蔽此编码"
@@ -48,15 +77,17 @@ public struct LearningCenterRow: Identifiable {
     }
 
     public static func decode(_ data: Data, section: LearningSection) throws -> [LearningCenterRow] {
+        if section == .metrics { return [] }
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw URLError(.cannotParseResponse)
         }
         let sections: [String: LearningSection] = [
-            "word": .word, "context": .context, "typo": .typo, "blocked": .blocked
+            "word": .word, "demoted": .word, "context": .context, "typo": .typo, "blocked": .blocked
         ]
         let sources = [
             "commit_learned": "选词", "retype_learned": "重打", "trim_learned": "以词定字",
-            "ai_learned": "AI 改选", "client_sync": "手动添加", "pinned": "手动置顶", "user": "手动添加"
+            "ai_learned": "AI 改选", "client_sync": "手动添加", "pinned": "手动置顶", "user": "手动添加",
+            "demoted": "已降权", "misselect": "纠错降权"
         ]
         let keys: [String]
         switch section {
@@ -70,7 +101,8 @@ public struct LearningCenterRow: Identifiable {
             guard let values = root[key] as? [[String: Any]] else { throw URLError(.cannotParseResponse) }
             for item in values {
                 func field(_ name: String) -> String { item[name] as? String ?? "" }
-                if key == "items" && sections[field("kind")] != section { continue }
+                let kind = field("kind")
+                if key == "items" && sections[kind] != section { continue }
                 let text = field(section == .device ? "id" : key == "items" ? "text" : "term")
                 guard !text.isEmpty else { continue }
                 let code = field(key == "items" ? "code" : "pinyin")
@@ -78,6 +110,8 @@ public struct LearningCenterRow: Identifiable {
                 let timestamp = (item["expires_at"] ?? item["last_ts"] ?? item["last_used"] ?? item["updated_at"]) as? NSNumber
                 let count = (item["count"] ?? item["hits"]) as? NSNumber
                 let score = (item["score"] ?? item["weight"]) as? NSNumber
+                let isDemoted = (kind == "demoted")
+                let isPinned = (item["pinned"] as? Bool) ?? (key == "pinned" || field("source") == "pinned")
                 var source = sources[field("source")] ?? field("source")
                 switch key {
                 case "pinned": source = "手动置顶"
@@ -85,11 +119,15 @@ public struct LearningCenterRow: Identifiable {
                 case "devices": source = "最近上报"
                 default: break
                 }
+                if isDemoted { source = "已降权" }
+                if isPinned && section == .word { source = "已置顶" }
                 if section == .blocked { source = code.isEmpty ? "整词" : "指定读音" }
                 rows.append(Self(
                     section: section, text: text, code: code, previous: previous, source: source,
                     remoteID: field("id"), count: count?.intValue, score: score?.doubleValue,
-                    time: timestamp.flatMap { $0.doubleValue > 0 ? Date(timeIntervalSince1970: $0.doubleValue) : nil }
+                    time: timestamp.flatMap { $0.doubleValue > 0 ? Date(timeIntervalSince1970: $0.doubleValue) : nil },
+                    pinned: isPinned,
+                    isDemoted: isDemoted
                 ))
             }
         }
@@ -172,6 +210,53 @@ public struct LearningCenterAPI {
             _ = try await request("v1/learning/item", method: "DELETE", fields: ["text": row.text, "code": code])
         }
     }
+
+    public func control(
+        op: String,
+        code: String = "",
+        text: String = "",
+        prevText: String = "",
+        deviceID: String = ""
+    ) async throws {
+        let cleanOp = op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanCode = code.lowercased().filter { $0 != " " && $0 != "'" }
+        let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPrev = prevText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanOp.isEmpty else { throw URLError(.badURL) }
+        if LocalPrivacyRedactor.shouldDropEvent(fields: [cleanCode, cleanText, cleanPrev], contextHint: cleanPrev) {
+            throw HostClientError.sensitiveInput
+        }
+        var fields: [String: String] = [
+            "op": cleanOp,
+            "code": cleanCode,
+            "text": cleanText,
+            "prev_text": cleanPrev
+        ]
+        if !deviceID.isEmpty {
+            fields["device_id"] = deviceID
+        }
+        _ = try await request("v1/learning/control", method: "POST", fields: fields)
+    }
+
+    public func pin(code: String, text: String, deviceID: String = "") async throws {
+        try await control(op: "pin", code: code, text: text, deviceID: deviceID)
+    }
+
+    public func unpin(code: String, text: String = "", deviceID: String = "") async throws {
+        try await control(op: "unpin", code: code, text: text, deviceID: deviceID)
+    }
+
+    public func demote(code: String, text: String, deviceID: String = "") async throws {
+        try await control(op: "demote", code: code, text: text, deviceID: deviceID)
+    }
+
+    public func reset(code: String = "", text: String, deviceID: String = "") async throws {
+        try await control(op: "reset", code: code, text: text, deviceID: deviceID)
+    }
+
+    public func blockContext(prevText: String, text: String, deviceID: String = "") async throws {
+        try await control(op: "block_context", text: text, prevText: prevText, deviceID: deviceID)
+    }
 }
 
 private struct LexiconEntriesResponse: Codable {
@@ -251,24 +336,150 @@ public final class LearningSyncManager: ObservableObject {
         return current.learningScope == config.learningScope && current.sameLearningSettings(as: config)
     }
 
-    public func recordCommit(code: String, text: String, rank: Int, top1: String, prevText: String, config: TypeFlowConfig) {
+    public func recordCommit(
+        code: String,
+        text: String,
+        rank: Int,
+        top1: String = "",
+        prevText: String,
+        prevContext: String = "",
+        config: TypeFlowConfig
+    ) {
         guard isCurrent(config) else { return }
         refreshScopeIfNeeded(config: config)
-        guard let compact = ShortLearning.code(code), ShortLearning.word(text),
-              config.permitsLearning([code, text, top1], context: prevText),
-              !store.isBlocked(code: compact, text: text) else { return }
+        let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let compact = ShortLearning.code(code),
+              (ShortLearning.word(cleanText) || MixedInputHelper.isValidPersonalTerm(cleanText)),
+              config.permitsLearning([code, cleanText, top1], context: prevContext.isEmpty ? prevText : prevContext),
+              !store.isBlocked(code: compact, text: cleanText) else { return }
         let prev = ShortLearning.word(prevText, limit: 6) && !store.isBlocked(text: prevText) ? prevText : ""
+        let rawCtx = prevContext.isEmpty ? prevText : prevContext
+        let cleanCtx = LocalLearningStore.trailingHan(rawCtx, maxLength: 12)
+        let validCtx = (2...12).contains(cleanCtx.unicodeScalars.count) && !store.isBlocked(text: cleanCtx) ? cleanCtx : ""
+        let cleanTop1 = (ShortLearning.word(top1) || MixedInputHelper.isValidPersonalTerm(top1)) ? top1.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         if config.enableLocalLearning {
-            store.recordLocalCommit(code: compact, text: text, rank: rank, prevText: prev)
+            store.recordLocalCommit(
+                code: compact,
+                text: cleanText,
+                rank: rank,
+                prevText: prev,
+                top1: cleanTop1,
+                prevContext: validCtx
+            )
         }
-        enqueue([
+        var event: [String: Any] = [
             "type": "commit",
             "code": compact,
-            "text": text,
+            "text": cleanText,
             "rank": max(1, rank),
-            "top1": ShortLearning.word(top1) ? top1 : "",
+            "top1": cleanTop1,
+            "prev_text": prev
+        ]
+        if !validCtx.isEmpty {
+            event["prev_context"] = validCtx
+        }
+        enqueue(event, config: config)
+    }
+
+    public func recordMisselect(
+        code: String,
+        wrongText: String,
+        rightText: String,
+        wrongRank: Int = 1,
+        rightRank: Int = 1,
+        prevText: String = "",
+        config: TypeFlowConfig
+    ) {
+        guard isCurrent(config) else { return }
+        refreshScopeIfNeeded(config: config)
+        let cleanWrong = wrongText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRight = rightText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let compact = ShortLearning.code(code),
+              !cleanWrong.isEmpty, !cleanRight.isEmpty, cleanWrong != cleanRight,
+              (ShortLearning.word(cleanWrong) || MixedInputHelper.isValidPersonalTerm(cleanWrong)),
+              (ShortLearning.word(cleanRight) || MixedInputHelper.isValidPersonalTerm(cleanRight)),
+              config.permitsLearning([code, cleanWrong, cleanRight], context: prevText) else { return }
+        let prev = ShortLearning.word(prevText, limit: 6) && !store.isBlocked(text: prevText) ? prevText : ""
+        if config.enableLocalLearning {
+            store.recordLocalMisselect(
+                code: compact,
+                wrongText: cleanWrong,
+                rightText: cleanRight,
+                wrongRank: max(1, wrongRank),
+                prevText: prev
+            )
+        }
+        enqueue([
+            "type": "misselect",
+            "code": compact,
+            "wrong_text": cleanWrong,
+            "right_text": cleanRight,
+            "wrong_rank": max(1, wrongRank),
+            "right_rank": max(1, rightRank),
             "prev_text": prev
         ], config: config)
+    }
+
+    @discardableResult
+    public func sendControl(
+        op: String,
+        code: String = "",
+        text: String = "",
+        prevText: String = "",
+        config: TypeFlowConfig
+    ) async -> Bool {
+        guard isCurrent(config) else { return false }
+        refreshScopeIfNeeded(config: config)
+        let cleanOp = op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanCode = ShortLearning.code(code) ?? ""
+        let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPrev = prevText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanOp.isEmpty,
+              !LocalPrivacyRedactor.shouldDropEvent(fields: [cleanCode, cleanText, cleanPrev], contextHint: cleanPrev) else {
+            return false
+        }
+
+        let queueableOps: Set<String> = ["pin", "unpin", "demote", "reset", "block_context", "block"]
+        func enqueueFallback() {
+            guard queueableOps.contains(cleanOp) else { return }
+            var event: [String: Any] = ["type": "explicit", "op": cleanOp]
+            if !cleanCode.isEmpty { event["code"] = cleanCode }
+            if !cleanText.isEmpty { event["text"] = cleanText }
+            if !cleanPrev.isEmpty { event["prev_text"] = cleanPrev }
+            enqueue(event, config: config)
+        }
+
+        guard let base = HostEndpoint.base(config.hostURL) else {
+            enqueueFallback()
+            return false
+        }
+
+        let url = base.appendingPathComponent("v1/learning/control")
+        var req = authorizedRequest(url: url, method: "POST", token: config.accessToken)
+        let body: [String: Any] = [
+            "op": cleanOp,
+            "code": cleanCode,
+            "text": cleanText,
+            "prev_text": cleanPrev,
+            "device_id": deviceID
+        ]
+        guard let encoded = try? JSONSerialization.data(withJSONObject: body) else {
+            enqueueFallback()
+            return false
+        }
+        req.httpBody = encoded
+
+        do {
+            let (_, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                enqueueFallback()
+                return false
+            }
+            return true
+        } catch {
+            enqueueFallback()
+            return false
+        }
     }
 
     public func sendFeedback(
@@ -434,13 +645,34 @@ public final class LearningSyncManager: ObservableObject {
                 acc[id] = max(acc[id] ?? 0, deletedAt)
             }
         }
+        let pinnedUnigrams = json["pinned_unigrams"] as? [String: String]
+        let speculativeUnigrams = json["speculative_unigrams"] as? [String: [String]]
+        let demotedUnigrams = json["demoted_unigrams"] as? [String: [[Any]]]
+        let resetStamps: [String: Int]? = (json["reset_stamps"] as? [String: Any])?.reduce(into: [String: Int]()) { acc, pair in
+            if let num = pair.value as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+                acc[pair.key] = num.intValue
+            }
+        }
+        let shortTermUnigrams = json["short_term_unigrams"] as? [String: [[Any]]]
+        let contextNgrams = json["context_ngrams"] as? [String: [[Any]]]
+        let sceneUnigrams = json["scene_unigrams"] as? [String: [String: [[Any]]]]
+        let mixedTerms = json["mixed_terms"] as? [String: [[Any]]]
+
         guard scope == config.learningScope else { return false }
         store.applySyncedBundle(
             version: remoteVer,
             unigramBoost: unigrams,
             contextBigrams: bigrams,
             tombstones: tombstones,
-            legacyDeletedIDs: json["deleted_ids"] as? [String]
+            legacyDeletedIDs: json["deleted_ids"] as? [String],
+            pinnedUnigrams: pinnedUnigrams,
+            speculativeUnigrams: speculativeUnigrams,
+            demotedUnigrams: demotedUnigrams,
+            resetStamps: resetStamps,
+            shortTermUnigrams: shortTermUnigrams,
+            contextNgrams: contextNgrams,
+            sceneUnigrams: sceneUnigrams,
+            mixedTerms: mixedTerms
         )
         learningVersion = remoteVer
         ConfigStore.shared.defaults.set(remoteVer, forKey: learningVersionKey)

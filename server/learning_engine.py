@@ -35,18 +35,32 @@ for _row_idx, _row_str in enumerate(["qwertyuiop", "asdfghjkl", "zxcvbnm"]):
         _QWERTY_POS[_ch] = (_col_idx + _x_offset, float(_row_idx))
 
 _HALF_LIFE_SECONDS = 30.0 * 86400.0
+_SHORT_HALF_LIFE_SECONDS = 86400.0
+_DEMOTE_HALF_LIFE_SECONDS = 14.0 * 86400.0
 _MAX_UNIGRAMS = 10000
+_MAX_SHORT_UNIGRAMS = 2000
 _MAX_BIGRAMS = 5000
+_MAX_CONTEXT_NGRAMS = 5000
 _MAX_BIGRAMS_PER_PREV = 8
 _MAX_DERIVED_TERMS = 256
 _MAX_TYPOS = 3000
 _MAX_TYPO_RULES = 12
+_MAX_DEMOTED = 3000
+_MAX_SKIPS = 5000
+_MAX_RESET_STAMPS = 5000
+_MAX_SCENE_PER_CATEGORY = 500
 _MAX_DRAFTS = 6
 _HAN_SENTENCE_RE = re.compile(r"[\u3400-\u9fff]{4,80}")
+_HAN_CONTEXT_RE = re.compile(r"^[\u4e00-\u9fff]{2,12}$")
 _DRAFT_CODE_RE = re.compile(r"[a-z]+(?:[ ']+[a-z]+)*")
 
 _VALID_CODE_RE = re.compile(r"^[a-z]{1,32}$")
 _CJK_OR_WORD_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9_\-]{1,16}$")
+_MIXED_TERM_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9_\-]+(?: [\u4e00-\u9fffA-Za-z0-9_\-]+)*$")
+_PURE_CJK_RE = re.compile(r"^[\u4e00-\u9fff]+$")
+_ALLOWED_APP_CATEGORIES = frozenset({
+    "chat", "code", "doc", "browser", "mail", "notes", "office", "social", "other",
+})
 
 _PINYIN_INITIALS = (
     "zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l",
@@ -170,11 +184,23 @@ def analyze_typo_pair(wrong_code: str, right_code: str) -> Tuple[bool, Optional[
     return False, None
 
 
-def _decay(score: float, last_ts: float, now: float) -> float:
+def _decay(score: float, last_ts: float, now: float, half_life: float = _HALF_LIFE_SECONDS) -> float:
     dt = max(0.0, now - last_ts)
     if dt <= 0.0:
         return score
-    return score * (0.5 ** (dt / _HALF_LIFE_SECONDS))
+    return score * (0.5 ** (dt / half_life))
+
+
+def _is_valid_word(text: str, max_len: int = 24) -> bool:
+    return bool(text and len(text) <= max_len and _MIXED_TERM_RE.fullmatch(text))
+
+
+def _is_pure_cjk(text: str) -> bool:
+    return bool(text and _PURE_CJK_RE.fullmatch(text))
+
+
+def _is_short_ascii_hijack(code: str, text: str) -> bool:
+    return bool(text and text.isascii() and len(code) <= 3)
 
 
 class ContinuousLearningStore:
@@ -191,6 +217,7 @@ class ContinuousLearningStore:
         on_lexicon_block: Optional[Callable[..., Any]] = None,
         on_lexicon_unblock: Optional[Callable[..., Any]] = None,
         lexicon_revision: Optional[Callable[[], int]] = None,
+        on_lexicon_reset: Optional[Callable[..., Any]] = None,
     ):
         self.data_dir = Path(data_dir)
         self.file_path = self.data_dir / "learning_state.json"
@@ -200,6 +227,7 @@ class ContinuousLearningStore:
         self._on_lexicon_block = on_lexicon_block
         self._on_lexicon_unblock = on_lexicon_unblock
         self._lexicon_revision = lexicon_revision
+        self._on_lexicon_reset = on_lexicon_reset
         self._lock = threading.RLock()
         self._state: Dict[str, Any] = self._empty_state()
         self._load()
@@ -211,12 +239,19 @@ class ContinuousLearningStore:
             "updated_at": 0,
             "event_receipts": [],
             "devices": {},
-            "unigrams": {},       # key: "code\ttext" -> {code, text, count, non_top1_count, score, last_ts, source}
-            "bigrams": {},        # key: "prev\tnext" -> {prev, next, count, score, last_ts}
-            "typos": {},          # key: "wrong_code\ttext" -> {wrong_code, right_code, text, count, score, last_ts, source}
-            "typo_patterns": {},  # key: "seg:zhi->zhu" -> {pattern, count, examples: [str], last_ts}
-            "blocked": {},        # key: "code\ttext" or "text" -> {id, reason, deleted_at}
-            "tombstones": [],     # list of {id, deleted_at}
+            "unigrams": {},        # key: "code\ttext" -> {code, text, count, non_top1_count, score, last_ts, source}
+            "short_unigrams": {},  # key: "code\ttext" -> {code, text, score, last_ts}
+            "bigrams": {},         # key: "prev\tnext" -> {prev, next, count, score, last_ts}
+            "context_ngrams": {},  # key: "ctx\tnext" -> {prev, next, count, score, last_ts}
+            "scene_unigrams": {},  # key: category -> {"code\ttext" -> {code, text, count, score, last_ts}}
+            "pinned": {},          # key: code -> {code, text, pinned_at, source}
+            "demoted": {},         # key: "code\ttext" -> {code, text, penalty, count, last_ts, source}
+            "skips": {},           # key: "code\ttext" -> {code, text, count, last_ts}
+            "reset_stamps": {},    # key: "code\ttext" | "text" | "pin\tcode" | "ctx\tprev\ttext" -> int(ts)
+            "typos": {},           # key: "wrong_code\ttext" -> {wrong_code, right_code, text, count, score, last_ts, source}
+            "typo_patterns": {},   # key: "seg:zhi->zhu" -> {pattern, count, examples: [str], last_ts}
+            "blocked": {},         # key: "code\ttext" or "text" or "ctx\tprev\ttext" -> {id, deleted_at}
+            "tombstones": [],      # list of {id, deleted_at}
         }
 
     def custom_sensitive_terms(self) -> List[str]:
@@ -274,9 +309,33 @@ class ContinuousLearningStore:
         self._state["updated_at"] = int(now)
         return int(self._state["version"])
 
+    def bundle_version(self) -> int:
+        with self._lock:
+            return self._bundle_version_locked()
+
     def _is_blocked_locked(self, code: str, text: str) -> bool:
         blocked = self._state.get("blocked", {})
         return f"{code}\t{text}" in blocked or text in blocked
+
+    def _is_context_blocked_locked(self, prev_text: str, text: str) -> bool:
+        blocked = self._state.get("blocked", {})
+        return f"ctx\t{prev_text}\t{text}" in blocked
+
+    def _is_pinned_locked(self, code: str, text: str) -> bool:
+        pin = self._state.get("pinned", {}).get(code)
+        return bool(pin and pin.get("text") == text)
+
+    def _is_stale_locked(self, ev_ts: float, *keys: str) -> bool:
+        stamps = self._state.get("reset_stamps", {})
+        blocked = self._state.get("blocked", {})
+        for key in keys:
+            if not key:
+                continue
+            if key in stamps and ev_ts < float(stamps[key]):
+                return True
+            if key in blocked and ev_ts < float(blocked[key].get("deleted_at", 0)):
+                return True
+        return False
 
     def blocked_terms(self) -> set[str]:
         with self._lock:
@@ -305,29 +364,45 @@ class ContinuousLearningStore:
         def code(key: str) -> bool:
             return bool(_VALID_CODE_RE.fullmatch(field(key).lower().replace(" ", "")))
 
-        def word(key: str) -> bool:
-            return bool(_CJK_OR_WORD_RE.fullmatch(field(key)))
+        def word(key: str, max_len: int = 24) -> bool:
+            return _is_valid_word(field(key), max_len=max_len)
 
         if kind == "commit":
-            return code("code") and word("text")
+            return code("code") and word("text", max_len=24)
+        if kind == "misselect":
+            wt = field("wrong_text")
+            rt = field("right_text")
+            return (code("code") and wt != rt
+                    and word("wrong_text", max_len=16) and word("right_text", max_len=16))
         if kind == "ai_fix":
             return (ev.get("outcome", "accepted_other") == "accepted_other" and code("raw_code")
-                    and word("accepted") and 2 <= len(field("accepted")) <= 8)
+                    and word("accepted", max_len=16) and 2 <= len(field("accepted")) <= 8)
         if kind == "retype":
-            return code("abandoned_code") and code("final_code") and word("final_text")
+            return code("abandoned_code") and code("final_code") and word("final_text", max_len=16)
         if kind == "trim_commit":
             return (0 < len(field("original_code")) <= 560 and bool(field("original_text"))
-                    and word("kept_text") and ev.get("edge", "first") in ("first", "last"))
+                    and word("kept_text", max_len=16) and ev.get("edge", "first") in ("first", "last"))
         if kind == "multi_retype":
             return (isinstance(ev.get("drafts"), list) and bool(ev["drafts"])
                     and bool(field("final_code")) and bool(field("final_text")))
         if kind in ("explicit", "delete_entry", "tombstone"):
             if not 0 < len(field("text")) <= 120 or re.search(r"[\t\r\n]", ev["text"]):
-                return False
+                if not (kind == "explicit" and field("op").lower() == "unpin" and code("code")):
+                    return False
             if kind == "explicit":
                 op = field("op").lower()
-                return ((op == "pin" and code("code"))
-                        or (op in ("block", "delete") and (not ev.get("code") or code("code"))))
+                if op == "pin":
+                    return code("code") and len(field("text")) <= 24
+                if op == "unpin":
+                    return code("code") and (not ev.get("text") or (len(field("text")) <= 120 and not re.search(r"[\t\r\n]", str(ev["text"]))))
+                if op == "demote":
+                    return code("code") and len(field("text")) <= 120
+                if op == "reset":
+                    return not ev.get("code") or code("code")
+                if op == "block_context":
+                    prev_val = field("prev_text") or field("previous")
+                    return 0 < len(prev_val) <= 120 and not re.search(r"[\t\r\n]", prev_val)
+                return op in ("block", "delete") and (not ev.get("code") or code("code"))
             return True
         return False
 
@@ -379,6 +454,8 @@ class ContinuousLearningStore:
                     continue
                 if ev_type == "commit":
                     changed = self._process_commit_locked(ev, ev_ts)
+                elif ev_type == "misselect":
+                    changed = self._process_misselect_locked(ev, ev_ts)
                 elif ev_type == "retype":
                     changed = self._process_retype_locked(ev, ev_ts)
                 elif ev_type == "ai_fix":
@@ -435,17 +512,22 @@ class ContinuousLearningStore:
         code = str(ev.get("code", "") or "").strip().lower().replace(" ", "")
         text = str(ev.get("text", "") or "").strip()
         prev_text = str(ev.get("prev_text", "") or "").strip()
+        top1 = str(ev.get("top1", "") or "").strip()
+        app_category = str(ev.get("app_category", "") or "").strip().lower()
         try:
             rank = max(1, int(ev.get("rank", 1)))
         except (TypeError, ValueError, OverflowError):
             rank = 1
 
         changed = False
+        ukey = f"{code}\t{text}"
+        short_ascii_guarded = _is_short_ascii_hijack(code, text)
 
         # 1. Unigram selection preference (e.g. da -> 打 when rank > 1)
-        if code and text and _VALID_CODE_RE.match(code) and _CJK_OR_WORD_RE.match(text):
-            if not self._is_blocked_locked(code, text):
-                ukey = f"{code}\t{text}"
+        if code and text and _VALID_CODE_RE.match(code) and _is_valid_word(text, max_len=24):
+            if (not short_ascii_guarded
+                    and not self._is_blocked_locked(code, text)
+                    and not self._is_stale_locked(now, ukey, text)):
                 unigrams = self._state["unigrams"]
                 item = unigrams.get(ukey)
                 weight_delta = 1.5 if rank > 1 else 0.5
@@ -469,6 +551,44 @@ class ContinuousLearningStore:
                     unigrams[ukey] = item
                 changed = True
 
+                # 1b. Short-term memory (24-hour half-life)
+                short_unigrams = self._state["short_unigrams"]
+                sitem = short_unigrams.get(ukey)
+                short_delta = 1.2 if rank > 1 else 0.5
+                if sitem:
+                    sdecayed = _decay(
+                        float(sitem.get("score", 0.0)), float(sitem.get("last_ts", now)),
+                        now, half_life=_SHORT_HALF_LIFE_SECONDS,
+                    )
+                    sitem["score"] = round(min(6.0, sdecayed + short_delta), 4)
+                    sitem["last_ts"] = now
+                else:
+                    short_unigrams[ukey] = {
+                        "code": code,
+                        "text": text,
+                        "score": round(min(6.0, short_delta), 4),
+                        "last_ts": now,
+                    }
+
+                # 1c. App-category scene preference (30-day half-life)
+                if app_category in _ALLOWED_APP_CATEGORIES:
+                    cat_bucket = self._state["scene_unigrams"].setdefault(app_category, {})
+                    citem = cat_bucket.get(ukey)
+                    scene_delta = 1.2 if rank > 1 else 0.35
+                    if citem:
+                        cdecayed = _decay(float(citem.get("score", 0.0)), float(citem.get("last_ts", now)), now)
+                        citem["score"] = round(min(15.0, cdecayed + scene_delta), 4)
+                        citem["count"] = int(citem.get("count", 0)) + 1
+                        citem["last_ts"] = now
+                    else:
+                        cat_bucket[ukey] = {
+                            "code": code,
+                            "text": text,
+                            "count": 1,
+                            "score": round(min(15.0, scene_delta), 4),
+                            "last_ts": now,
+                        }
+
                 # Promote strong preference to lexicon_sync as well
                 if (self._on_lexicon_upsert and (item["non_top1_count"] >= 2 or item["score"] >= 2.5)
                         and (reading := learned_pinyin(text, code))):
@@ -481,6 +601,53 @@ class ContinuousLearningStore:
                         device_id=str(ev.get("device", "") or "learning-engine"),
                     )
 
+        # 1d. Homophone competition: rank > 1 with competing top1
+        if (rank > 1 and code and top1 and top1 != text
+                and not short_ascii_guarded
+                and not self._is_blocked_locked(code, text)
+                and not self._is_stale_locked(now, ukey, text)
+                and _VALID_CODE_RE.match(code) and _CJK_OR_WORD_RE.match(top1)):
+            t1_key = f"{code}\t{top1}"
+            t1_unigram = self._state["unigrams"].get(t1_key)
+            t1_protected = (
+                self._is_pinned_locked(code, top1)
+                or (t1_unigram is not None and t1_unigram.get("source") in ("user", "pinned"))
+            )
+            if not t1_protected and not self._is_stale_locked(now, t1_key, top1):
+                skips = self._state["skips"]
+                sk = skips.get(t1_key)
+                if sk:
+                    sk["count"] = int(sk.get("count", 0)) + 1
+                    sk["last_ts"] = now
+                else:
+                    sk = {"code": code, "text": top1, "count": 1, "last_ts": now}
+                    skips[t1_key] = sk
+                if t1_unigram is not None:
+                    decayed = _decay(float(t1_unigram.get("score", 0.0)), float(t1_unigram.get("last_ts", now)), now)
+                    t1_unigram["score"] = round(max(0.0, decayed - 0.35), 4)
+                    t1_unigram["last_ts"] = now
+                if sk["count"] >= 3:
+                    demoted = self._state["demoted"]
+                    ditem = demoted.get(t1_key)
+                    if ditem:
+                        prev_pen = _decay(
+                            float(ditem.get("penalty", 0.0)), float(ditem.get("last_ts", now)),
+                            now, half_life=_DEMOTE_HALF_LIFE_SECONDS,
+                        )
+                        ditem["penalty"] = round(max(prev_pen, min(2.5, prev_pen + 0.8)), 4)
+                        ditem["count"] = int(ditem.get("count", 0)) + 1
+                        ditem["last_ts"] = now
+                    else:
+                        demoted[t1_key] = {
+                            "code": code,
+                            "text": top1,
+                            "penalty": 0.8,
+                            "count": 1,
+                            "last_ts": now,
+                            "source": "homophone_skip",
+                        }
+                changed = True
+
         # 2. Context bigram (prev_text -> text)
         if (
             prev_text
@@ -492,6 +659,8 @@ class ContinuousLearningStore:
             and not self._is_blocked_locked(code, text)
             and not self._is_blocked_locked("", prev_text)
             and not self._is_blocked_locked("", prev_text + text)
+            and not self._is_context_blocked_locked(prev_text, text)
+            and not self._is_stale_locked(now, f"ctx\t{prev_text}\t{text}", prev_text, text)
         ):
             bkey = f"{prev_text}\t{text}"
             bigrams = self._state["bigrams"]
@@ -510,6 +679,181 @@ class ContinuousLearningStore:
                     "last_ts": now,
                 }
             changed = True
+
+        # 3. Multi-word context n-gram (prev_context or prev_words -> text)
+        raw_ctx = str(ev.get("prev_context", "") or "").strip()
+        if not raw_ctx and isinstance(ev.get("prev_words"), list):
+            parts = [w.strip() for w in ev["prev_words"] if isinstance(w, str) and w.strip()]
+            if 2 <= len(parts) <= 3:
+                raw_ctx = "".join(parts)
+        if (
+            raw_ctx
+            and text
+            and _HAN_CONTEXT_RE.fullmatch(raw_ctx)
+            and _is_valid_word(text, max_len=16)
+            and not self._is_blocked_locked(code, text)
+            and not self._is_blocked_locked("", raw_ctx)
+            and not self._is_context_blocked_locked(raw_ctx, text)
+            and not self._is_stale_locked(now, f"ctx\t{raw_ctx}\t{text}", text)
+        ):
+            ckey = f"{raw_ctx}\t{text}"
+            ngrams = self._state["context_ngrams"]
+            nitem = ngrams.get(ckey)
+            if nitem:
+                decayed = _decay(float(nitem.get("score", 0.0)), float(nitem.get("last_ts", now)), now)
+                nitem["score"] = round(decayed + 1.0, 4)
+                nitem["count"] = int(nitem.get("count", 0)) + 1
+                nitem["last_ts"] = now
+            else:
+                ngrams[ckey] = {
+                    "prev": raw_ctx,
+                    "next": text,
+                    "count": 1,
+                    "score": 1.0,
+                    "last_ts": now,
+                }
+            changed = True
+
+        return changed
+
+    def _process_misselect_locked(self, ev: Dict[str, Any], now: float) -> bool:
+        code = str(ev.get("code", "") or "").strip().lower().replace(" ", "")
+        wrong_text = str(ev.get("wrong_text", "") or "").strip()
+        right_text = str(ev.get("right_text", "") or "").strip()
+        prev_text = str(ev.get("prev_text", "") or "").strip()
+        try:
+            wrong_rank = max(1, int(ev.get("wrong_rank", 1)))
+        except (TypeError, ValueError, OverflowError):
+            wrong_rank = 1
+        if not (code and wrong_text and right_text and wrong_text != right_text):
+            return False
+
+        changed = False
+        ukey_wrong = f"{code}\t{wrong_text}"
+        ukey_right = f"{code}\t{right_text}"
+
+        # 1 & 2. Roll back recent reward on (code, wrong_text) and apply bounded demotion
+        if not self._is_stale_locked(now, ukey_wrong, wrong_text):
+            witem = self._state["unigrams"].get(ukey_wrong)
+            if witem is not None and witem.get("source") not in ("user", "pinned"):
+                decayed = _decay(float(witem.get("score", 0.0)), float(witem.get("last_ts", now)), now)
+                rollback = 0.5 if wrong_rank == 1 else 1.5
+                witem["score"] = round(max(0.0, decayed - rollback), 4)
+                witem["last_ts"] = now
+            self._state["short_unigrams"].pop(ukey_wrong, None)
+
+            if not self._is_pinned_locked(code, wrong_text):
+                demoted = self._state["demoted"]
+                ditem = demoted.get(ukey_wrong)
+                if ditem:
+                    prev_pen = _decay(
+                        float(ditem.get("penalty", 0.0)), float(ditem.get("last_ts", now)),
+                        now, half_life=_DEMOTE_HALF_LIFE_SECONDS,
+                    )
+                    ditem["penalty"] = round(min(4.5, prev_pen + 1.2), 4)
+                    ditem["count"] = int(ditem.get("count", 0)) + 1
+                    ditem["misselect_count"] = int(ditem.get("misselect_count", 0)) + 1
+                    ditem["last_ts"] = now
+                else:
+                    demoted[ukey_wrong] = {
+                        "code": code,
+                        "text": wrong_text,
+                        "penalty": 1.2,
+                        "count": 1,
+                        "misselect_count": 1,
+                        "last_ts": now,
+                        "source": "misselect",
+                    }
+            changed = True
+
+        # 3. Strongly reward (code, right_text) and clear any demotion
+        if (not _is_short_ascii_hijack(code, right_text)
+                and not self._is_blocked_locked(code, right_text)
+                and not self._is_stale_locked(now, ukey_right, right_text)):
+            unigrams = self._state["unigrams"]
+            ritem = unigrams.get(ukey_right)
+            if ritem:
+                decayed = _decay(float(ritem.get("score", 0.0)), float(ritem.get("last_ts", now)), now)
+                ritem["score"] = round(decayed + 2.0, 4)
+                ritem["count"] = int(ritem.get("count", 0)) + 1
+                ritem["non_top1_count"] = int(ritem.get("non_top1_count", 0)) + 1
+                ritem["last_ts"] = now
+            else:
+                ritem = {
+                    "code": code,
+                    "text": right_text,
+                    "count": 1,
+                    "non_top1_count": 1,
+                    "score": 2.0,
+                    "last_ts": now,
+                    "source": "commit_learned",
+                }
+                unigrams[ukey_right] = ritem
+
+            short_unigrams = self._state["short_unigrams"]
+            sitem = short_unigrams.get(ukey_right)
+            if sitem:
+                sdecayed = _decay(
+                    float(sitem.get("score", 0.0)), float(sitem.get("last_ts", now)),
+                    now, half_life=_SHORT_HALF_LIFE_SECONDS,
+                )
+                sitem["score"] = round(min(6.0, sdecayed + 2.0), 4)
+                sitem["last_ts"] = now
+            else:
+                short_unigrams[ukey_right] = {
+                    "code": code,
+                    "text": right_text,
+                    "score": 2.0,
+                    "last_ts": now,
+                }
+
+            self._state["demoted"].pop(ukey_right, None)
+            self._state["skips"].pop(ukey_right, None)
+            changed = True
+
+            if (self._on_lexicon_upsert and (ritem["non_top1_count"] >= 2 or ritem["score"] >= 2.5)
+                    and (reading := learned_pinyin(right_text, code))):
+                self._on_lexicon_upsert(
+                    term=right_text,
+                    pinyin=reading,
+                    weight=min(1000, 120 + int(ritem["score"] * 40)),
+                    source="commit_learned",
+                    note="误选纠正自动学习",
+                    device_id=str(ev.get("device", "") or "learning-engine"),
+                )
+
+        # 4. Adjust context bigrams when prev_text is valid
+        if prev_text and 1 <= len(prev_text) <= 6 and _CJK_OR_WORD_RE.match(prev_text):
+            bigrams = self._state["bigrams"]
+            bkey_wrong = f"{prev_text}\t{wrong_text}"
+            if bkey_wrong in bigrams and not self._is_stale_locked(now, f"ctx\t{prev_text}\t{wrong_text}", wrong_text):
+                bw = bigrams[bkey_wrong]
+                decayed = _decay(float(bw.get("score", 0.0)), float(bw.get("last_ts", now)), now)
+                bw["score"] = round(max(0.0, decayed - 0.8), 4)
+                bw["last_ts"] = now
+                changed = True
+            if (1 <= len(right_text) <= 6 and _CJK_OR_WORD_RE.match(right_text)
+                    and not self._is_blocked_locked(code, right_text)
+                    and not self._is_blocked_locked("", prev_text)
+                    and not self._is_blocked_locked("", prev_text + right_text)
+                    and not self._is_context_blocked_locked(prev_text, right_text)
+                    and not self._is_stale_locked(now, f"ctx\t{prev_text}\t{right_text}", prev_text, right_text)):
+                bkey_right = f"{prev_text}\t{right_text}"
+                br = bigrams.get(bkey_right)
+                if br:
+                    decayed = _decay(float(br.get("score", 0.0)), float(br.get("last_ts", now)), now)
+                    br["score"] = round(decayed + 1.0, 4)
+                    br["count"] = int(br.get("count", 0)) + 1
+                    br["last_ts"] = now
+                else:
+                    bigrams[bkey_right] = {
+                        "prev": prev_text,
+                        "next": right_text,
+                        "count": 1,
+                        "score": 1.0,
+                        "last_ts": now,
+                    }
+                changed = True
 
         return changed
 
@@ -559,7 +903,8 @@ class ContinuousLearningStore:
         if not (abandoned and final_code and final_text):
             return False
         if (not _CJK_OR_WORD_RE.match(final_text) or self._is_blocked_locked(abandoned, final_text)
-                or self._is_blocked_locked(final_code, final_text)):
+                or self._is_blocked_locked(final_code, final_text)
+                or self._is_stale_locked(now, f"{abandoned}\t{final_text}", f"{final_code}\t{final_text}", final_text)):
             return False
 
         is_typo, pattern_sig = analyze_typo_pair(abandoned, final_code)
@@ -609,7 +954,7 @@ class ContinuousLearningStore:
     def _process_ai_fix_locked(self, ev: Dict[str, Any], now: float) -> bool:
         raw_code = str(ev.get("raw_code", "") or "").strip().lower().replace(" ", "")
         accepted = str(ev.get("accepted", "") or "").strip()
-        if self._is_blocked_locked(raw_code, accepted):
+        if self._is_blocked_locked(raw_code, accepted) or self._is_stale_locked(now, f"{raw_code}\t{accepted}", accepted):
             return False
 
         tkey = f"{raw_code}\t{accepted}"
@@ -653,7 +998,7 @@ class ContinuousLearningStore:
         kept_code = "".join(syllables[-len(kept_text):] if edge == "last" else syllables[:len(kept_text)])
         if not kept_code or not _VALID_CODE_RE.match(kept_code):
             return None
-        if self._is_blocked_locked(kept_code, kept_text):
+        if self._is_blocked_locked(kept_code, kept_text) or self._is_stale_locked(now, f"{kept_code}\t{kept_text}", kept_text):
             return False
 
         ukey = f"{kept_code}\t{kept_text}"
@@ -754,39 +1099,236 @@ class ContinuousLearningStore:
         op = str(ev.get("op", "") or "").strip().lower()
         code = str(ev.get("code", "") or "").strip().lower().replace(" ", "")
         text = str(ev.get("text", "") or "").strip()
-        if not text:
-            return False
+        device_id = str(ev.get("device", "") or "explicit")
 
         if op == "pin":
-            if not code or not _VALID_CODE_RE.match(code):
+            if not code or not text:
                 return False
-            ukey = f"{code}\t{text}"
-            if self._is_blocked_locked(code, text):
+            if self._is_stale_locked(now, f"pin\t{code}", f"{code}\t{text}", text):
                 return False
+            return self.pin_item(code=code, text=text, now=now, save=False, device_id=device_id)
+
+        if op == "unpin":
+            if not code:
+                return False
+            return self.unpin_item(code=code, text=text, now=now, save=False, device_id=device_id)
+
+        if op == "demote":
+            if not code or not text:
+                return False
+            return self.demote_item(code=code, text=text, now=now, save=False, device_id=device_id)
+
+        if op == "reset":
+            if not text:
+                return False
+            return self.reset_item(code=code, text=text, now=now, save=False, device_id=device_id)
+
+        if op == "block_context":
+            prev_text = str(ev.get("prev_text", "") or ev.get("previous", "") or "").strip()
+            if not prev_text or not text:
+                return False
+            return self.block_context(prev_text=prev_text, text=text, now=now, save=False, device_id=device_id)
+
+        if op in ("block", "delete"):
+            if not text:
+                return False
+            return self.block_item(code=code, text=text, now=now, save=False, device_id=device_id)
+
+        return False
+
+    def pin_item(
+        self, code: str, text: str, now: Optional[float] = None, save: bool = True,
+        device_id: str = "explicit",
+    ) -> bool:
+        now_ts = now if now is not None else time.time()
+        c = (code or "").strip().lower().replace(" ", "")
+        t = (text or "").strip()
+        if (not c or not _VALID_CODE_RE.fullmatch(c)
+                or not t or len(t) > 24 or re.search(r"[\t\r\n]", t)
+                or privacy_redactor.is_event_sensitive({"code": c, "text": t}, custom_terms=self.custom_sensitive_terms())[0]):
+            return False
+        with self._lock:
+            if self._is_blocked_locked(c, t):
+                return False
+            ukey = f"{c}\t{t}"
+            if self._state["reset_stamps"].get(f"pin\t{c}", 0) <= int(now_ts):
+                self._state["reset_stamps"].pop(f"pin\t{c}", None)
+            if self._state["reset_stamps"].get(ukey, 0) <= int(now_ts):
+                self._state["reset_stamps"].pop(ukey, None)
+            self._state["pinned"][c] = {
+                "code": c,
+                "text": t,
+                "pinned_at": int(now_ts),
+                "source": "pinned",
+            }
+            self._state["demoted"].pop(ukey, None)
+            self._state["skips"].pop(ukey, None)
             self._state["unigrams"][ukey] = {
-                "code": code,
-                "text": text,
+                "code": c,
+                "text": t,
                 "count": 10,
                 "non_top1_count": 10,
                 "score": 20.0,
-                "last_ts": now,
-                "source": "user",
+                "last_ts": now_ts,
+                "source": "pinned",
             }
             if self._on_lexicon_upsert:
                 self._on_lexicon_upsert(
-                    term=text,
-                    pinyin=code,
+                    term=t,
+                    pinyin=c,
                     weight=500,
                     source="pinned",
                     note="用户显式置顶",
-                    device_id=str(ev.get("device", "") or "explicit"),
+                    device_id=device_id,
                 )
+            if save:
+                self._bump_version_locked(now_ts)
+                self._save_locked()
             return True
 
-        if op in ("block", "delete"):
-            return self.block_item(code=code, text=text, now=now, save=False)
+    def unpin_item(
+        self, code: str, text: str = "", now: Optional[float] = None, save: bool = True,
+        device_id: str = "explicit",
+    ) -> bool:
+        now_ts = now if now is not None else time.time()
+        c = (code or "").strip().lower().replace(" ", "")
+        t = (text or "").strip()
+        if not c or not _VALID_CODE_RE.fullmatch(c) or re.search(r"[\t\r\n]", t):
+            return False
+        with self._lock:
+            pin = self._state["pinned"].get(c)
+            if not t and pin:
+                t = str(pin.get("text", ""))
+            changed = False
+            if pin and (not t or pin.get("text") == t):
+                self._state["pinned"].pop(c, None)
+                changed = True
+            for ukey, item in list(self._state["unigrams"].items()):
+                if item.get("code") == c and (not t or item.get("text") == t):
+                    if item.get("source") in ("pinned", "user"):
+                        self._state["unigrams"].pop(ukey, None)
+                        changed = True
+            self._state["reset_stamps"][f"pin\t{c}"] = max(int(now_ts), int(self._state["reset_stamps"].get(f"pin\t{c}", 0)))
+            if t:
+                ukey = f"{c}\t{t}"
+                self._state["reset_stamps"][ukey] = max(int(now_ts), int(self._state["reset_stamps"].get(ukey, 0)))
+                if self._on_lexicon_reset:
+                    self._on_lexicon_reset(term=t, code=c, device_id=device_id)
+            if save:
+                self._bump_version_locked(now_ts)
+                self._save_locked()
+            return True
 
-        return False
+    def demote_item(
+        self, code: str, text: str, now: Optional[float] = None, save: bool = True,
+        device_id: str = "explicit",
+    ) -> bool:
+        now_ts = now if now is not None else time.time()
+        c = (code or "").strip().lower().replace(" ", "")
+        t = (text or "").strip()
+        if (not c or not _VALID_CODE_RE.fullmatch(c)
+                or not t or len(t) > 120 or re.search(r"[\t\r\n]", t)
+                or privacy_redactor.is_event_sensitive({"code": c, "text": t}, custom_terms=self.custom_sensitive_terms())[0]):
+            return False
+        with self._lock:
+            ukey = f"{c}\t{t}"
+            if self._is_pinned_locked(c, t):
+                self._state["pinned"].pop(c, None)
+                self._state["reset_stamps"][f"pin\t{c}"] = max(int(now_ts), int(self._state["reset_stamps"].get(f"pin\t{c}", 0)))
+            item = self._state["unigrams"].get(ukey)
+            if item is not None:
+                if item.get("source") in ("pinned", "user"):
+                    item["score"] = 0.0
+                    item["source"] = "user_demote"
+                else:
+                    decayed = _decay(float(item.get("score", 0.0)), float(item.get("last_ts", now_ts)), now_ts)
+                    item["score"] = round(max(0.0, decayed * 0.3), 4)
+                item["last_ts"] = now_ts
+            self._state["short_unigrams"].pop(ukey, None)
+            existing = self._state["demoted"].get(ukey)
+            prev_pen = (
+                _decay(float(existing.get("penalty", 0.0)), float(existing.get("last_ts", now_ts)), now_ts, half_life=_DEMOTE_HALF_LIFE_SECONDS)
+                if existing else 0.0
+            )
+            self._state["demoted"][ukey] = {
+                "code": c,
+                "text": t,
+                "penalty": round(min(5.0, prev_pen + 3.0), 4),
+                "count": int(existing.get("count", 0)) + 1 if existing else 1,
+                "last_ts": now_ts,
+                "source": "user_demote",
+            }
+            self._state["reset_stamps"][ukey] = max(int(now_ts), int(self._state["reset_stamps"].get(ukey, 0)))
+            if save:
+                self._bump_version_locked(now_ts)
+                self._save_locked()
+            return True
+
+    def reset_item(
+        self, code: str, text: str, now: Optional[float] = None, save: bool = True,
+        device_id: str = "explicit",
+    ) -> bool:
+        now_ts = now if now is not None else time.time()
+        c = (code or "").strip().lower().replace(" ", "")
+        t = (text or "").strip()
+        if not t or len(t) > 120 or re.search(r"[\t\r\n]", t) or (c and not _VALID_CODE_RE.fullmatch(c)):
+            return False
+        with self._lock:
+            for store_name in ("unigrams", "short_unigrams", "demoted", "skips"):
+                store = self._state[store_name]
+                for k, v in list(store.items()):
+                    if v.get("text") == t and (not c or v.get("code") == c):
+                        store.pop(k, None)
+            for pcode, pval in list(self._state["pinned"].items()):
+                if pval.get("text") == t and (not c or pcode == c):
+                    self._state["pinned"].pop(pcode, None)
+                    self._state["reset_stamps"][f"pin\t{pcode}"] = max(
+                        int(now_ts), int(self._state["reset_stamps"].get(f"pin\t{pcode}", 0))
+                    )
+            for cat_bucket in self._state["scene_unigrams"].values():
+                for k, v in list(cat_bucket.items()):
+                    if v.get("text") == t and (not c or v.get("code") == c):
+                        cat_bucket.pop(k, None)
+            for k, v in list(self._state["typos"].items()):
+                if v.get("text") == t and (not c or c in (v.get("wrong_code"), v.get("right_code"))):
+                    self._state["typos"].pop(k, None)
+            if self._on_lexicon_reset:
+                self._on_lexicon_reset(term=t, code=c, device_id=device_id)
+            rkey = f"{c}\t{t}" if c else t
+            self._state["reset_stamps"][rkey] = max(int(now_ts), int(self._state["reset_stamps"].get(rkey, 0)))
+            if save:
+                self._bump_version_locked(now_ts)
+                self._save_locked()
+            return True
+
+    def block_context(
+        self, prev_text: str, text: str, now: Optional[float] = None, save: bool = True,
+        device_id: str = "learning-block",
+    ) -> bool:
+        now_ts = now if now is not None else time.time()
+        p = (prev_text or "").strip()
+        t = (text or "").strip()
+        if (not p or not t or len(p) > 120 or len(t) > 120
+                or re.search(r"[\t\r\n]", p) or re.search(r"[\t\r\n]", t)
+                or privacy_redactor.is_event_sensitive({"prev_text": p, "text": t}, custom_terms=self.custom_sensitive_terms())[0]):
+            return False
+        with self._lock:
+            ctx_key = f"ctx\t{p}\t{t}"
+            previous = self._state["blocked"].get(ctx_key)
+            if previous and previous["deleted_at"] >= int(now_ts):
+                return False
+            tombstone = {"id": ctx_key, "deleted_at": int(now_ts)}
+            self._state["blocked"][ctx_key] = tombstone
+            self._state["tombstones"] = [item for item in self._state["tombstones"] if item["id"] != ctx_key]
+            self._state["tombstones"].append(tombstone)
+            self._state["reset_stamps"][ctx_key] = max(int(now_ts), int(self._state["reset_stamps"].get(ctx_key, 0)))
+            pair_key = f"{p}\t{t}"
+            self._state["bigrams"].pop(pair_key, None)
+            self._state["context_ngrams"].pop(pair_key, None)
+            if save:
+                self._bump_version_locked(now_ts)
+                self._save_locked()
+            return True
 
     def block_item(
         self, code: str, text: str, now: Optional[float] = None, save: bool = True,
@@ -813,23 +1355,37 @@ class ContinuousLearningStore:
             self._state["blocked"][bkey] = tombstone
             self._state["tombstones"] = [item for item in self._state["tombstones"] if item["id"] != bkey]
             self._state["tombstones"].append(tombstone)
+            self._state["reset_stamps"][bkey] = max(int(now_ts), int(self._state["reset_stamps"].get(bkey, 0)))
 
-            # Remove matching entries from unigrams, typos, and bigrams
+            # Remove matching entries from unigrams, short_unigrams, demoted, pinned, scene_unigrams, typos, and bigrams
             for store_name in ("unigrams", "typos"):
                 store = self._state[store_name]
                 to_del = [
                     k for k, v in store.items()
-                    if v.get("text") == t and v.get("source") != "user"
+                    if v.get("text") == t and v.get("source") not in ("user", "pinned")
                     and (not c or c in (v.get("code"), v.get("wrong_code"), v.get("right_code")))
                 ]
                 for k in to_del:
                     store.pop(k, None)
+            for store_name in ("short_unigrams", "demoted", "skips"):
+                store = self._state[store_name]
+                for k, v in list(store.items()):
+                    if v.get("text") == t and (not c or v.get("code") == c):
+                        store.pop(k, None)
+            for cat_bucket in self._state["scene_unigrams"].values():
+                for k, v in list(cat_bucket.items()):
+                    if v.get("text") == t and (not c or v.get("code") == c):
+                        cat_bucket.pop(k, None)
 
             if not c:
                 bigrams = self._state["bigrams"]
                 for key, pair in list(bigrams.items()):
                     if t in (pair["prev"], pair["next"], pair["prev"] + pair["next"]):
                         del bigrams[key]
+                ngrams = self._state["context_ngrams"]
+                for key, pair in list(ngrams.items()):
+                    if t in (pair["prev"], pair["next"]):
+                        del ngrams[key]
                 for key, pattern in list(self._state["typo_patterns"].items()):
                     if t in pattern.get("examples", []):
                         self._state["typo_patterns"].pop(key)
@@ -870,6 +1426,64 @@ class ContinuousLearningStore:
             )
             self._state["typos"] = dict(ordered[:_MAX_TYPOS])
 
+        # Prune short_unigrams (24h half-life, drop < 0.15, cap 2000)
+        short_unigrams = self._state["short_unigrams"]
+        alive_short = [
+            (k, v, _decay(float(v.get("score", 0.0)), float(v.get("last_ts", now)), now, half_life=_SHORT_HALF_LIFE_SECONDS))
+            for k, v in short_unigrams.items()
+        ]
+        alive_short = [(k, v, sc) for k, v, sc in alive_short if sc >= 0.15]
+        if len(alive_short) > _MAX_SHORT_UNIGRAMS:
+            alive_short.sort(key=lambda row: -row[2])
+            alive_short = alive_short[:_MAX_SHORT_UNIGRAMS]
+        self._state["short_unigrams"] = {k: v for k, v, _ in alive_short}
+
+        # Prune demoted (14d half-life, drop < 0.15, cap 3000)
+        demoted = self._state["demoted"]
+        alive_demoted = [
+            (k, v, _decay(float(v.get("penalty", 0.0)), float(v.get("last_ts", now)), now, half_life=_DEMOTE_HALF_LIFE_SECONDS))
+            for k, v in demoted.items()
+        ]
+        alive_demoted = [(k, v, pen) for k, v, pen in alive_demoted if pen >= 0.15]
+        if len(alive_demoted) > _MAX_DEMOTED:
+            alive_demoted.sort(key=lambda row: -row[2])
+            alive_demoted = alive_demoted[:_MAX_DEMOTED]
+        self._state["demoted"] = {k: v for k, v, _ in alive_demoted}
+
+        # Prune skips
+        skips = self._state["skips"]
+        if len(skips) > _MAX_SKIPS:
+            ordered = sorted(skips.items(), key=lambda kv: float(kv[1].get("last_ts", 0)), reverse=True)
+            self._state["skips"] = dict(ordered[:_MAX_SKIPS])
+
+        # Prune context_ngrams
+        ngrams = self._state["context_ngrams"]
+        if len(ngrams) > _MAX_CONTEXT_NGRAMS:
+            ordered = sorted(
+                ngrams.items(),
+                key=lambda kv: _decay(float(kv[1].get("score", 0.0)), float(kv[1].get("last_ts", now)), now),
+                reverse=True,
+            )
+            self._state["context_ngrams"] = dict(ordered[:_MAX_CONTEXT_NGRAMS])
+
+        # Prune scene_unigrams (max 500 per category)
+        for cat, bucket in list(self._state["scene_unigrams"].items()):
+            if len(bucket) > _MAX_SCENE_PER_CATEGORY:
+                ordered = sorted(
+                    bucket.items(),
+                    key=lambda kv: _decay(float(kv[1].get("score", 0.0)), float(kv[1].get("last_ts", now)), now),
+                    reverse=True,
+                )
+                self._state["scene_unigrams"][cat] = dict(ordered[:_MAX_SCENE_PER_CATEGORY])
+
+        # Prune reset_stamps (90d TTL, max 5000)
+        cutoff = now - LEARNING_TOMBSTONE_TTL
+        stamps = {k: v for k, v in self._state["reset_stamps"].items() if float(v) > cutoff}
+        if len(stamps) > _MAX_RESET_STAMPS:
+            ordered = sorted(stamps.items(), key=lambda kv: int(kv[1]), reverse=True)
+            stamps = dict(ordered[:_MAX_RESET_STAMPS])
+        self._state["reset_stamps"] = stamps
+
     def _remove_blocks_locked(self, keys: List[str]) -> bool:
         if not keys:
             return False
@@ -889,9 +1503,14 @@ class ContinuousLearningStore:
 
     def _expire_tombstones_locked(self, now: float) -> bool:
         cutoff = now - LEARNING_TOMBSTONE_TTL
-        return self._remove_blocks_locked([
+        removed_blocks = self._remove_blocks_locked([
             key for key, item in self._state["blocked"].items() if item.get("deleted_at", 0) <= cutoff
         ])
+        stamps = self._state.get("reset_stamps", {})
+        expired_stamps = [k for k, ts in stamps.items() if float(ts) <= cutoff]
+        for k in expired_stamps:
+            stamps.pop(k, None)
+        return removed_blocks or bool(expired_stamps)
 
     def unblock_item(self, code: str, text: str) -> bool:
         if not isinstance(code, str) or not isinstance(text, str) or re.search(r"[\t\r\n]", text):
@@ -926,13 +1545,33 @@ class ContinuousLearningStore:
                         "score": round(_decay(entry["score"], entry["last_ts"], now), 4),
                         "last_ts": int(entry["last_ts"]), "source": entry.get("source", "commit_learned"),
                     }
+                    if kind == "word":
+                        row["pinned"] = self._is_pinned_locked(code, text)
                     if kind == "context":
                         row["previous"] = entry["prev"]
                     items.append(row)
+            for entry in self._state.get("demoted", {}).values():
+                code = entry.get("code", "")
+                text = entry.get("text", "")
+                if self._is_blocked_locked(code, text) or self._is_pinned_locked(code, text):
+                    continue
+                penalty = round(_decay(float(entry.get("penalty", 0.0)), float(entry.get("last_ts", now)), now, half_life=_DEMOTE_HALF_LIFE_SECONDS), 4)
+                if penalty < 0.3:
+                    continue
+                items.append({
+                    "kind": "demoted", "code": code, "text": text, "count": int(entry.get("count", 1)),
+                    "score": penalty, "penalty": penalty,
+                    "last_ts": int(entry.get("last_ts", now)), "source": entry.get("source", "user_demote"),
+                })
             for key, block in self._state["blocked"].items():
-                code, _, text = key.rpartition("\t")
-                items.append({"kind": "blocked", "code": code, "text": text, "last_ts": block["deleted_at"],
-                              "expires_at": block["deleted_at"] + LEARNING_TOMBSTONE_TTL})
+                if key.startswith("ctx\t"):
+                    _, prev_p, next_t = key.split("\t", 2)
+                    items.append({"kind": "blocked", "code": "", "previous": prev_p, "text": next_t, "id": key,
+                                  "last_ts": block["deleted_at"], "expires_at": block["deleted_at"] + LEARNING_TOMBSTONE_TTL})
+                else:
+                    code, _, text = key.rpartition("\t")
+                    items.append({"kind": "blocked", "code": code, "text": text, "last_ts": block["deleted_at"],
+                                  "expires_at": block["deleted_at"] + LEARNING_TOMBSTONE_TTL})
             devices = [{"id": key, "last_ts": ts} for key, ts in self._state["devices"].items()]
             items.sort(key=lambda row: -row["last_ts"])
             devices.sort(key=lambda row: -row["last_ts"])
@@ -970,20 +1609,21 @@ class ContinuousLearningStore:
         # Export all non-blocked personal unigrams with gradient Rime weights and proper syllable spacing
         for item in self._state["unigrams"].values():
             score = _decay(float(item.get("score", 0.0)), float(item.get("last_ts", now)), now)
-            if score <= 0.1 and item.get("source") != "user":
+            is_explicit_pin = item.get("source") in ("user", "pinned")
+            if score <= 0.1 and not is_explicit_pin:
                 continue
             term = item["text"]
             code = item["code"]
             if self._is_blocked_locked(code, term):
                 continue
-            if item.get("source") != "user" and existing_readings.get(term, code) != code:
+            if not is_explicit_pin and existing_readings.get(term, code) != code:
                 continue
-            rime_code = (self._rime_pinyin_for_term(term, code) if item.get("source") == "user"
+            rime_code = (self._rime_pinyin_for_term(term, code) if is_explicit_pin
                          else learned_pinyin(term, code))
             if not rime_code:
                 continue
             is_strong = (
-                item.get("source") == "user"
+                is_explicit_pin
                 or int(item.get("non_top1_count", 0)) >= 1
                 or score >= 1.5
             )
@@ -1093,13 +1733,13 @@ class ContinuousLearningStore:
             text, code = item["text"], item["code"]
             if self._is_blocked_locked(code, text):
                 continue
-            if text in targets and (item.get("source") == "user" or learned_pinyin(text, code)):
+            if text in targets and (item.get("source") in ("user", "pinned") or learned_pinyin(text, code)):
                 # Choosing the phrase by abbreviation still needs the full reading
                 # on other devices. Only an actual full reading supersedes it.
                 selected.add(text)
             if text not in needed or not learned_pinyin(text, code):
                 continue
-            if item.get("source") != "user" and _decay(
+            if item.get("source") not in ("user", "pinned") and _decay(
                 float(item.get("score", 0)), float(item.get("last_ts", 0)), now
             ) < 0.4:
                 continue
@@ -1160,7 +1800,8 @@ class ContinuousLearningStore:
             # Build context_bigrams: prev -> [[next, score], ...] (export all non-blocked with gradient score)
             grouped_bigrams: Dict[str, List[Tuple[str, float]]] = {}
             for bitem in self._state["bigrams"].values():
-                if self._is_blocked_locked("", bitem["prev"]) or self._is_blocked_locked("", bitem["next"]):
+                if (self._is_blocked_locked("", bitem["prev"]) or self._is_blocked_locked("", bitem["next"])
+                        or self._is_context_blocked_locked(bitem["prev"], bitem["next"])):
                     continue
                 score = _decay(float(bitem.get("score", 0.0)), float(bitem.get("last_ts", now)), now)
                 if score < 0.5:
@@ -1172,21 +1813,111 @@ class ContinuousLearningStore:
                 pairs.sort(key=lambda x: -x[1])
                 context_bigrams[prev_w] = [[nxt, sc] for nxt, sc in pairs[:_MAX_BIGRAMS_PER_PREV]]
 
+            # Build context_ngrams: multi-word ctx -> [[next, score], ...] (score >= 0.5, top 6)
+            grouped_ngrams: Dict[str, List[Tuple[str, float]]] = {}
+            for nitem in self._state.get("context_ngrams", {}).values():
+                if (self._is_blocked_locked("", nitem["prev"]) or self._is_blocked_locked("", nitem["next"])
+                        or self._is_context_blocked_locked(nitem["prev"], nitem["next"])):
+                    continue
+                score = _decay(float(nitem.get("score", 0.0)), float(nitem.get("last_ts", now)), now)
+                if score < 0.5:
+                    continue
+                grouped_ngrams.setdefault(nitem["prev"], []).append((nitem["next"], round(score, 3)))
+
+            context_ngrams: Dict[str, List[List[Any]]] = {}
+            for ctx_w, pairs in grouped_ngrams.items():
+                pairs.sort(key=lambda x: -x[1])
+                context_ngrams[ctx_w] = [[nxt, sc] for nxt, sc in pairs[:6]]
+
             # Build unigram_boost: code -> [[text, score], ...] (export all non-blocked personal preferences)
             grouped_unigrams: Dict[str, List[Tuple[str, float]]] = {}
+            grouped_mixed: Dict[str, List[Tuple[str, float]]] = {}
             for uitem in self._state["unigrams"].values():
-                if self._is_blocked_locked(uitem["code"], uitem["text"]):
+                ucode, utext = uitem["code"], uitem["text"]
+                if self._is_blocked_locked(ucode, utext):
                     continue
+                is_pin = uitem.get("source") in ("user", "pinned") or self._is_pinned_locked(ucode, utext)
                 score = _decay(float(uitem.get("score", 0.0)), float(uitem.get("last_ts", now)), now)
-                if score > 0.1 or uitem.get("source") == "user":
-                    grouped_unigrams.setdefault(uitem["code"], []).append((uitem["text"], round(score, 3)))
+                if score > 0.1 or is_pin:
+                    grouped_unigrams.setdefault(ucode, []).append((utext, round(score, 3)))
+                    if not _is_pure_cjk(utext) and (is_pin or not _is_short_ascii_hijack(ucode, utext)):
+                        grouped_mixed.setdefault(ucode, []).append((utext, round(score, 3)))
 
             unigram_boost: Dict[str, List[List[Any]]] = {}
             for code, pairs in grouped_unigrams.items():
                 pairs.sort(key=lambda x: -x[1])
                 unigram_boost[code] = [[txt, sc] for txt, sc in pairs[:8]]
 
+            mixed_terms: Dict[str, List[List[Any]]] = {}
+            for code, pairs in grouped_mixed.items():
+                pairs.sort(key=lambda x: -x[1])
+                mixed_terms[code] = [[txt, sc] for txt, sc in pairs[:6]]
+
+            # Build short_term_unigrams: 24h half-life, score >= 0.5, top 6
+            grouped_short: Dict[str, List[Tuple[str, float]]] = {}
+            for sitem in self._state.get("short_unigrams", {}).values():
+                scode, stext = sitem["code"], sitem["text"]
+                if self._is_blocked_locked(scode, stext):
+                    continue
+                score = _decay(float(sitem.get("score", 0.0)), float(sitem.get("last_ts", now)), now, half_life=_SHORT_HALF_LIFE_SECONDS)
+                if score >= 0.5:
+                    grouped_short.setdefault(scode, []).append((stext, round(score, 3)))
+
+            short_term_unigrams: Dict[str, List[List[Any]]] = {}
+            for code, pairs in grouped_short.items():
+                pairs.sort(key=lambda x: -x[1])
+                short_term_unigrams[code] = [[txt, sc] for txt, sc in pairs[:6]]
+
+            # Build scene_unigrams: category -> code -> [[text, score], ...] (score >= 0.8, top 4)
+            scene_unigrams: Dict[str, Dict[str, List[List[Any]]]] = {}
+            for cat, bucket in self._state.get("scene_unigrams", {}).items():
+                if cat not in _ALLOWED_APP_CATEGORIES:
+                    continue
+                grouped_cat: Dict[str, List[Tuple[str, float]]] = {}
+                for citem in bucket.values():
+                    ccode, ctext = citem["code"], citem["text"]
+                    if self._is_blocked_locked(ccode, ctext):
+                        continue
+                    score = _decay(float(citem.get("score", 0.0)), float(citem.get("last_ts", now)), now)
+                    if score >= 0.8:
+                        grouped_cat.setdefault(ccode, []).append((ctext, round(score, 3)))
+                if grouped_cat:
+                    cat_out: Dict[str, List[List[Any]]] = {}
+                    for code, pairs in grouped_cat.items():
+                        pairs.sort(key=lambda x: -x[1])
+                        cat_out[code] = [[txt, sc] for txt, sc in pairs[:4]]
+                    scene_unigrams[cat] = cat_out
+
+            # Build pinned_unigrams: code -> text (excluding blocked or sensitive)
+            pinned_unigrams: Dict[str, str] = {}
+            for pcode, pitem in self._state.get("pinned", {}).items():
+                ptext = str(pitem.get("text", ""))
+                if not ptext or self._is_blocked_locked(pcode, ptext):
+                    continue
+                if privacy_redactor.is_event_sensitive({"code": pcode, "text": ptext}, custom_terms=custom_terms)[0]:
+                    continue
+                pinned_unigrams[pcode] = ptext
+
+            # Build demoted_unigrams: code -> [[text, penalty], ...] (14d half-life, penalty >= 0.3, top 8)
+            grouped_demoted: Dict[str, List[Tuple[str, float]]] = {}
+            for ditem in self._state.get("demoted", {}).values():
+                dcode, dtext = ditem["code"], ditem["text"]
+                if self._is_blocked_locked(dcode, dtext) or self._is_pinned_locked(dcode, dtext):
+                    continue
+                pen = _decay(float(ditem.get("penalty", 0.0)), float(ditem.get("last_ts", now)), now, half_life=_DEMOTE_HALF_LIFE_SECONDS)
+                if pen >= 0.3:
+                    grouped_demoted.setdefault(dcode, []).append((dtext, round(pen, 3)))
+
+            demoted_unigrams: Dict[str, List[List[Any]]] = {}
+            for code, pairs in grouped_demoted.items():
+                pairs.sort(key=lambda x: -x[1])
+                demoted_unigrams[code] = [[txt, pen] for txt, pen in pairs[:8]]
+
             additions = self._append_derived_locked(now, unigram_boost, custom_terms, existing_yaml)
+            speculative_unigrams: Dict[str, List[str]] = {}
+            for scode, sterm in additions:
+                if f"{scode}\t{sterm}" not in self._state["unigrams"]:
+                    speculative_unigrams.setdefault(scode, []).append(sterm)
             # Expiry and changes to privacy settings can retract suggestions without
             # an incoming event. Persist only a fingerprint for incremental sync.
             digest = hashlib.sha256(json.dumps(additions).encode()).hexdigest()
@@ -1216,7 +1947,15 @@ class ContinuousLearningStore:
                 "rime_user_dict_yaml": self._build_rime_user_dict_yaml_locked(now, ver, existing_yaml),
                 "rime_typo_custom_yaml": self._build_rime_typo_custom_yaml_locked(),
                 "context_bigrams": context_bigrams,
+                "context_ngrams": context_ngrams,
                 "unigram_boost": unigram_boost,
+                "short_term_unigrams": short_term_unigrams,
+                "scene_unigrams": scene_unigrams,
+                "mixed_terms": mixed_terms,
+                "pinned_unigrams": pinned_unigrams,
+                "speculative_unigrams": speculative_unigrams,
+                "demoted_unigrams": demoted_unigrams,
+                "reset_stamps": dict(self._state.get("reset_stamps", {})),
                 "deleted_ids": deleted_ids,
                 "tombstones": self._state["tombstones"].copy(),
                 "stats": {
@@ -1225,5 +1964,9 @@ class ContinuousLearningStore:
                     "typo_count": len(self._state["typos"]),
                     "typo_pattern_count": len(self._state["typo_patterns"]),
                     "blocked_count": len(self._state["blocked"]),
+                    "pinned_count": len(self._state.get("pinned", {})),
+                    "demoted_count": len(self._state.get("demoted", {})),
+                    "short_unigram_count": len(self._state.get("short_unigrams", {})),
+                    "context_ngram_count": len(self._state.get("context_ngrams", {})),
                 },
             }

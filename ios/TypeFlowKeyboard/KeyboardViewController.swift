@@ -25,6 +25,11 @@ final class KeyboardViewController: UIInputViewController {
     private var predictionGeneration: UInt64 = 0
     private var nextWordPredictions: [String] = []
 
+    // Session adaptive learning trackers
+    private let misselectionTracker = MisselectionTracker()
+    private var lastDocumentID: UUID?
+    private var suppressNextTextDidChangeResetUntil: TimeInterval = 0
+
     // Pre-warmed haptic engines (never re-instantiated per keystroke)
     private let lightFeedback = UIImpactFeedbackGenerator(style: .light)
     private let mediumFeedback = UIImpactFeedbackGenerator(style: .medium)
@@ -180,6 +185,9 @@ final class KeyboardViewController: UIInputViewController {
         clipboardTask?.cancel()
         clipboardTask = nil
         isClipboardPanelOpen = false
+        rootView.dismissCandidateControlBar()
+        misselectionTracker.reset()
+        ConsecutivePhraseTracker.shared.resetChain()
         cancelActiveAI()
         if !composingRaw.isEmpty {
             commitRawComposing()
@@ -190,7 +198,14 @@ final class KeyboardViewController: UIInputViewController {
         super.textDidChange(textInput)
         refreshPrivateFieldCache()
         updateReturnKeyMetadata()
+        let currentDocID = textDocumentProxy.documentIdentifier
+        let docChanged = lastDocumentID != nil && lastDocumentID != currentDocID
+        lastDocumentID = currentDocID
+
         if privateField {
+            misselectionTracker.reset()
+            ConsecutivePhraseTracker.shared.resetChain()
+            rootView.dismissCandidateControlBar()
             cancelActiveAI()
             stopPreview()
             predictionGeneration &+= 1
@@ -198,7 +213,11 @@ final class KeyboardViewController: UIInputViewController {
             clearComposing()
             return
         }
-        if let previewDocument, previewDocument != textDocumentProxy.documentIdentifier {
+        if docChanged || ProcessInfo.processInfo.systemUptime > suppressNextTextDidChangeResetUntil {
+            misselectionTracker.reset()
+            ConsecutivePhraseTracker.shared.resetChain()
+        }
+        if let previewDocument, previewDocument != currentDocID {
             stopPreview()
         }
         // Only inspect document text when not actively composing on the soft keyboard
@@ -371,6 +390,12 @@ final class KeyboardViewController: UIInputViewController {
             self?.barState = .idle
             self?.render()
         }
+        rootView.isCandidatePinned = { [weak self] idx in
+            self?.isLocalCandidatePinned(at: idx) ?? false
+        }
+        rootView.onControlCandidate = { [weak self] idx, action in
+            self?.handleCandidateControl(at: idx, action: action)
+        }
     }
 
     // MARK: - Audio, Haptics & Config
@@ -409,6 +434,8 @@ final class KeyboardViewController: UIInputViewController {
         ConfigStore.shared.reload()
         let cfg = ConfigStore.shared.config
         LearningSyncManager.shared.refreshScopeIfNeeded(config: cfg)
+        TypingMetricsStore.shared.selectScope(cfg.learningScope)
+        ConsecutivePhraseTracker.shared.selectScope(cfg.learningScope)
         if resetCandidates || old.learningScope != cfg.learningScope || !old.sameLearningSettings(as: cfg) {
             predictionGeneration &+= 1
             queryGeneration &+= 1
@@ -440,6 +467,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func render() {
         let cfg = ConfigStore.shared.config
+        rootView.hasContextForControl = !cachedPrevCJKContext.isEmpty || !trailingCJKContext(maxChars: 12).isEmpty
         rootView.applyState(
             barState: barState,
             keyboardPage: keyboardPage,
@@ -622,6 +650,8 @@ final class KeyboardViewController: UIInputViewController {
         clearInlineDocumentCandidates()
         isClipboardPanelOpen = false
         clipboardStatusHint = ""
+        misselectionTracker.reset()
+        ConsecutivePhraseTracker.shared.resetChain()
         textDocumentProxy.insertText(item.text)
         render()
         didEditText()
@@ -693,7 +723,7 @@ final class KeyboardViewController: UIInputViewController {
         if shouldCompose, ch.count == 1, let scalar = ch.lowercased().unicodeScalars.first, (97...122).contains(scalar.value) {
             // Only perform ONE XPC context read when starting a new composing word!
             if composingRaw.isEmpty {
-                cachedPrevCJKContext = trailingCJKContext(maxChars: 6)
+                cachedPrevCJKContext = currentPrevCJKContext(maxChars: 12)
             }
             composingRaw.append(ch.lowercased())
             selectedT9Syllable = nil
@@ -729,7 +759,7 @@ final class KeyboardViewController: UIInputViewController {
         let config = ConfigStore.shared.config
         if isChineseMode && config.enableLocalPinyin && !privateField {
             if composingRaw.isEmpty {
-                cachedPrevCJKContext = trailingCJKContext(maxChars: 6)
+                cachedPrevCJKContext = currentPrevCJKContext(maxChars: 12)
             }
             composingRaw.append(digit)
             selectedT9Syllable = nil
@@ -768,13 +798,27 @@ final class KeyboardViewController: UIInputViewController {
         let cfg = ConfigStore.shared.config
         let scheme = cfg.pinyinScheme
         let fuzzyOptions = cfg.fuzzyPinyinOptions
+        let isPrivate = privateField
 
         pinyinQueue.async { [weak self] in
+            let startTime = CFAbsoluteTimeGetCurrent()
             let result: PinyinQueryResult
             if isT9 {
                 result = LocalPinyinEngine.shared.queryT9(digits: raw, selectedSyllable: pinnedSyl, prevText: prev)
             } else {
                 result = LocalPinyinEngine.shared.query(rawInput: raw, prevText: prev, scheme: scheme, fuzzyOptions: fuzzyOptions)
+            }
+            let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+            if !isPrivate && cfg.permitsLearning([raw], context: prev) {
+                let top1 = result.candidates.first?.text ?? ""
+                let hadInitialsRecall = result.candidates.prefix(5).contains { $0.isPersonal }
+                TypingMetricsStore.shared.recordCandidateGeneration(
+                    code: raw,
+                    prevText: prev,
+                    top1: top1,
+                    latencyMs: latencyMs,
+                    hadInitialsRecall: hadInitialsRecall
+                )
             }
             DispatchQueue.main.async {
                 guard let self, self.queryGeneration == gen, self.composingRaw == raw else { return }
@@ -802,7 +846,7 @@ final class KeyboardViewController: UIInputViewController {
             let consume = min(inline.count, max(1, chosen.consumedCount))
             let consumedCode = String(inline.prefix(consume))
             let remaining = String(inline.dropFirst(consume))
-            let prevText = trailingCJKBefore(asciiTailLength: inline.count, maxChars: 6)
+            let prevContext = trailingCJKBefore(asciiTailLength: inline.count, maxChars: 12)
             let cfg = ConfigStore.shared.config
             let committedText: String
             if cfg.addCJKSpacing {
@@ -817,29 +861,40 @@ final class KeyboardViewController: UIInputViewController {
                 committedText = chosen.text
             }
 
+            suppressNextTextDidChangeResetUntil = ProcessInfo.processInfo.systemUptime + 0.15
             replaceInDocument(deleteCount: inline.count, newText: committedText + remaining)
-            if !privateField {
-                Task { @MainActor in
-                    LearningSyncManager.shared.recordCommit(code: consumedCode, text: chosen.text, rank: index + 1, top1: top1, prevText: prevText, config: cfg)
-                }
-            }
+            recordAdaptiveCommit(code: consumedCode, chosen: chosen, rank: index + 1, top1: top1, prevContext: prevContext, config: cfg)
             if remaining.isEmpty {
                 inlineDocumentPinyin = ""
-                cachedPrevCJKContext = String((prevText + chosen.text).suffix(6))
+                cachedPrevCJKContext = String((prevContext + chosen.text).suffix(12))
                 barState = .idle
                 render()
                 scheduleNextWordPredictions(context: cachedPrevCJKContext)
             } else {
                 inlineDocumentPinyin = remaining
-                cachedPrevCJKContext = String((prevText + chosen.text).suffix(6))
+                cachedPrevCJKContext = String((prevContext + chosen.text).suffix(12))
                 queryGeneration &+= 1
                 let gen = queryGeneration
                 let prev = cachedPrevCJKContext
                 let cfg = ConfigStore.shared.config
                 let scheme = cfg.pinyinScheme
                 let fuzzyOptions = cfg.fuzzyPinyinOptions
+                let isPrivate = privateField
                 pinyinQueue.async { [weak self] in
+                    let startTime = CFAbsoluteTimeGetCurrent()
                     let nextRes = LocalPinyinEngine.shared.query(rawInput: remaining, prevText: prev, scheme: scheme, fuzzyOptions: fuzzyOptions)
+                    let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+                    if !isPrivate && cfg.permitsLearning([remaining], context: prev) {
+                        let nextTop1 = nextRes.candidates.first?.text ?? ""
+                        let hadInitialsRecall = nextRes.candidates.prefix(5).contains { $0.isPersonal }
+                        TypingMetricsStore.shared.recordCandidateGeneration(
+                            code: remaining,
+                            prevText: prev,
+                            top1: nextTop1,
+                            latencyMs: latencyMs,
+                            hadInitialsRecall: hadInitialsRecall
+                        )
+                    }
                     DispatchQueue.main.async {
                         guard let self, self.queryGeneration == gen else { return }
                         self.barState = nextRes.candidates.isEmpty ? .idle : .localComposing(display: nextRes.segmentedDisplay, candidates: nextRes.candidates)
@@ -851,7 +906,7 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         // Case B: Soft keyboard composing buffer
-        let prevText = cachedPrevCJKContext
+        let prevContext = cachedPrevCJKContext
         let raw = composingRaw
         let consume = min(raw.count, max(1, chosen.consumedCount))
         let consumedCode = String(raw.prefix(consume))
@@ -865,19 +920,18 @@ final class KeyboardViewController: UIInputViewController {
         } else {
             committedText = chosen.text
         }
+        suppressNextTextDidChangeResetUntil = ProcessInfo.processInfo.systemUptime + 0.15
         textDocumentProxy.insertText(committedText)
         // Update cached context in memory without doing an XPC roundtrip!
-        cachedPrevCJKContext = String((prevText + chosen.text).suffix(6))
+        cachedPrevCJKContext = String((prevContext + chosen.text).suffix(12))
 
         let learningCode: String? = {
             if consumedCode.allSatisfy({ $0 >= "a" && $0 <= "z" }) { return consumedCode }
             if let syl = selectedT9Syllable, syl.count == consume { return syl }
             return nil
         }()
-        if !privateField, let code = learningCode {
-            Task { @MainActor in
-                LearningSyncManager.shared.recordCommit(code: code, text: chosen.text, rank: index + 1, top1: top1, prevText: prevText, config: cfg)
-            }
+        if let code = learningCode {
+            recordAdaptiveCommit(code: code, chosen: chosen, rank: index + 1, top1: top1, prevContext: prevContext, config: cfg)
         }
 
         composingRaw = remaining
@@ -930,11 +984,24 @@ final class KeyboardViewController: UIInputViewController {
         let raw = composingRaw
         let isT9 = layoutMode == .t9 && raw.allSatisfy { $0 >= "2" && $0 <= "9" }
         let cfg = ConfigStore.shared.config
+        let startTime = CFAbsoluteTimeGetCurrent()
         let result: PinyinQueryResult
         if isT9 {
             result = LocalPinyinEngine.shared.queryT9(digits: raw, selectedSyllable: selectedT9Syllable, prevText: cachedPrevCJKContext)
         } else {
             result = LocalPinyinEngine.shared.query(rawInput: raw, prevText: cachedPrevCJKContext, scheme: cfg.pinyinScheme, fuzzyOptions: cfg.fuzzyPinyinOptions)
+        }
+        let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+        if !privateField && cfg.permitsLearning([raw], context: cachedPrevCJKContext) {
+            let top1 = result.candidates.first?.text ?? ""
+            let hadInitialsRecall = result.candidates.prefix(5).contains { $0.isPersonal }
+            TypingMetricsStore.shared.recordCandidateGeneration(
+                code: raw,
+                prevText: cachedPrevCJKContext,
+                top1: top1,
+                latencyMs: latencyMs,
+                hadInitialsRecall: hadInitialsRecall
+            )
         }
         queryGeneration &+= 1
         t9Syllables = result.t9Syllables
@@ -991,6 +1058,8 @@ final class KeyboardViewController: UIInputViewController {
         }
         if case .ready = barState { barState = .idle; render() }
         if !nextWordPredictions.isEmpty { nextWordPredictions = []; render() }
+        misselectionTracker.reset()
+        ConsecutivePhraseTracker.shared.resetChain()
         textDocumentProxy.insertText(" ")
         // Native iOS behavior: Space on 123 / #+= auto-returns to letters
         if keyboardPage != .letters {
@@ -1009,6 +1078,8 @@ final class KeyboardViewController: UIInputViewController {
         clearInlineDocumentCandidates()
         if case .ready = barState { barState = .idle; render() }
         if !nextWordPredictions.isEmpty { nextWordPredictions = []; render() }
+        misselectionTracker.reset()
+        ConsecutivePhraseTracker.shared.resetChain()
         textDocumentProxy.insertText("\n")
         if keyboardPage != .letters {
             keyboardPage = .letters
@@ -1041,6 +1112,9 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         if case .ready = barState { barState = .idle; render() }
+        misselectionTracker.recordBackspace()
+        ConsecutivePhraseTracker.shared.resetChain()
+        suppressNextTextDidChangeResetUntil = ProcessInfo.processInfo.systemUptime + 0.15
         textDocumentProxy.deleteBackward()
         didEditText()
     }
@@ -1053,7 +1127,10 @@ final class KeyboardViewController: UIInputViewController {
         }
         clearInlineDocumentCandidates()
         if case .ready = barState { barState = .idle; render() }
+        ConsecutivePhraseTracker.shared.resetChain()
         guard let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty else {
+            misselectionTracker.recordBackspace()
+            suppressNextTextDidChangeResetUntil = ProcessInfo.processInfo.systemUptime + 0.15
             textDocumentProxy.deleteBackward()
             return
         }
@@ -1069,7 +1146,10 @@ final class KeyboardViewController: UIInputViewController {
             count += 1
             if count >= 16 { break }
         }
-        for _ in 0..<max(1, count) {
+        let deleteCount = max(1, count)
+        misselectionTracker.recordBackspace(deletedCount: deleteCount)
+        suppressNextTextDidChangeResetUntil = ProcessInfo.processInfo.systemUptime + 0.15
+        for _ in 0..<deleteCount {
             textDocumentProxy.deleteBackward()
         }
         didEditText()
@@ -1077,6 +1157,8 @@ final class KeyboardViewController: UIInputViewController {
 
     private func moveCursor(by offset: Int) {
         guard offset != 0, composingRaw.isEmpty else { return }
+        misselectionTracker.reset()
+        ConsecutivePhraseTracker.shared.resetChain()
         textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
     }
 
@@ -1110,6 +1192,8 @@ final class KeyboardViewController: UIInputViewController {
         let wasComposing = !composingRaw.isEmpty
         if wasComposing { commitBestOrRawBeforePunctuation() }
         clearInlineDocumentCandidates()
+        misselectionTracker.reset()
+        ConsecutivePhraseTracker.shared.resetChain()
         if case .ready = barState { barState = .idle; render() }
         let shouldClearPreds = !nextWordPredictions.isEmpty
         if shouldClearPreds { nextWordPredictions = [] }
@@ -1150,13 +1234,27 @@ final class KeyboardViewController: UIInputViewController {
             clearInlineDocumentCandidates()
             return
         }
-        let prev = trailingCJKBefore(asciiTailLength: tail.count, maxChars: 6)
+        let prev = trailingCJKBefore(asciiTailLength: tail.count, maxChars: 12)
         let scheme = config.pinyinScheme
         let fuzzyOptions = config.fuzzyPinyinOptions
+        let isPrivate = privateField
         queryGeneration &+= 1
         let gen = queryGeneration
         pinyinQueue.async { [weak self] in
+            let startTime = CFAbsoluteTimeGetCurrent()
             let res = LocalPinyinEngine.shared.query(rawInput: tail, prevText: prev, scheme: scheme, fuzzyOptions: fuzzyOptions)
+            let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+            if !isPrivate && config.permitsLearning([tail], context: prev) {
+                let top1 = res.candidates.first?.text ?? ""
+                let hadInitialsRecall = res.candidates.prefix(5).contains { $0.isPersonal }
+                TypingMetricsStore.shared.recordCandidateGeneration(
+                    code: tail,
+                    prevText: prev,
+                    top1: top1,
+                    latencyMs: latencyMs,
+                    hadInitialsRecall: hadInitialsRecall
+                )
+            }
             DispatchQueue.main.async {
                 guard let self, self.queryGeneration == gen, self.composingRaw.isEmpty else { return }
                 if res.candidates.isEmpty {
@@ -1229,7 +1327,7 @@ final class KeyboardViewController: UIInputViewController {
         if case .loading = barState { return }
         if case .ready = barState { return }
 
-        let ctx = context ?? trailingCJKContext(maxChars: 6)
+        let ctx = context ?? currentPrevCJKContext(maxChars: 12)
         guard !ctx.isEmpty else {
             predictionGeneration &+= 1
             if !nextWordPredictions.isEmpty {
@@ -1261,17 +1359,228 @@ final class KeyboardViewController: UIInputViewController {
         playKeySound(.letter)
         hapticLight()
 
-        let prevCtx = trailingCJKContext(maxChars: 6)
+        let prevCtx = currentPrevCJKContext(maxChars: 12)
+        suppressNextTextDidChangeResetUntil = ProcessInfo.processInfo.systemUptime + 0.15
         textDocumentProxy.insertText(word)
 
         let cfg = ConfigStore.shared.config
         if !privateField && cfg.enableLocalLearning && cfg.permitsLearning([word], context: prevCtx) {
-            LocalLearningStore.shared.recordLocalCommit(code: "", text: word, rank: 1, prevText: prevCtx)
+            LocalLearningStore.shared.recordLocalCommit(
+                code: "",
+                text: word,
+                rank: 1,
+                prevText: String(prevCtx.suffix(6)),
+                prevContext: prevCtx
+            )
+            TypingMetricsStore.shared.recordCommit(
+                code: "",
+                text: word,
+                rank: 1,
+                wasRecalled: false,
+                wasLearned: true,
+                savedKeystrokes: max(0, word.count * 2)
+            )
         }
 
-        cachedPrevCJKContext = String((prevCtx + word).suffix(6))
+        cachedPrevCJKContext = String((prevCtx + word).suffix(12))
         scheduleNextWordPredictions(context: cachedPrevCJKContext)
         didEditText()
+    }
+
+    // MARK: - Adaptive Learning Commit & Candidate Control
+
+    private func recordAdaptiveCommit(
+        code: String,
+        chosen: LocalCandidate,
+        rank: Int,
+        top1: String,
+        prevContext: String,
+        config cfg: TypeFlowConfig
+    ) {
+        guard !privateField,
+              cfg.permitsLearning([code, chosen.text, top1], context: prevContext) else { return }
+
+        let shortPrev = String(prevContext.suffix(6))
+
+        if let signal = misselectionTracker.consumeCorrectionIfMatched(code: code, rightText: chosen.text) {
+            Task { @MainActor in
+                LearningSyncManager.shared.recordMisselect(
+                    code: signal.code,
+                    wrongText: signal.wrongText,
+                    rightText: signal.rightText,
+                    wrongRank: signal.wrongRank,
+                    rightRank: rank,
+                    prevText: signal.prevText,
+                    config: cfg
+                )
+            }
+            TypingMetricsStore.shared.recordQuickDeleteRetype(wasLearned: chosen.isPersonal)
+            TypingMetricsStore.shared.recordLearnedCorrectionOrBlock()
+        }
+
+        Task { @MainActor in
+            LearningSyncManager.shared.recordCommit(
+                code: code,
+                text: chosen.text,
+                rank: rank,
+                top1: top1,
+                prevText: shortPrev,
+                prevContext: prevContext,
+                config: cfg
+            )
+        }
+
+        misselectionTracker.recordCommit(code: code, text: chosen.text, rank: rank, prevText: shortPrev)
+
+        let promoted = ConsecutivePhraseTracker.shared.recordCommit(code: code, text: chosen.text)
+        for (phraseCode, phrase) in promoted {
+            LocalLearningStore.shared.registerSpeculativePhrase(code: phraseCode, text: phrase)
+        }
+
+        let mode = TypingMetricsStore.classifyMode(code: code, text: chosen.text)
+        let savedKeystrokes = mode == .initials ? max(0, chosen.text.count * 3 - code.count) : 0
+        TypingMetricsStore.shared.recordCommit(
+            code: code,
+            text: chosen.text,
+            rank: rank,
+            wasRecalled: chosen.isPersonal,
+            wasLearned: chosen.isPersonal,
+            savedKeystrokes: savedKeystrokes
+        )
+    }
+
+    private func activeCodeForCandidate(_ candidate: LocalCandidate) -> String {
+        let raw = !composingRaw.isEmpty ? composingRaw : inlineDocumentPinyin
+        guard !raw.isEmpty else { return "" }
+        let consume = min(raw.count, max(1, candidate.consumedCount))
+        let prefix = String(raw.prefix(consume))
+        if prefix.allSatisfy({ ($0 >= "a" && $0 <= "z") || ($0 >= "A" && $0 <= "Z") }) {
+            return prefix.lowercased()
+        }
+        if let syl = selectedT9Syllable, syl.count == consume {
+            return syl.lowercased()
+        }
+        return ""
+    }
+
+    private func isLocalCandidatePinned(at index: Int) -> Bool {
+        guard case .localComposing(_, let candidates) = barState,
+              candidates.indices.contains(index) else { return false }
+        let candidate = candidates[index]
+        let code = activeCodeForCandidate(candidate)
+        guard !code.isEmpty else { return false }
+        return LocalLearningStore.shared.isPinned(code: code, text: candidate.text)
+    }
+
+    private func handleCandidateControl(at index: Int, action: CandidateControlAction) {
+        let cfg = ConfigStore.shared.config
+
+        switch barState {
+        case .localComposing(_, let candidates):
+            guard candidates.indices.contains(index) else { return }
+            let chosen = candidates[index]
+            let code = activeCodeForCandidate(chosen)
+            let prevCtx = currentPrevCJKContext(maxChars: 12)
+
+            var syncOp = ""
+            var syncCode = code
+            var syncText = chosen.text
+            var syncPrev = ""
+
+            switch action {
+            case .pin:
+                guard !code.isEmpty else { return }
+                LocalLearningStore.shared.pinLocal(code: code, text: chosen.text)
+                syncOp = "pin"
+            case .unpin:
+                guard !code.isEmpty else { return }
+                LocalLearningStore.shared.unpinLocal(code: code)
+                syncOp = "unpin"
+            case .demote:
+                guard !code.isEmpty else { return }
+                LocalLearningStore.shared.demoteLocal(code: code, text: chosen.text)
+                TypingMetricsStore.shared.recordLearnedCorrectionOrBlock()
+                syncOp = "demote"
+            case .resetDefault:
+                LocalLearningStore.shared.resetLocal(code: code, text: chosen.text)
+                TypingMetricsStore.shared.recordLearnedCorrectionOrBlock()
+                syncOp = "reset"
+            case .blockContext:
+                guard !prevCtx.isEmpty else { return }
+                LocalLearningStore.shared.blockLocalContext(prevText: prevCtx, text: chosen.text)
+                TypingMetricsStore.shared.recordLearnedCorrectionOrBlock()
+                syncOp = "block_context"
+                syncCode = ""
+                syncPrev = prevCtx
+            case .blockCode:
+                let compact = LocalLearningStore.compactCode(code)
+                if !compact.isEmpty {
+                    LocalLearningStore.shared.blockLocalTerm("\(compact)\t\(chosen.text)")
+                    syncCode = compact
+                } else {
+                    LocalLearningStore.shared.blockLocalTerm(chosen.text)
+                    syncCode = ""
+                }
+                TypingMetricsStore.shared.recordLearnedCorrectionOrBlock()
+                syncOp = "block"
+            case .blockWord:
+                LocalLearningStore.shared.blockLocalTerm(chosen.text)
+                TypingMetricsStore.shared.recordLearnedCorrectionOrBlock()
+                syncOp = "block"
+                syncCode = ""
+            }
+
+            if !composingRaw.isEmpty {
+                scheduleAsyncLocalQuery()
+            } else {
+                syncInlineDocumentCandidatesIfNeeded()
+            }
+
+            if hasFullAccess && !privateField && !syncOp.isEmpty {
+                let op = syncOp
+                let c = syncCode
+                let t = syncText
+                let p = syncPrev
+                Task { @MainActor in
+                    await LearningSyncManager.shared.sendControl(op: op, code: c, text: t, prevText: p, config: cfg)
+                }
+            }
+
+        case .idle:
+            guard nextWordPredictions.indices.contains(index) else { return }
+            let word = nextWordPredictions[index]
+            let prevCtx = currentPrevCJKContext(maxChars: 12)
+
+            var syncOp = ""
+            var syncPrev = ""
+            switch action {
+            case .blockContext:
+                guard !prevCtx.isEmpty else { return }
+                LocalLearningStore.shared.blockLocalContext(prevText: prevCtx, text: word)
+                TypingMetricsStore.shared.recordLearnedCorrectionOrBlock()
+                syncOp = "block_context"
+                syncPrev = prevCtx
+            case .blockWord, .blockCode:
+                LocalLearningStore.shared.blockLocalTerm(word)
+                TypingMetricsStore.shared.recordLearnedCorrectionOrBlock()
+                syncOp = "block"
+            default:
+                return
+            }
+
+            scheduleNextWordPredictions(context: prevCtx)
+
+            if hasFullAccess && !privateField && !syncOp.isEmpty {
+                let op = syncOp
+                let p = syncPrev
+                Task { @MainActor in
+                    await LearningSyncManager.shared.sendControl(op: op, code: "", text: word, prevText: p, config: cfg)
+                }
+            }
+
+        default:
+            return
+        }
     }
 
     // MARK: - Background Precompute & Auto Pause
@@ -1548,6 +1857,16 @@ final class KeyboardViewController: UIInputViewController {
             textDocumentProxy.deleteBackward()
         }
         textDocumentProxy.insertText(newText)
+    }
+
+    private func currentPrevCJKContext(maxChars: Int = 12) -> String {
+        if let before = textDocumentProxy.documentContextBeforeInput {
+            if before.isEmpty {
+                return String(cachedPrevCJKContext.suffix(maxChars))
+            }
+            return trailingCJKContext(maxChars: maxChars)
+        }
+        return String(cachedPrevCJKContext.suffix(maxChars))
     }
 
     private func trailingCJKContext(maxChars: Int) -> String {
