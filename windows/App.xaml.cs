@@ -16,6 +16,7 @@ public partial class App : System.Windows.Application
     private PreferencesWindow? _prefsWindow;
     private UpdateCheckResult? _availableUpdate;
     private QuietAppUpdate? _pendingUpdate;
+    private System.Windows.Threading.DispatcherTimer? _idleUpdateTimer;
     private bool _updating;
     private CancellationTokenSource? _updateChecks;
     private (bool Auto, bool Silent, string Host, string Token, string Channel, string Repo) _updateSettings;
@@ -209,13 +210,22 @@ public partial class App : System.Windows.Application
         prefsItem.Click += (_, _) => ShowPreferences();
         menu.Items.Add(prefsItem);
 
-        var updateLabel = _availableUpdate is { HasUpdate: true }
-            ? $"立即更新到 v{_availableUpdate.LatestVersion}…"
-            : $"检查更新 (v{UpdateManager.CurrentVersion})…";
-        var updateItem = new System.Windows.Forms.ToolStripMenuItem(_pendingUpdate is null
-            ? updateLabel : $"立即更新到 v{_availableUpdate?.LatestVersion} 并重启…");
+        var updateLabel = _pendingUpdate != null && _availableUpdate != null
+            ? $"立即更新到 v{_availableUpdate.LatestVersion}（免确认静默重启）"
+            : _availableUpdate is { HasUpdate: true }
+                ? $"立即更新到 v{_availableUpdate.LatestVersion}…"
+                : $"检查更新 (v{UpdateManager.CurrentVersion})…";
+        var updateItem = new System.Windows.Forms.ToolStripMenuItem(updateLabel);
         updateItem.Click += (_, _) => _ = CheckAndPromptUpdateAsync(interactive: true);
         menu.Items.Add(updateItem);
+
+        if (_availableUpdate?.TsfPackageAsset is { } tsfAsset && UpdateManager.NeedsTsfUpgrade(tsfAsset))
+        {
+            var update = _availableUpdate;
+            var tsfItem = new System.Windows.Forms.ToolStripMenuItem("更新 TSF 底层组件（需管理员授权）…");
+            tsfItem.Click += (_, _) => _ = UpgradeTsfFromTrayAsync(update, tsfAsset);
+            menu.Items.Add(tsfItem);
+        }
 
         var exitItem = new System.Windows.Forms.ToolStripMenuItem("退出 TypeFlow");
         exitItem.Click += (_, _) => ExitApp();
@@ -275,10 +285,122 @@ public partial class App : System.Windows.Application
 
     private void StopUpdateChecks()
     {
+        StopIdleUpdateWatcher();
         _updateChecks?.Cancel();
         _updateChecks = null;
-        _pendingUpdate?.Discard();
-        _pendingUpdate = null;
+        Interlocked.Exchange(ref _pendingUpdate, null)?.Discard();
+    }
+
+    private bool HasOpenUiWindow()
+    {
+        if (_prefsWindow?.IsVisible == true) return true;
+        foreach (Window w in Windows)
+        {
+            if (w is LearningCenterWindow && w.IsVisible) return true;
+        }
+        return false;
+    }
+
+    private void StartIdleUpdateWatcher()
+    {
+        RunOnUi(() =>
+        {
+            if (_pendingUpdate == null) return;
+            if (_idleUpdateTimer == null)
+            {
+                _idleUpdateTimer = new System.Windows.Threading.DispatcherTimer
+                {
+                    Interval = TimeSpan.FromSeconds(15)
+                };
+                _idleUpdateTimer.Tick += (_, _) => TryApplyPendingUpdateIfIdle();
+            }
+            if (!_idleUpdateTimer.IsEnabled) _idleUpdateTimer.Start();
+        });
+    }
+
+    private void StopIdleUpdateWatcher()
+    {
+        if (_idleUpdateTimer == null) return;
+        if (Dispatcher.CheckAccess())
+            _idleUpdateTimer.Stop();
+        else
+            RunOnUi(() => _idleUpdateTimer?.Stop());
+    }
+
+    private void TryApplyPendingUpdateIfIdle()
+    {
+        var cfg = ConfigStore.Shared.Config;
+        var readiness = new SilentUpdateReadiness(
+            IsSilentUpdatesEnabled: cfg.AutoCheckUpdates && cfg.SilentAppUpdates,
+            HasPreparedUpdate: _pendingUpdate != null,
+            IsUpdating: _updating,
+            IsComposing: TsfIpcServer.Shared.IsComposingActive,
+            HasOpenUIWindow: HasOpenUiWindow(),
+            LastActivityUtc: TsfIpcServer.Shared.LastTypingActivityUtc);
+        if (!readiness.ShouldApplySilently(DateTime.UtcNow)) return;
+
+        var pending = Interlocked.Exchange(ref _pendingUpdate, null);
+        if (pending == null) return;
+
+        _updating = true;
+        StopIdleUpdateWatcher();
+        _updateChecks?.Cancel();
+        try
+        {
+            pending.ApplyAfterExit(restart: true);
+            ExitApp();
+        }
+        catch
+        {
+            pending.Discard();
+            _updating = false;
+            RebuildTrayMenu();
+        }
+    }
+
+    private async Task UpgradeTsfFromTrayAsync(UpdateCheckResult update, UpdateAssetInfo tsfAsset)
+    {
+        if (_updating) return;
+        _updating = true;
+        try
+        {
+            var config = ConfigStore.Shared.Config.Clone();
+            var host = HostClient.ParseBaseUrl(config.HostUrl);
+            bool remoteHttp = update.Source != "github_direct" && host is { Scheme: "http", IsLoopback: false };
+            if (remoteHttp)
+            {
+                var confirm = System.Windows.MessageBox.Show(
+                    $"更新主机 {host!.Authority} 使用未加密的 HTTP。是否仍要继续更新 TSF 底层组件？",
+                    "TypeFlow 更新 TSF 组件",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning,
+                    MessageBoxResult.No);
+                if (confirm != MessageBoxResult.Yes) return;
+            }
+            await UpdateManager.Shared.UpgradeInstalledTsfOnlyAsync(config, tsfAsset, remoteHttp);
+            RunOnUi(RebuildTrayMenu);
+            System.Windows.MessageBox.Show(
+                "TSF 底层组件更新完成。已打开的编辑器或游戏需重新打开以加载新组件。",
+                "TypeFlow 更新 TSF 组件",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+        }
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            // User cancelled UAC; nothing to alert.
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(
+                $"更新 TSF 底层组件失败：{ex.Message}",
+                "TypeFlow 更新 TSF 组件",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+        finally
+        {
+            _updating = false;
+        }
     }
 
     private async Task CheckUpdatesQuietlyAsync(TypeFlowConfig cfg, CancellationTokenSource checks)
@@ -296,7 +418,7 @@ public partial class App : System.Windows.Application
                     if (res.HasUpdate)
                     {
                         _availableUpdate = res;
-                        RebuildTrayMenu();
+                        RunOnUi(RebuildTrayMenu);
                         if (cfg.SilentAppUpdates)
                         {
                             var pending = await Task.Run(() => QuietAppUpdate.PrepareAsync(cfg, res, ct), ct);
@@ -304,14 +426,15 @@ public partial class App : System.Windows.Application
                             else
                             {
                                 _pendingUpdate = pending;
-                                RebuildTrayMenu();
+                                RunOnUi(RebuildTrayMenu);
+                                if (pending != null) StartIdleUpdateWatcher();
                             }
                             if (pending != null) return;
                         }
                         else
                         {
-                            _trayIcon?.ShowBalloonTip(4500, $"TypeFlow 发现新版本 v{res.LatestVersion}",
-                                "右键托盘图标点击「立即更新」可升级。", System.Windows.Forms.ToolTipIcon.Info);
+                            RunOnUi(() => _trayIcon?.ShowBalloonTip(4500, $"TypeFlow 发现新版本 v{res.LatestVersion}",
+                                "右键托盘图标点击「立即更新」可升级。", System.Windows.Forms.ToolTipIcon.Info));
                         }
                     }
                 }
@@ -361,9 +484,29 @@ public partial class App : System.Windows.Application
 
             var host = HostClient.ParseBaseUrl(config.HostUrl);
             bool remoteHttp = res.Source != "github_direct" && host is { Scheme: "http", IsLoopback: false };
+            bool needsTsf = UpdateManager.NeedsTsfUpgrade(res.TsfPackageAsset);
+
+            var readyPending = ReferenceEquals(res, _availableUpdate) &&
+                string.Equals(_pendingUpdate?.NewHash, res.AppExeAsset?.Sha256, StringComparison.OrdinalIgnoreCase)
+                ? _pendingUpdate : null;
+            if (readyPending != null && !needsTsf && !remoteHttp)
+            {
+                var claimed = Interlocked.Exchange(ref _pendingUpdate, null);
+                if (claimed != null)
+                {
+                    StopUpdateChecks();
+                    await UpdateManager.Shared.ApplyUpdateAsync(config, res, claimed, confirmedHttp: false, onProgress: status, includeTsf: false);
+                    ExitApp();
+                    return;
+                }
+            }
+
             var warning = remoteHttp ? $"更新主机 {host!.Authority} 使用未加密的 HTTP。安装包和校验值均可能被篡改，建议改用 HTTPS。\n\n" : "";
+            var tsfNote = needsTsf
+                ? "\n\n本次更新包含 TSF 底层组件变更，稍后将请求管理员权限；如取消授权，主程序仍会继续静默更新。"
+                : "";
             var answer = System.Windows.MessageBox.Show(
-                $"{warning}发现新版本 v{res.LatestVersion}（当前 v{res.CurrentVersion}）。是否立即更新并自动重启 TypeFlow？请先完成正在输入的内容。{notes}",
+                $"{warning}发现新版本 v{res.LatestVersion}（当前 v{res.CurrentVersion}）。是否立即更新并自动重启 TypeFlow？请先完成正在输入的内容。{tsfNote}{notes}",
                 "TypeFlow 发现新版本",
                 MessageBoxButton.YesNo,
                 remoteHttp ? MessageBoxImage.Warning : MessageBoxImage.Question, MessageBoxResult.No);
@@ -374,10 +517,9 @@ public partial class App : System.Windows.Application
 
             var pending = ReferenceEquals(res, _availableUpdate) &&
                 string.Equals(_pendingUpdate?.NewHash, res.AppExeAsset?.Sha256, StringComparison.OrdinalIgnoreCase)
-                ? _pendingUpdate : null;
-            if (pending != null) _pendingUpdate = null;
+                ? Interlocked.Exchange(ref _pendingUpdate, null) : null;
             StopUpdateChecks();
-            await UpdateManager.Shared.ApplyUpdateAsync(config, res, pending, remoteHttp, status);
+            await UpdateManager.Shared.ApplyUpdateAsync(config, res, pending, remoteHttp, status, includeTsf: needsTsf);
             ExitApp();
         }
         catch (Exception ex)
@@ -400,8 +542,9 @@ public partial class App : System.Windows.Application
     {
         LearningSyncManager.Shared.Stop();
         ClipboardSyncManager.Shared.Stop();
+        StopIdleUpdateWatcher();
         _updateChecks?.Cancel();
-        if (_pendingUpdate is { } pending)
+        if (Interlocked.Exchange(ref _pendingUpdate, null) is { } pending)
         {
             try { pending.ApplyAfterExit(); }
             catch (Exception) { pending.Discard(); }

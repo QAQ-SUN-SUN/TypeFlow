@@ -13,6 +13,7 @@ public final class InputModeStatusBar {
     private var currentIsAscii: Bool = false
     private var configObservation: AnyCancellable?
     private var clipboardObservation: AnyCancellable?
+    private var updaterObservation: AnyCancellable?
 
     public var onToggleMode: (() -> Void)?
     public var onOpenPreferences: (() -> Void)?
@@ -34,6 +35,15 @@ public final class InputModeStatusBar {
                 guard let self, let item = self.statusItem else { return }
                 self.rebuildMenu(for: item, isAsciiMode: self.currentIsAscii)
             }
+        updaterObservation = Publishers.CombineLatest(
+            DesktopUpdater.shared.$readyVersion.removeDuplicates(),
+            DesktopUpdater.shared.$applying.removeDuplicates()
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] _, _ in
+            guard let self, let item = self.statusItem else { return }
+            self.rebuildMenu(for: item, isAsciiMode: self.currentIsAscii)
+        }
     }
 
     public func show(isAsciiMode: Bool) {
@@ -83,6 +93,17 @@ public final class InputModeStatusBar {
 
         menu.addItem(.separator())
 
+        if let ver = DesktopUpdater.shared.readyVersion {
+            let updateTitle = DesktopUpdater.shared.applying
+                ? "正在应用 v\(ver) 并重启…"
+                : "立即更新到 v\(ver) 并重启"
+            let updateItem = NSMenuItem(title: updateTitle, action: #selector(handleApplyUpdate(_:)), keyEquivalent: "")
+            updateItem.target = self
+            updateItem.isEnabled = !DesktopUpdater.shared.applying
+            menu.addItem(updateItem)
+            menu.addItem(.separator())
+        }
+
         let prefsItem = NSMenuItem(title: "打开 TypeFlow 设置窗口…", action: #selector(handleOpenPrefs(_:)), keyEquivalent: ",")
         prefsItem.target = self
         menu.addItem(prefsItem)
@@ -131,6 +152,10 @@ public final class InputModeStatusBar {
 
     @objc private func handleRedeploy(_ sender: Any?) {
         onRedeployRime?()
+    }
+
+    @objc private func handleApplyUpdate(_ sender: Any?) {
+        DesktopUpdater.shared.applyNow(reopenSettings: PreferencesWindowController.shared.isVisible)
     }
 
     private func applyBadge(to item: NSStatusItem, isAsciiMode: Bool) {

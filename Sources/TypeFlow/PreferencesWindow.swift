@@ -7,10 +7,16 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate {
 
     private var window: NSWindow?
 
+    public var isVisible: Bool { window?.isVisible == true }
+
     private override init() { super.init() }
 
     public func windowWillClose(_ notification: Notification) {
         CompatibilityDiagnostics.shared.clear()
+        Task { @MainActor in
+            DesktopUpdater.shared.evaluateSilentApplyIfNeeded()
+            DesktopUpdater.shared.scheduleDelayedEvaluate()
+        }
     }
 
     public func show() {
@@ -317,8 +323,16 @@ private struct UpdateSettings: View {
                 Text("软件更新").font(.system(size: 15, weight: .semibold))
                 Text("v\(UpdateClient.currentAppVersion)").foregroundStyle(DesktopStyle.muted)
                 Spacer()
+                if let ver = updater.readyVersion {
+                    Button(updater.applying ? "正在重启…" : "立即更新并重启") {
+                        updater.applyNow(reopenSettings: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(updater.applying || updater.checking)
+                    .help("应用已就绪的 v\(ver) 并重新打开设置窗口")
+                }
                 Button(updater.checking ? "检查中…" : "检查更新") { Task { await updater.check() } }
-                    .disabled(updater.checking)
+                    .disabled(updater.checking || updater.applying)
             }
             HStack(spacing: 24) {
                 Toggle("自动检查", isOn: $automatic)

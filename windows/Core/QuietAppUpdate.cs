@@ -5,6 +5,24 @@ using System.Security.Principal;
 
 namespace TypeFlow.Core;
 
+internal readonly record struct SilentUpdateReadiness(
+    bool IsSilentUpdatesEnabled,
+    bool HasPreparedUpdate,
+    bool IsUpdating,
+    bool IsComposing,
+    bool HasOpenUIWindow,
+    DateTime LastActivityUtc)
+{
+    public const double IdleThresholdSeconds = 120.0;
+
+    public bool ShouldApplySilently(DateTime nowUtc)
+    {
+        if (!IsSilentUpdatesEnabled || !HasPreparedUpdate || IsUpdating || IsComposing || HasOpenUIWindow)
+            return false;
+        return (nowUtc - LastActivityUtc).TotalSeconds >= IdleThresholdSeconds;
+    }
+}
+
 internal sealed record QuietAppUpdate(string DirectoryPath, string Target, string OldHash, string NewHash)
 {
     public static async Task<QuietAppUpdate?> PrepareAsync(TypeFlowConfig cfg, UpdateCheckResult update,

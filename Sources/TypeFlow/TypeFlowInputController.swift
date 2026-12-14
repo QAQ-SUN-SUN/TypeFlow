@@ -40,7 +40,17 @@ public final class TypeFlowInputController: IMKInputController {
 
     // Local Rime session state (<10ms offline typing)
     private var rimeSessionID: TFRimeSessionId = 0
-    private var wasComposingInRime = false
+    private var lastUpdaterActivityUptime: TimeInterval = 0
+    private var wasComposingInRime = false {
+        didSet {
+            if wasComposingInRime != oldValue {
+                let composing = wasComposingInRime
+                Task { @MainActor in
+                    DesktopUpdater.shared.noteComposingChanged(composing)
+                }
+            }
+        }
+    }
     private var literalAddress = false
     private var calculatorInput: String?
     private var leftShiftDownAlone = false
@@ -190,6 +200,7 @@ public final class TypeFlowInputController: IMKInputController {
             InputModeStatusBar.shared.show(isAsciiMode: activeAsciiMode)
             HostSyncClient.shared.startBackgroundSyncLoop()
             ClipboardSyncClient.shared.start()
+            DesktopUpdater.shared.noteInputSourceActive(true)
         }
     }
 
@@ -201,6 +212,7 @@ public final class TypeFlowInputController: IMKInputController {
         resetTransientState()
         Task { @MainActor in
             InputModeStatusBar.shared.scheduleHide()
+            DesktopUpdater.shared.noteInputSourceActive(false)
         }
     }
 
@@ -315,6 +327,15 @@ public final class TypeFlowInputController: IMKInputController {
 
         guard event.type == .keyDown else {
             return false
+        }
+
+        let uptime = ProcessInfo.processInfo.systemUptime
+        if uptime - lastUpdaterActivityUptime >= 1.0 {
+            lastUpdaterActivityUptime = uptime
+            let composingNow = wasComposingInRime
+            Task { @MainActor in
+                DesktopUpdater.shared.noteTypingActivity(isComposing: composingNow)
+            }
         }
 
         cancelPendingTriggers()

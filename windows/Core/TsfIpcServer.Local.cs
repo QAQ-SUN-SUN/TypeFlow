@@ -70,6 +70,14 @@ public sealed partial class TsfIpcServer
     private bool localMode;
     private ComposingView? deferredView;
     private (bool Enabled, RimeSchemaOptions Schema)? deploymentSettings;
+    private int _isComposingActive;
+    private long _lastTypingActivityUtcTicks = DateTime.UtcNow.Ticks;
+
+    internal bool IsComposingActive => Volatile.Read(ref _isComposingActive) != 0;
+    internal DateTime LastTypingActivityUtc => new(Interlocked.Read(ref _lastTypingActivityUtcTicks), DateTimeKind.Utc);
+
+    private void TouchTypingActivity() =>
+        Interlocked.Exchange(ref _lastTypingActivityUtcTicks, DateTime.UtcNow.Ticks);
 
     private static nint FocusedWindow()
     {
@@ -155,6 +163,7 @@ public sealed partial class TsfIpcServer
         calculator = preedit = "";
         compositionPrevChar = '\0';
         choices = []; indices = []; highlight = page = 0;
+        Volatile.Write(ref _isComposingActive, 0);
         _rime.SetComposing(false);
         if (hideHud && visible) HideHud?.Invoke();
     }
@@ -220,6 +229,7 @@ public sealed partial class TsfIpcServer
         lock (_stateLock)
         {
             if (clock.Revision != seq || clock.Target != target || _focusedWindow() != hwnd) return;
+            TouchTypingActivity();
             var cfg = ConfigStore.Shared.Config.Clone();
             string text;
             string code;
@@ -401,6 +411,7 @@ public sealed partial class TsfIpcServer
             if (!clock.Advance(target, hwnd, _activeTsfMsgHwnd, seq, out var changed)) return "{}";
             DiscardCommand(endSession: false);
             if (key < 0) { ResetLocal(); return "{}"; }
+            TouchTypingActivity();
             Diagnostics.Observe(CompatibilitySignal.LocalRequest, hwnd, _activePid, service);
             if (changed) { EndPreedit(); ClearPredictions(hideHud: true); ClearLearning(); ResetSessionTrackers(); }
             if (preedit.Length == 0)
@@ -421,6 +432,7 @@ public sealed partial class TsfIpcServer
             var caret = ParseCaretRect(root);
             string Finish(string rawText, bool learn = false, string? edge = null, string original = "", int caretBack = 0)
             {
+                TouchTypingActivity();
                 char prevChar = compositionPrevChar;
                 if (learn && rawText.Length > 0)
                     PrepareLearning(seq, hwnd, rawText, edge, original);
@@ -482,6 +494,8 @@ public sealed partial class TsfIpcServer
             }
             string Show(string committed = "")
             {
+                Volatile.Write(ref _isComposingActive, 1);
+                TouchTypingActivity();
                 _rime.SetComposing(true);
                 var signal = PrepareCommandPage(GetBoolProperty(root, "candidateUI", false) &&
                                                 GetBoolProperty(root, "commandV1", false));

@@ -42,6 +42,11 @@ if(MSVC)
         /utf-8
         /EHsc
         /permissive-
+        /experimental:deterministic
+    )
+    target_link_options(TypeFlowTSF PRIVATE
+        /BREPRO
+        $<$<CONFIG:Release>:/PDBALTPATH:%_PDB%>
     )
     # Use static CRT (/MT) so TypeFlowTSF.dll can be loaded into any process
     # (including UWP/Edge/Notepad) without requiring VC++ Redistributable DLLs.

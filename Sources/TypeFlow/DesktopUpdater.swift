@@ -1,7 +1,37 @@
 import AppKit
+import CRimeShim
 import CryptoKit
 import Darwin
 import Foundation
+
+struct SilentUpdateReadiness: Equatable {
+    static let deactivateGraceSeconds: TimeInterval = 3.0
+    static let idleThresholdSeconds: TimeInterval = 120.0
+
+    var isBackgroundDownloadEnabled: Bool
+    var hasReadyUpdate: Bool
+    var isApplying: Bool
+    var isComposing: Bool
+    var hasOpenUIWindow: Bool
+    var isActiveInputSource: Bool
+    var deactivatedAt: TimeInterval?
+    var lastActivityAt: TimeInterval
+
+    func shouldApplySilently(now: TimeInterval) -> Bool {
+        guard isBackgroundDownloadEnabled,
+              hasReadyUpdate,
+              !isApplying,
+              !isComposing,
+              !hasOpenUIWindow else {
+            return false
+        }
+        if !isActiveInputSource {
+            guard let deactivatedAt else { return false }
+            return now - deactivatedAt >= Self.deactivateGraceSeconds
+        }
+        return now - lastActivityAt >= Self.idleThresholdSeconds
+    }
+}
 
 @MainActor
 final class DesktopUpdater: ObservableObject {
@@ -10,13 +40,25 @@ final class DesktopUpdater: ObservableObject {
     nonisolated static let automaticPreference = "TypeFlowAutomaticChecks"
     @Published private(set) var status = "就绪"
     @Published private(set) var checking = false
+    @Published private(set) var readyVersion: String?
+    @Published private(set) var applying = false
     private var loop: Task<Void, Never>?
+    private var idleMonitorTask: Task<Void, Never>?
+    private var delayedEvaluateTask: Task<Void, Never>?
+    private var isActiveInputSource = false
+    private var isComposing = false
+    private var deactivatedAt: TimeInterval?
+    private var lastActivityAt: TimeInterval = Date().timeIntervalSinceReferenceDate
 
     func configure() {
         loop?.cancel()
         let defaults = UserDefaults.standard
         if defaults.object(forKey: Self.automaticPreference) == nil {
             defaults.set(defaults.bool(forKey: Self.preference), forKey: Self.automaticPreference)
+        }
+        refreshReadyVersion()
+        if let ver = readyVersion, status == "就绪" {
+            status = readyStatusMessage(for: ver)
         }
         guard defaults.bool(forKey: Self.automaticPreference) else {
             loop = nil
@@ -31,8 +73,147 @@ final class DesktopUpdater: ObservableObject {
         }
     }
 
+    func refreshReadyVersion() {
+        if let pending = MacUpdateFiles.version(MacUpdateFiles.ready),
+           MacUpdateFiles.newer(pending, than: UpdateClient.currentAppVersion) {
+            readyVersion = pending
+        } else {
+            readyVersion = nil
+        }
+        updateIdleMonitor()
+    }
+
+    func noteInputSourceActive(_ active: Bool) {
+        let now = Date().timeIntervalSinceReferenceDate
+        isActiveInputSource = active
+        lastActivityAt = now
+        if active {
+            deactivatedAt = nil
+            delayedEvaluateTask?.cancel()
+            delayedEvaluateTask = nil
+        } else {
+            isComposing = false
+            deactivatedAt = now
+            scheduleDelayedEvaluate(afterSeconds: 3.5)
+        }
+    }
+
+    func noteTypingActivity(isComposing: Bool) {
+        self.isComposing = isComposing
+        self.lastActivityAt = Date().timeIntervalSinceReferenceDate
+    }
+
+    func noteComposingChanged(_ composing: Bool) {
+        self.isComposing = composing
+        self.lastActivityAt = Date().timeIntervalSinceReferenceDate
+    }
+
+    func scheduleDelayedEvaluate(afterSeconds: TimeInterval = 3.5) {
+        guard readyVersion != nil,
+              UserDefaults.standard.bool(forKey: Self.preference),
+              !applying else {
+            return
+        }
+        delayedEvaluateTask?.cancel()
+        delayedEvaluateTask = Task { @MainActor [weak self] in
+            let nanos = UInt64(max(0, afterSeconds) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled else { return }
+            self?.evaluateSilentApplyIfNeeded()
+        }
+    }
+
+    func evaluateSilentApplyIfNeeded() {
+        guard MacUpdateFiles.isInstalled else { return }
+        let readiness = SilentUpdateReadiness(
+            isBackgroundDownloadEnabled: UserDefaults.standard.bool(forKey: Self.preference),
+            hasReadyUpdate: readyVersion != nil,
+            isApplying: applying,
+            isComposing: isComposing,
+            hasOpenUIWindow: PreferencesWindowController.shared.isVisible || LearningCenterWindowController.shared.isVisible,
+            isActiveInputSource: isActiveInputSource,
+            deactivatedAt: deactivatedAt,
+            lastActivityAt: lastActivityAt
+        )
+        guard readiness.shouldApplySilently(now: Date().timeIntervalSinceReferenceDate) else { return }
+        performApply(reopenSettings: false, relaunchInBackground: true)
+    }
+
+    func applyNow(reopenSettings: Bool) {
+        performApply(reopenSettings: reopenSettings, relaunchInBackground: !reopenSettings)
+    }
+
+    private func performApply(reopenSettings: Bool, relaunchInBackground: Bool) {
+        guard !applying else { return }
+        guard MacUpdateFiles.isInstalled else {
+            status = "请先将 TypeFlow.app 安装到当前用户的「资源库/Input Methods」目录。"
+            return
+        }
+        refreshReadyVersion()
+        guard let ver = readyVersion else {
+            status = "当前没有可应用的更新"
+            return
+        }
+        applying = true
+        loop?.cancel()
+        loop = nil
+        idleMonitorTask?.cancel()
+        idleMonitorTask = nil
+        delayedEvaluateTask?.cancel()
+        delayedEvaluateTask = nil
+        status = "正在应用 v\(ver) 并重启输入法…"
+
+        Task { @MainActor in
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try MacUpdateFiles.swapInstalledBundle(verifySignature: true) {
+                        if reopenSettings || relaunchInBackground {
+                            try MacUpdateFiles.spawnDetachedRelaunch(reopenSettings: reopenSettings)
+                        }
+                    }
+                }.value
+                if RimeEngine.shared.isAvailable && RimeEngine.shared.beginTyping() {
+                    tf_rime_finalize()
+                    RimeEngine.shared.endTyping()
+                }
+                UserDefaults.standard.synchronize()
+                NSApp.terminate(nil)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    exit(0)
+                }
+            } catch {
+                self.applying = false
+                self.status = "应用更新失败：\(error.localizedDescription)"
+                self.updateIdleMonitor()
+            }
+        }
+    }
+
+    private func updateIdleMonitor() {
+        let shouldMonitor = readyVersion != nil
+            && UserDefaults.standard.bool(forKey: Self.preference)
+            && !applying
+        if shouldMonitor {
+            guard idleMonitorTask == nil else { return }
+            idleMonitorTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    self?.evaluateSilentApplyIfNeeded()
+                }
+            }
+        } else {
+            idleMonitorTask?.cancel()
+            idleMonitorTask = nil
+        }
+    }
+
+    private func readyStatusMessage(for version: String) -> String {
+        "v\(version) 已就绪，将在空闲或切换输入法时自动生效，也可立即重启"
+    }
+
     func check() async {
-        guard !checking else { return }
+        guard !checking, !applying else { return }
         checking = true
         defer { checking = false }
         do {
@@ -43,15 +224,19 @@ final class DesktopUpdater: ObservableObject {
             let asset = try await MacRelease.latest(host: host, token: config.hostAccessToken)
             try Task.checkCancellation()
             guard MacUpdateFiles.newer(asset.version, than: UpdateClient.currentAppVersion) else {
+                refreshReadyVersion()
                 status = "当前已是最新版本"
                 return
             }
             guard UserDefaults.standard.bool(forKey: Self.preference) else {
+                refreshReadyVersion()
                 status = "发现 v\(asset.version)，开启后台下载更新后可准备安装"
                 return
             }
             if MacUpdateFiles.version(MacUpdateFiles.ready) == asset.version {
-                status = "v\(asset.version) 已就绪，下次启动输入法时生效"
+                refreshReadyVersion()
+                status = readyStatusMessage(for: asset.version)
+                evaluateSilentApplyIfNeeded()
                 return
             }
             status = "正在下载 v\(asset.version)…"
@@ -60,7 +245,9 @@ final class DesktopUpdater: ObservableObject {
             try Task.checkCancellation()
             guard UserDefaults.standard.bool(forKey: Self.preference) else { return }
             try MacUpdateFiles.publish(staged)
-            status = "v\(asset.version) 已就绪，下次启动输入法时生效"
+            refreshReadyVersion()
+            status = readyStatusMessage(for: asset.version)
+            evaluateSilentApplyIfNeeded()
         } catch {
             status = Task.isCancelled ? "已停止后台更新" : error.localizedDescription
         }
@@ -113,7 +300,7 @@ private struct MacRelease {
 }
 
 enum MacUpdateFiles {
-    private static let installed = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Input Methods/TypeFlow.app")
+    static let installed = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Input Methods/TypeFlow.app")
     private static let cache = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/TypeFlow/Updates")
     static var ready: URL { cache.appendingPathComponent("pending.app") }
     static var isInstalled: Bool { Bundle.main.bundleURL.standardizedFileURL.path == installed.standardizedFileURL.path }
@@ -184,6 +371,61 @@ enum MacUpdateFiles {
             throw UpdateFailure("另一个输入法进程正在处理更新")
         }
         return fd
+    }
+
+    static func swapInstalledBundle(
+        ready: URL = ready,
+        installed: URL = installed,
+        verifySignature: Bool = true,
+        postSwap: (() throws -> Void)? = nil
+    ) throws {
+        let lock = try lockDirectory(ready.deletingLastPathComponent())
+        defer { close(lock) }
+        guard let next = version(ready), let current = version(installed) else {
+            throw UpdateFailure("待应用更新包或当前输入法信息不完整")
+        }
+        guard newer(next, than: current) else {
+            throw UpdateFailure("待应用版本 v\(next) 不高于当前版本 v\(current)")
+        }
+        if verifySignature {
+            try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", ready.path])
+        }
+        guard renamex_np(ready.path, installed.path, UInt32(RENAME_SWAP)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        do {
+            try postSwap?()
+        } catch {
+            _ = renamex_np(ready.path, installed.path, UInt32(RENAME_SWAP))
+            throw error
+        }
+    }
+
+    static func spawnDetachedRelaunch(
+        installed: URL = installed,
+        reopenSettings: Bool,
+        parentPID: pid_t = getpid()
+    ) throws {
+        let script = """
+        trap '' HUP
+        i=0
+        while [ "$i" -lt 150 ] && kill -0 "$1" 2>/dev/null; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if [ "$3" = "1" ]; then
+            /usr/bin/open -n "$2" --args --show-settings
+        else
+            /usr/bin/open -n -g "$2"
+        fi
+        """
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", script, "_", String(parentPID), installed.path, reopenSettings ? "1" : "0"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
     }
 
     // Called before constructing IMKServer. No composition session exists at this point.
