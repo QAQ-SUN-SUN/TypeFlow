@@ -72,12 +72,17 @@ public partial class FloatingCandidateWindow : Window
         _autoHideTimer.Stop();
         ReadyPanel.Visibility = LoadingPanel.Visibility = ErrorPanel.Visibility = Visibility.Collapsed;
         ComposingPanel.Visibility = Visibility.Visible;
-        PreeditText.Text = view.Preedit;
-        PageText.Text = $"第 {view.Page + 1} 页";
+        PreeditText.Text = view.IsPrediction ? $"联想 · {view.Preedit}" : view.Preedit;
+        PageText.Text = view.IsPrediction ? "1-5 选词 · Esc 隐藏" : $"第 {view.Page + 1} 页";
         LocalChoices.Children.Clear();
         for (int i = 0; i < view.Items.Length; i++)
-            LocalChoices.Children.Add(Choice(i, view.Items[i], i == view.Highlight, view.Pick, local: true));
+            LocalChoices.Children.Add(Choice(i, view.Items[i], !view.IsPrediction && i == view.Highlight, view.Pick, local: true));
         PositionAndShow(view.Caret);
+        if (view.IsPrediction)
+        {
+            _autoHideTimer.Interval = TimeSpan.FromSeconds(4.0);
+            _autoHideTimer.Start();
+        }
     }
 
     public void ShowLoading(TransformAction action, string preview, System.Drawing.Rectangle caretRect)

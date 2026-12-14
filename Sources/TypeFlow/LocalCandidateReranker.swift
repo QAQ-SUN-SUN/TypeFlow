@@ -24,6 +24,7 @@ public final class LocalCandidateReranker {
     private typealias Scores = [String: [String: Double]]
     private var localUnigrams: Scores = [:]
     private var localBigrams: Scores = [:]
+    private var initialsBoost: Scores = [:]
     private var cacheURL: URL
     private static let tombstoneLifetime = 90 * 86400
 
@@ -51,6 +52,7 @@ public final class LocalCandidateReranker {
         contextBigrams = [:]
         localUnigrams = [:]
         localBigrams = [:]
+        initialsBoost = [:]
         syncedTombstones = [:]
         localTombstones = [:]
         loadCache()
@@ -116,6 +118,7 @@ public final class LocalCandidateReranker {
         localTombstones = localTombstones.filter { (syncedTombstones[$0.key] ?? 0) < $0.value }
         pruneTombstonesLocked()
         removeBlockedBoostsLocked()
+        rebuildInitialsBoostLocked()
         saveCacheLocked()
         lock.unlock()
     }
@@ -141,7 +144,15 @@ public final class LocalCandidateReranker {
         if !cleanCode.isEmpty {
             let delta = rank > 1 ? 1.5 : 0.5
             let base = max(unigramBoost[cleanCode]?[cleanText] ?? 0, localUnigrams[cleanCode]?[cleanText] ?? 0)
-            localUnigrams[cleanCode, default: [:]][cleanText] = min(30, base + delta)
+            let updated = min(30, base + delta)
+            localUnigrams[cleanCode, default: [:]][cleanText] = updated
+            if let initials = Self.extractInitials(code: code, text: cleanText),
+               !isBlockedLocked(code: initials, text: cleanText, cutoff: cutoff) {
+                let existing = initialsBoost[initials]?[cleanText] ?? 0
+                if updated > existing {
+                    initialsBoost[initials, default: [:]][cleanText] = updated
+                }
+            }
         }
         if !cleanPrev.isEmpty && cleanPrev.count <= 6 && cleanText.count <= 6
             && !isBlockedLocked(code: "", text: cleanPrev, cutoff: cutoff) {
@@ -158,6 +169,7 @@ public final class LocalCandidateReranker {
         let timestamp = Int(Date().timeIntervalSince1970)
         localTombstones[text] = timestamp
         removeBlockedBoostsLocked()
+        rebuildInitialsBoostLocked()
         saveCacheLocked()
     }
 
@@ -222,7 +234,8 @@ public final class LocalCandidateReranker {
         let cleanPrev = prevText.trimmingCharacters(in: .whitespacesAndNewlines)
 
         lock.lock()
-        let uMap = Self.combined(unigramBoost[cleanCode], localUnigrams[cleanCode])
+        let exactU = Self.combined(unigramBoost[cleanCode], localUnigrams[cleanCode])
+        let uMap = Self.combined(exactU, initialsBoost[cleanCode])
         let bMap = Self.combined(contextBigrams[cleanPrev], localBigrams[cleanPrev])
         let cutoff = Self.cutoff
         let visible = candidates.enumerated().filter {
@@ -256,6 +269,240 @@ public final class LocalCandidateReranker {
         return (sorted.map(\.item), sorted.map(\.origIdx))
     }
 
+    public func suggestedPersonalTerms(forCode code: String, limit: Int = 2) -> [String] {
+        guard limit > 0 else { return [] }
+        let cleanCode = Self.compactCode(code)
+        guard !cleanCode.isEmpty else { return [] }
+
+        lock.lock()
+        let exactU = Self.combined(unigramBoost[cleanCode], localUnigrams[cleanCode])
+        let merged = Self.combined(exactU, initialsBoost[cleanCode])
+        let cutoff = Self.cutoff
+        guard let merged, !merged.isEmpty else {
+            lock.unlock()
+            return []
+        }
+        let filtered = merged.filter { text, score in
+            score >= 0.4 && !isBlockedLocked(code: cleanCode, text: text, cutoff: cutoff)
+        }
+        lock.unlock()
+
+        return filtered
+            .sorted { lhs, rhs in
+                if abs(lhs.value - rhs.value) > 0.001 {
+                    return lhs.value > rhs.value
+                }
+                return lhs.key < rhs.key
+            }
+            .prefix(limit)
+            .map(\.key)
+    }
+
+    public func topNextTerms(after prevText: String, limit: Int = 5) -> [String] {
+        guard limit > 0 else { return [] }
+        let cleanPrev = prevText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPrev.isEmpty else { return [] }
+
+        lock.lock()
+        let cutoff = Self.cutoff
+        guard !isBlockedLocked(code: "", text: cleanPrev, cutoff: cutoff),
+              let merged = Self.combined(contextBigrams[cleanPrev], localBigrams[cleanPrev]),
+              !merged.isEmpty else {
+            lock.unlock()
+            return []
+        }
+        let filtered = merged.filter { text, score in
+            score >= 1.0 && !isBlockedLocked(code: "", text: text, cutoff: cutoff)
+        }
+        lock.unlock()
+
+        return filtered
+            .sorted { lhs, rhs in
+                if abs(lhs.value - rhs.value) > 0.001 {
+                    return lhs.value > rhs.value
+                }
+                return lhs.key < rhs.key
+            }
+            .prefix(limit)
+            .map(\.key)
+    }
+
+    private func rebuildInitialsBoostLocked() {
+        var rebuilt: Scores = [:]
+        let cutoff = Self.cutoff
+        func ingest(_ source: Scores) {
+            for (code, entries) in source {
+                for (text, score) in entries {
+                    guard !isBlockedLocked(code: code, text: text, cutoff: cutoff),
+                          let initials = Self.extractInitials(code: code, text: text),
+                          !isBlockedLocked(code: initials, text: text, cutoff: cutoff) else {
+                        continue
+                    }
+                    let existing = rebuilt[initials]?[text] ?? 0
+                    if score > existing {
+                        rebuilt[initials, default: [:]][text] = score
+                    }
+                }
+            }
+        }
+        ingest(unigramBoost)
+        ingest(localUnigrams)
+        initialsBoost = rebuilt
+    }
+
+    private static let validSyllables: Set<String> = [
+        // Zero-initial
+        "a", "o", "e", "ai", "ei", "ao", "ou", "an", "en", "ang", "eng", "er",
+        "yi", "ya", "yo", "ye", "yao", "you", "yan", "yin", "yang", "ying", "yong",
+        "wu", "wa", "wo", "wai", "wei", "wan", "wen", "wang", "weng",
+        "yu", "yue", "yuan", "yun",
+        // b
+        "ba", "bo", "bai", "bei", "bao", "ban", "ben", "bang", "beng",
+        "bi", "bie", "biao", "bian", "bin", "bing", "bu",
+        // p
+        "pa", "po", "pai", "pei", "pao", "pou", "pan", "pen", "pang", "peng",
+        "pi", "pie", "piao", "pian", "pin", "ping", "pu",
+        // m
+        "ma", "mo", "me", "mai", "mei", "mao", "mou", "man", "men", "mang", "meng",
+        "mi", "mie", "miao", "miu", "mian", "min", "ming", "mu",
+        // f
+        "fa", "fo", "fei", "fou", "fan", "fen", "fang", "feng", "fu",
+        // d
+        "da", "de", "dai", "dei", "dao", "dou", "dan", "den", "dang", "deng",
+        "di", "dia", "die", "diao", "diu", "dian", "ding", "dong",
+        "du", "duo", "dui", "duan", "dun",
+        // t
+        "ta", "te", "tai", "tei", "tao", "tou", "tan", "tang", "teng",
+        "ti", "tie", "tiao", "tian", "ting", "tong",
+        "tu", "tuo", "tui", "tuan", "tun",
+        // n
+        "na", "ne", "nai", "nei", "nao", "nou", "nan", "nen", "nang", "neng",
+        "ni", "nie", "niao", "niu", "nian", "nin", "niang", "ning", "nong",
+        "nu", "nuo", "nuan", "nv", "nve",
+        // l
+        "la", "lo", "le", "lai", "lei", "lao", "lou", "lan", "lang", "leng",
+        "li", "lia", "lie", "liao", "liu", "lian", "lin", "liang", "ling", "long",
+        "lu", "luo", "luan", "lun", "lv", "lve",
+        // g
+        "ga", "ge", "gai", "gei", "gao", "gou", "gan", "gen", "gang", "geng", "gong",
+        "gu", "gua", "guo", "guai", "gui", "guan", "gun", "guang",
+        // k
+        "ka", "ke", "kai", "kei", "kao", "kou", "kan", "ken", "kang", "keng", "kong",
+        "ku", "kua", "kuo", "kuai", "kui", "kuan", "kun", "kuang",
+        // h
+        "ha", "he", "hai", "hei", "hao", "hou", "han", "hen", "hang", "heng", "hong",
+        "hu", "hua", "huo", "huai", "hui", "huan", "hun", "huang",
+        // j
+        "ji", "jia", "jie", "jiao", "jiu", "jian", "jin", "jiang", "jing", "jiong",
+        "ju", "jue", "juan", "jun",
+        // q
+        "qi", "qia", "qie", "qiao", "qiu", "qian", "qin", "qiang", "qing", "qiong",
+        "qu", "que", "quan", "qun",
+        // x
+        "xi", "xia", "xie", "xiao", "xiu", "xian", "xin", "xiang", "xing", "xiong",
+        "xu", "xue", "xuan", "xun",
+        // zh
+        "zha", "zhe", "zhi", "zhai", "zhei", "zhao", "zhou", "zhan", "zhen", "zhang", "zheng", "zhong",
+        "zhu", "zhua", "zhuo", "zhuai", "zhui", "zhuan", "zhun", "zhuang",
+        // ch
+        "cha", "che", "chi", "chai", "chao", "chou", "chan", "chen", "chang", "cheng", "chong",
+        "chu", "chua", "chuo", "chuai", "chui", "chuan", "chun", "chuang",
+        // sh
+        "sha", "she", "shi", "shai", "shei", "shao", "shou", "shan", "shen", "shang", "sheng",
+        "shu", "shua", "shuo", "shuai", "shui", "shuan", "shun", "shuang",
+        // r
+        "re", "ri", "rao", "rou", "ran", "ren", "rang", "reng", "rong",
+        "ru", "rua", "ruo", "rui", "ruan", "run",
+        // z
+        "za", "ze", "zi", "zai", "zei", "zao", "zou", "zan", "zen", "zang", "zeng", "zong",
+        "zu", "zuo", "zui", "zuan", "zun",
+        // c
+        "ca", "ce", "ci", "cai", "cao", "cou", "can", "cen", "cang", "ceng", "cong",
+        "cu", "cuo", "cui", "cuan", "cun",
+        // s
+        "sa", "se", "si", "sai", "sao", "sou", "san", "sen", "sang", "seng", "song",
+        "su", "suo", "sui", "suan", "sun"
+    ]
+
+    private static func isHanWord(_ text: String) -> Bool {
+        let count = text.unicodeScalars.count
+        guard (2...6).contains(count) else { return false }
+        return text.unicodeScalars.allSatisfy { (0x4E00...0x9FFF).contains($0.value) }
+    }
+
+    private static func segmentSyllables(_ lowerWord: String) -> [String]? {
+        let chars = Array(lowerWord)
+        let n = chars.count
+        guard n > 0 else { return nil }
+
+        var bestCount = Array(repeating: Int.max, count: n + 1)
+        var bestPenalty = Array(repeating: Int.max, count: n + 1)
+        var prevIndex = Array(repeating: -1, count: n + 1)
+        bestCount[0] = 0
+        bestPenalty[0] = 0
+
+        for i in 0..<n {
+            guard bestCount[i] != Int.max else { continue }
+            let maxLen = min(6, n - i)
+            for len in 1...maxLen {
+                let candidate = String(chars[i..<(i + len)])
+                guard validSyllables.contains(candidate) else { continue }
+                let newCount = bestCount[i] + 1
+                let newPenalty = bestPenalty[i] + (len == 1 ? 1 : 0)
+                let next = i + len
+                if newCount < bestCount[next] || (newCount == bestCount[next] && newPenalty < bestPenalty[next]) {
+                    bestCount[next] = newCount
+                    bestPenalty[next] = newPenalty
+                    prevIndex[next] = i
+                }
+            }
+        }
+
+        guard bestCount[n] != Int.max else { return nil }
+        var syllables: [String] = []
+        syllables.reserveCapacity(bestCount[n])
+        var cursor = n
+        while cursor > 0 {
+            let start = prevIndex[cursor]
+            syllables.append(String(chars[start..<cursor]))
+            cursor = start
+        }
+        syllables.reverse()
+        return syllables
+    }
+
+    public static func extractInitials(code: String, text: String) -> String? {
+        let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isHanWord(cleanText) else { return nil }
+        let charCount = cleanText.unicodeScalars.count
+
+        let lowered = code.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !lowered.isEmpty else { return nil }
+
+        let compact = compactCode(lowered)
+        guard compact.count > charCount else { return nil }
+
+        if lowered.contains(" ") || lowered.contains("'") {
+            let parts = lowered.split { $0 == " " || $0 == "'" }.map { part in
+                part.filter { $0 >= "a" && $0 <= "z" }
+            }.filter { !$0.isEmpty }
+            if parts.count == charCount {
+                let initials = String(parts.compactMap(\.first))
+                if initials.count == charCount && initials != compact {
+                    return initials
+                }
+            }
+        }
+
+        if let syllables = segmentSyllables(compact), syllables.count == charCount {
+            let initials = String(syllables.compactMap(\.first))
+            if initials.count == charCount && initials != compact {
+                return initials
+            }
+        }
+        return nil
+    }
+
     private static func combined(_ remote: [String: Double]?, _ local: [String: Double]?) -> [String: Double]? {
         guard let local, let remote else { return local ?? remote }
         return remote.merging(local, uniquingKeysWith: max)
@@ -273,6 +520,7 @@ public final class LocalCandidateReranker {
         self.localTombstones = payload.localTombstones ?? [:]
         localUnigrams = payload.localUnigrams ?? [:]
         localBigrams = payload.localBigrams ?? [:]
+        rebuildInitialsBoostLocked()
     }
 
     private func saveCacheLocked() {

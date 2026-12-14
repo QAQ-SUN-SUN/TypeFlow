@@ -455,7 +455,12 @@ public final class RimeEngine {
     }
 
     static func preparePersonalSchema(_ schema: String, usePersonal: Bool) -> String {
-        guard !usePersonal else { return schema }
+        if usePersonal {
+            return schema.replacingOccurrences(
+                of: "table_translator@typeflow_user",
+                with: "script_translator@typeflow_user"
+            )
+        }
         return schema.components(separatedBy: "\n").filter {
             !["- typeflow_user", "- table_translator@typeflow_user", "- script_translator@typeflow_user"]
                 .contains($0.trimmingCharacters(in: .whitespacesAndNewlines))

@@ -143,6 +143,7 @@ public partial class PreferencesWindow : Window
             FuzzyIangUangCheck.IsChecked = cfg.FuzzyIangUang;
             UpdateFuzzyControlsEnabled(scheme, cfg.StrictPinyin);
             EmojiSuggestionsCheck.IsChecked = cfg.EnableEmojiSuggestions;
+            NextWordPredictionCheck.IsChecked = cfg.EnableNextWordPrediction;
             Programmer.IsChecked = cfg.ProgrammerPunctuation;
             RefreshRime();
             LearningEnabled.IsChecked = cfg.EnableLearning;
@@ -162,6 +163,7 @@ public partial class PreferencesWindow : Window
 
             SuppressPeriodCheck.IsChecked = cfg.SuppressTrailingPeriod;
             AddCjkSpacingCheck.IsChecked = cfg.AddCjkSpacing;
+            AutoPairPunctuationCheck.IsChecked = cfg.EnableAutoPairPunctuation;
             MultiCandidatesCheck.IsChecked = cfg.EnableMultiCandidates;
             AutoHideSlider.Value = cfg.CandidateAutoHideSeconds;
             AutoHideLabel.Text = $"候选浮窗自动隐藏：{cfg.CandidateAutoHideSeconds:F1} 秒";
@@ -301,6 +303,7 @@ public partial class PreferencesWindow : Window
             cfg.FuzzyRL = FuzzyRLCheck.IsChecked == true;
             cfg.FuzzyIangUang = FuzzyIangUangCheck.IsChecked == true;
             cfg.EnableEmojiSuggestions = EmojiSuggestionsCheck.IsChecked == true;
+            cfg.EnableNextWordPrediction = NextWordPredictionCheck.IsChecked == true;
             cfg.ProgrammerPunctuation = Programmer.IsChecked == true;
             cfg.EnableLearning = LearningEnabled.IsChecked == true;
             cfg.EnableLearningUpload = UploadEnabled.IsChecked == true;
@@ -315,6 +318,7 @@ public partial class PreferencesWindow : Window
             cfg.EnableAutoBoundaryTrigger = AutoBoundaryTriggerCheck.IsChecked == true;
             cfg.SuppressTrailingPeriod = SuppressPeriodCheck.IsChecked == true;
             cfg.AddCjkSpacing = AddCjkSpacingCheck.IsChecked == true;
+            cfg.EnableAutoPairPunctuation = AutoPairPunctuationCheck.IsChecked == true;
             cfg.EnableMultiCandidates = MultiCandidatesCheck.IsChecked == true;
         });
         RefreshRime();

@@ -58,7 +58,7 @@ struct DesktopParityTests {
         #expect(RimeEngine.hasUserEntries("---\nimport_tables:\n  - personal\n...\n"))
         let schema = "  - typeflow_user\n  - table_translator@typeflow_user\n  - script_translator\n"
         #expect(RimeEngine.preparePersonalSchema(schema, usePersonal: false) == "  - script_translator\n")
-        #expect(RimeEngine.preparePersonalSchema(schema, usePersonal: true) == schema)
+        #expect(RimeEngine.preparePersonalSchema(schema, usePersonal: true) == "  - typeflow_user\n  - script_translator@typeflow_user\n  - script_translator\n")
     }
 
     @Test func desktopNavigation() {

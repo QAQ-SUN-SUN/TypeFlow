@@ -53,6 +53,8 @@ public final class LocalLearningStore {
     private var localUnigrams: Scores = [:]
     private var localBigrams: Scores = [:]
     private var personalEntriesByCompactPinyin: [String: [SyncedLexiconEntry]] = [:]
+    private var personalEntriesByInitials: [String: [SyncedLexiconEntry]] = [:]
+    private var initialsBoost: Scores = [:]
     private var personalEntriesList: [SyncedLexiconEntry] = []
     private var cacheURL: URL
     private var lastLoadedModDate: Date?
@@ -130,6 +132,28 @@ public final class LocalLearningStore {
                 }
             }
         }
+        // Surface personal & learned entries via abbreviated initials (e.g. "wcq" -> "王楚淇")
+        if compact.count >= 2 && compact.count <= 6 {
+            if let abbrEntries = personalEntriesByInitials[compact] {
+                for entry in abbrEntries {
+                    let fullCode = Self.compactCode(entry.pinyin)
+                    guard !isBlockedLocked(code: compact, text: entry.term, cutoff: cutoff),
+                          !isBlockedLocked(code: fullCode, text: entry.term, cutoff: cutoff) else {
+                        continue
+                    }
+                    if seen.insert(entry.term).inserted {
+                        results.append((entry.term, entry.weight))
+                    }
+                }
+            }
+            if let abbrMap = initialsBoost[compact] {
+                for (term, score) in abbrMap.sorted(by: { $0.value > $1.value }) where score >= 0.4 {
+                    if !isBlockedLocked(code: compact, text: term, cutoff: cutoff), seen.insert(term).inserted {
+                        results.append((term, Int(score * 100)))
+                    }
+                }
+            }
+        }
         return results
     }
 
@@ -181,6 +205,7 @@ public final class LocalLearningStore {
         localTombstones = localTombstones.filter { (syncedTombstones[$0.key] ?? 0) < $0.value }
         pruneTombstonesLocked()
         removeBlockedBoostsLocked()
+        rebuildInitialsBoostLocked()
         rebuildPersonalIndexLocked(personalEntriesList.filter {
             !isBlockedLocked(code: Self.compactCode($0.pinyin), text: $0.term, cutoff: Self.cutoff)
         })
@@ -200,7 +225,16 @@ public final class LocalLearningStore {
         if !cleanCode.isEmpty {
             let delta = rank > 1 ? 1.5 : 0.5
             let base = max(unigramBoost[cleanCode]?[cleanText] ?? 0, localUnigrams[cleanCode]?[cleanText] ?? 0)
-            localUnigrams[cleanCode, default: [:]][cleanText] = min(30, base + delta)
+            let updated = min(30, base + delta)
+            localUnigrams[cleanCode, default: [:]][cleanText] = updated
+            if let abbr = Self.extractInitials(pinyin: cleanCode, term: cleanText),
+               abbr != cleanCode,
+               !isBlockedLocked(code: abbr, text: cleanText, cutoff: cutoff) {
+                let prevAbbr = initialsBoost[abbr]?[cleanText] ?? 0.0
+                if updated > prevAbbr {
+                    initialsBoost[abbr, default: [:]][cleanText] = updated
+                }
+            }
         }
         if !cleanPrev.isEmpty && cleanPrev.count <= 6 && cleanText.count <= 6
             && !isBlockedLocked(code: "", text: cleanPrev, cutoff: cutoff) {
@@ -216,6 +250,7 @@ public final class LocalLearningStore {
         pruneTombstonesLocked()
         localTombstones[text] = Int(Date().timeIntervalSince1970)
         removeBlockedBoostsLocked()
+        rebuildInitialsBoostLocked()
         rebuildPersonalIndexLocked(personalEntriesList.filter {
             !isBlockedLocked(code: Self.compactCode($0.pinyin), text: $0.term, cutoff: Self.cutoff)
         })
@@ -253,7 +288,8 @@ public final class LocalLearningStore {
         let cleanPrev = prevText.trimmingCharacters(in: .whitespacesAndNewlines)
 
         lock.lock()
-        let uMap = Self.combined(unigramBoost[cleanCode], localUnigrams[cleanCode])
+        let exactUMap = Self.combined(unigramBoost[cleanCode], localUnigrams[cleanCode])
+        let uMap = Self.combined(exactUMap, initialsBoost[cleanCode])
         let bMap = Self.combined(contextBigrams[cleanPrev], localBigrams[cleanPrev])
         let cutoff = Self.cutoff
         let visible = candidates.filter { !isBlockedLocked(code: cleanCode, text: $0.text, cutoff: cutoff) }
@@ -278,6 +314,99 @@ public final class LocalLearningStore {
 
     public static func compactCode(_ code: String) -> String {
         code.lowercased().filter { $0 >= "a" && $0 <= "z" }
+    }
+
+    private static let mandarinSyllables: Set<String> = [
+        "a", "ai", "an", "ang", "ao", "e", "ei", "en", "eng", "er", "o", "ou",
+        "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi", "bian", "biao", "bie", "bin", "bing", "bo", "bu",
+        "pa", "pai", "pan", "pang", "pao", "pei", "pen", "peng", "pi", "pian", "piao", "pie", "pin", "ping", "po", "pou", "pu",
+        "ma", "mai", "man", "mang", "mao", "me", "mei", "men", "meng", "mi", "mian", "miao", "mie", "min", "ming", "miu", "mo", "mou", "mu",
+        "fa", "fan", "fang", "fei", "fen", "feng", "fiao", "fo", "fou", "fu",
+        "da", "dai", "dan", "dang", "dao", "de", "dei", "den", "deng", "di", "dia", "dian", "diao", "die", "ding", "diu", "dong", "dou", "du", "duan", "dui", "dun", "duo",
+        "ta", "tai", "tan", "tang", "tao", "te", "tei", "teng", "ti", "tian", "tiao", "tie", "ting", "tong", "tou", "tu", "tuan", "tui", "tun", "tuo",
+        "na", "nai", "nan", "nang", "nao", "ne", "nei", "nen", "neng", "ni", "nian", "niang", "niao", "nie", "nin", "ning", "niu", "nong", "nou", "nu", "nuan", "nue", "nun", "nuo", "nv", "nve",
+        "la", "lai", "lan", "lang", "lao", "le", "lei", "leng", "li", "lia", "lian", "liang", "liao", "lie", "lin", "ling", "liu", "lo", "long", "lou", "lu", "luan", "lue", "lun", "luo", "lv", "lve",
+        "ga", "gai", "gan", "gang", "gao", "ge", "gei", "gen", "geng", "gong", "gou", "gu", "gua", "guai", "guan", "guang", "gui", "gun", "guo",
+        "ka", "kai", "kan", "kang", "kao", "ke", "kei", "ken", "keng", "kong", "kou", "ku", "kua", "kuai", "kuan", "kuang", "kui", "kun", "kuo",
+        "ha", "hai", "han", "hang", "hao", "he", "hei", "hen", "heng", "hong", "hou", "hu", "hua", "huai", "huan", "huang", "hui", "hun", "huo",
+        "ji", "jia", "jian", "jiang", "jiao", "jie", "jin", "jing", "jiong", "jiu", "ju", "juan", "jue", "jun",
+        "qi", "qia", "qian", "qiang", "qiao", "qie", "qin", "qing", "qiong", "qiu", "qu", "quan", "que", "qun",
+        "xi", "xia", "xian", "xiang", "xiao", "xie", "xin", "xing", "xiong", "xiu", "xu", "xuan", "xue", "xun",
+        "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei", "zhen", "zheng", "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo",
+        "cha", "chai", "chan", "chang", "chao", "che", "chen", "cheng", "chi", "chong", "chou", "chu", "chua", "chuai", "chuan", "chuang", "chui", "chun", "chuo",
+        "sha", "shai", "shan", "shang", "shao", "she", "shei", "shen", "sheng", "shi", "shou", "shu", "shua", "shuai", "shuan", "shuang", "shui", "shun", "shuo",
+        "ran", "rang", "rao", "re", "ren", "reng", "ri", "rong", "rou", "ru", "rua", "ruan", "rui", "run", "ruo",
+        "za", "zai", "zan", "zang", "zao", "ze", "zei", "zen", "zeng", "zi", "zong", "zou", "zu", "zuan", "zui", "zun", "zuo",
+        "ca", "cai", "can", "cang", "cao", "ce", "cei", "cen", "ceng", "ci", "cong", "cou", "cu", "cuan", "cui", "cun", "cuo",
+        "sa", "sai", "san", "sang", "sao", "se", "sei", "sen", "seng", "si", "song", "sou", "su", "suan", "sui", "sun", "suo",
+        "ya", "yan", "yang", "yao", "ye", "yi", "yin", "ying", "yo", "yong", "you", "yu", "yuan", "yue", "yun",
+        "wa", "wai", "wan", "wang", "wei", "wen", "weng", "wo", "wu"
+    ]
+
+    /// Extracts abbreviated initials (e.g. `"wang chu qi"` / `"wangchuqi"` + `"王楚淇"` -> `"wcq"`)
+    /// for 2–6 CJK Han character terms using explicit separators or Mandarin syllable DP.
+    public static func extractInitials(pinyin: String, term: String) -> String? {
+        let termCount = term.count
+        guard (2...6).contains(termCount),
+              term.unicodeScalars.count == termCount,
+              term.unicodeScalars.allSatisfy({ (0x4E00...0x9FFF).contains($0.value) }) else {
+            return nil
+        }
+
+        let trimmed = pinyin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+
+        if trimmed.contains(" ") || trimmed.contains("'") {
+            let parts = trimmed.split(whereSeparator: { $0 == " " || $0 == "'" })
+            if parts.count == termCount,
+               parts.allSatisfy({ part in
+                   guard let first = part.first else { return false }
+                   return first >= "a" && first <= "z"
+               }) {
+                return String(parts.compactMap(\.first))
+            }
+        }
+
+        let compact = compactCode(trimmed)
+        let n = compact.count
+        guard n > termCount, n <= termCount * 6 else { return nil }
+
+        let chars = Array(compact)
+        let negInf = Int.min / 4
+        var dpScore = Array(repeating: Array(repeating: negInf, count: termCount + 1), count: n + 1)
+        var dpPrev = Array(repeating: Array(repeating: -1, count: termCount + 1), count: n + 1)
+        dpScore[0][0] = 0
+
+        for cnt in 0..<termCount {
+            for i in 0..<n where dpScore[i][cnt] > Int.min / 8 {
+                let maxLen = min(6, n - i)
+                for len in 1...maxLen {
+                    let slice = String(chars[i..<(i + len)])
+                    guard mandarinSyllables.contains(slice) else { continue }
+                    let nextScore = dpScore[i][cnt] + len * len
+                    if nextScore > dpScore[i + len][cnt + 1] {
+                        dpScore[i + len][cnt + 1] = nextScore
+                        dpPrev[i + len][cnt + 1] = i
+                    }
+                }
+            }
+        }
+
+        guard dpScore[n][termCount] > Int.min / 8 else { return nil }
+
+        var initials: [Character] = []
+        initials.reserveCapacity(termCount)
+        var pos = n
+        var cnt = termCount
+        while cnt > 0 {
+            let prev = dpPrev[pos][cnt]
+            guard prev >= 0, prev < pos else { return nil }
+            initials.append(chars[prev])
+            pos = prev
+            cnt -= 1
+        }
+        guard pos == 0, initials.count == termCount else { return nil }
+        return String(initials.reversed())
     }
 
     private static func combined(_ remote: [String: Double]?, _ local: [String: Double]?) -> [String: Double]? {
@@ -322,18 +451,50 @@ public final class LocalLearningStore {
         }
     }
 
+    private func rebuildInitialsBoostLocked() {
+        let cutoff = Self.cutoff
+        var built: Scores = [:]
+        func ingest(_ source: Scores) {
+            for (code, terms) in source {
+                for (term, score) in terms {
+                    guard !isBlockedLocked(code: code, text: term, cutoff: cutoff),
+                          let abbr = Self.extractInitials(pinyin: code, term: term),
+                          abbr != code,
+                          !isBlockedLocked(code: abbr, text: term, cutoff: cutoff) else {
+                        continue
+                    }
+                    let existing = built[abbr]?[term] ?? 0.0
+                    if score > existing {
+                        built[abbr, default: [:]][term] = score
+                    }
+                }
+            }
+        }
+        ingest(unigramBoost)
+        ingest(localUnigrams)
+        initialsBoost = built
+    }
+
     private func rebuildPersonalIndexLocked(_ entries: [SyncedLexiconEntry]) {
         personalEntriesList = entries
         var map: [String: [SyncedLexiconEntry]] = [:]
+        var abbrMap: [String: [SyncedLexiconEntry]] = [:]
         for entry in entries {
             let compact = Self.compactCode(entry.pinyin)
             guard !compact.isEmpty else { continue }
             map[compact, default: []].append(entry)
+            if let abbr = Self.extractInitials(pinyin: entry.pinyin, term: entry.term), abbr != compact {
+                abbrMap[abbr, default: []].append(entry)
+            }
         }
         for (k, list) in map {
             map[k] = list.sorted { $0.weight > $1.weight }
         }
+        for (k, list) in abbrMap {
+            abbrMap[k] = list.sorted { $0.weight > $1.weight }
+        }
         personalEntriesByCompactPinyin = map
+        personalEntriesByInitials = abbrMap
     }
 
     private func resetMemoryLocked() {
@@ -346,6 +507,8 @@ public final class LocalLearningStore {
         localTombstones = [:]
         personalEntriesList = []
         personalEntriesByCompactPinyin = [:]
+        personalEntriesByInitials = [:]
+        initialsBoost = [:]
     }
 
     private func reloadIfChangedLocked() {
@@ -368,6 +531,7 @@ public final class LocalLearningStore {
         self.localTombstones = payload.localTombstones ?? [:]
         self.localUnigrams = payload.localUnigrams ?? [:]
         self.localBigrams = payload.localBigrams ?? [:]
+        rebuildInitialsBoostLocked()
         rebuildPersonalIndexLocked(payload.personalEntries ?? [])
         if let attrs = try? FileManager.default.attributesOfItem(atPath: cacheURL.path),
            let modDate = attrs[.modificationDate] as? Date {

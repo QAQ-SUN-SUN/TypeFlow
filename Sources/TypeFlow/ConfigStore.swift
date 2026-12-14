@@ -213,6 +213,8 @@ public struct TypeFlowConfig: Codable, Equatable {
     public var fuzzyRL = false
     public var fuzzyIangUang = false
     public var enableEmojiSuggestions = true
+    public var enableNextWordPrediction: Bool = true
+    public var enableAutoPairPunctuation: Bool = true
     public var enableProgrammerPunctuation: Bool
     public var enableShiftSpaceFullShape: Bool
     public var enableAutoAsciiForDevApps: Bool
@@ -346,7 +348,9 @@ public struct TypeFlowConfig: Codable, Equatable {
         enableAutoLexiconSync: Bool = false,
         enableClipboardSync: Bool = true,
         enableProgrammerPunctuation: Bool = false,
-        enableShiftSpaceFullShape: Bool = false
+        enableShiftSpaceFullShape: Bool = false,
+        enableNextWordPrediction: Bool = true,
+        enableAutoPairPunctuation: Bool = true
     ) {
         self.profiles = profiles
         self.activeProfileID = activeProfileID
@@ -358,6 +362,8 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.candidateAutoHideSeconds = candidateAutoHideSeconds
         self.protectedTerms = protectedTerms
         self.enableLocalRime = enableLocalRime
+        self.enableNextWordPrediction = enableNextWordPrediction
+        self.enableAutoPairPunctuation = enableAutoPairPunctuation
         self.enableProgrammerPunctuation = enableProgrammerPunctuation
         self.enableShiftSpaceFullShape = enableShiftSpaceFullShape
         self.enableAutoAsciiForDevApps = enableAutoAsciiForDevApps
@@ -391,6 +397,8 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.fuzzyRL = try c.decodeIfPresent(Bool.self, forKey: .fuzzyRL) ?? false
         self.fuzzyIangUang = try c.decodeIfPresent(Bool.self, forKey: .fuzzyIangUang) ?? false
         self.enableEmojiSuggestions = try c.decodeIfPresent(Bool.self, forKey: .enableEmojiSuggestions) ?? true
+        self.enableNextWordPrediction = try c.decodeIfPresent(Bool.self, forKey: .enableNextWordPrediction) ?? true
+        self.enableAutoPairPunctuation = try c.decodeIfPresent(Bool.self, forKey: .enableAutoPairPunctuation) ?? true
         self.enableProgrammerPunctuation = try c.decodeIfPresent(Bool.self, forKey: .enableProgrammerPunctuation) ?? def.enableProgrammerPunctuation
         self.enableShiftSpaceFullShape = try c.decodeIfPresent(Bool.self, forKey: .enableShiftSpaceFullShape) ?? def.enableShiftSpaceFullShape
         self.enableAutoAsciiForDevApps = try c.decodeIfPresent(Bool.self, forKey: .enableAutoAsciiForDevApps) ?? def.enableAutoAsciiForDevApps

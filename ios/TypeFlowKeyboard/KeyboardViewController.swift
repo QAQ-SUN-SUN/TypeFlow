@@ -783,10 +783,22 @@ final class KeyboardViewController: UIInputViewController {
             let consumedCode = String(inline.prefix(consume))
             let remaining = String(inline.dropFirst(consume))
             let prevText = trailingCJKBefore(asciiTailLength: inline.count, maxChars: 6)
+            let cfg = ConfigStore.shared.config
+            let committedText: String
+            if cfg.addCJKSpacing {
+                let prevChar: Character? = {
+                    guard let before = textDocumentProxy.documentContextBeforeInput, before.count > inline.count else {
+                        return nil
+                    }
+                    return before.dropLast(inline.count).last
+                }()
+                committedText = LocalPinyinEngine.applyCJKSpacing(chosen.text, precedingCharacter: prevChar)
+            } else {
+                committedText = chosen.text
+            }
 
-            replaceInDocument(deleteCount: inline.count, newText: chosen.text + remaining)
+            replaceInDocument(deleteCount: inline.count, newText: committedText + remaining)
             if !privateField {
-                let cfg = ConfigStore.shared.config
                 Task { @MainActor in
                     LearningSyncManager.shared.recordCommit(code: consumedCode, text: chosen.text, rank: index + 1, top1: top1, prevText: prevText, config: cfg)
                 }
@@ -824,8 +836,16 @@ final class KeyboardViewController: UIInputViewController {
         let consume = min(raw.count, max(1, chosen.consumedCount))
         let consumedCode = String(raw.prefix(consume))
         let remaining = String(raw.dropFirst(consume))
+        let cfg = ConfigStore.shared.config
 
-        textDocumentProxy.insertText(chosen.text)
+        let committedText: String
+        if cfg.addCJKSpacing {
+            let prevChar = textDocumentProxy.documentContextBeforeInput?.last
+            committedText = LocalPinyinEngine.applyCJKSpacing(chosen.text, precedingCharacter: prevChar)
+        } else {
+            committedText = chosen.text
+        }
+        textDocumentProxy.insertText(committedText)
         // Update cached context in memory without doing an XPC roundtrip!
         cachedPrevCJKContext = String((prevText + chosen.text).suffix(6))
 
@@ -835,7 +855,6 @@ final class KeyboardViewController: UIInputViewController {
             return nil
         }()
         if !privateField, let code = learningCode {
-            let cfg = ConfigStore.shared.config
             Task { @MainActor in
                 LearningSyncManager.shared.recordCommit(code: code, text: chosen.text, rank: index + 1, top1: top1, prevText: prevText, config: cfg)
             }
@@ -1068,14 +1087,24 @@ final class KeyboardViewController: UIInputViewController {
 
     private func insertDirectText(_ text: String) {
         finalizeActiveAIFeedbackIfNeeded()
-        if !composingRaw.isEmpty { commitBestOrRawBeforePunctuation() }
+        let wasComposing = !composingRaw.isEmpty
+        if wasComposing { commitBestOrRawBeforePunctuation() }
         clearInlineDocumentCandidates()
         if case .ready = barState { barState = .idle; render() }
         let shouldClearPreds = !nextWordPredictions.isEmpty
         if shouldClearPreds { nextWordPredictions = [] }
         let shouldReturn = shouldAutoReturnToLetters(after: text)
-        textDocumentProxy.insertText(text)
-        lastDirectInsertedChar = text.last
+        if !wasComposing,
+           useChinesePunctuation,
+           ConfigStore.shared.config.enableAutoPairPunctuation,
+           let pair = LocalPinyinEngine.autoPairPunctuation(for: text) {
+            textDocumentProxy.insertText(pair)
+            textDocumentProxy.adjustTextPosition(byCharacterOffset: -1)
+            lastDirectInsertedChar = pair.first
+        } else {
+            textDocumentProxy.insertText(text)
+            lastDirectInsertedChar = text.last
+        }
         if shouldReturn {
             keyboardPage = .letters
             render()

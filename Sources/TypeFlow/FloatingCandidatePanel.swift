@@ -11,6 +11,7 @@ public enum CandidateHUDState: Equatable {
         isLastPage: Bool,
         isAsciiMode: Bool
     )
+    case predictions(anchor: String, candidates: [String])
     case loading(action: TransformAction, preview: String)
     case ready(action: TransformAction, candidates: [String], selectedIndex: Int, latencyMs: Int?)
     case error(message: String)
@@ -119,6 +120,26 @@ struct CandidateHUDView: View {
                                             selected: i == selected, wide: false) { model.onSelectCandidate?(i) }
                         }
                     }
+                }
+            }.frame(minWidth: 214, maxWidth: 440, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 8)
+        case .predictions(let anchor, let candidates):
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text("联想 · \(anchor)").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color(rgb: 0xD0C9FF))
+                        .lineLimit(1).truncationMode(.head)
+                    Spacer(minLength: 4)
+                }.padding(.horizontal, 4).padding(.vertical, 1)
+                if !candidates.isEmpty {
+                    Rectangle().fill(.white.opacity(0.15)).frame(height: 1)
+                    CandidateRows {
+                        ForEach(Array(candidates.enumerated()), id: \.offset) { i, word in
+                            CandidateChoice(index: i, text: word, comment: "",
+                                            selected: false, wide: false) { model.onSelectCandidate?(i) }
+                        }
+                    }
+                    Rectangle().fill(.white.opacity(0.14)).frame(height: 1)
+                    Text("1–\(candidates.count) 选词 · Esc 关闭")
+                        .font(.system(size: 11)).foregroundStyle(meta).padding(.horizontal, 4)
                 }
             }.frame(minWidth: 214, maxWidth: 440, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 8)
         case .loading(let action, let preview):

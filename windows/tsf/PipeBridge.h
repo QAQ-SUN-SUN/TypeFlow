@@ -25,13 +25,15 @@ struct LocalReply {
     std::vector<std::wstring> candidates;
     int selection = 0;
     std::string signal;
+    int predictionCount = 0;
+    int caretBack = 0;
 };
 
 class PipeBridge final {
 public:
     static bool QueryLocalMode(HWND focus, HWND service) noexcept;
     static int TakeCommand(HWND focus, HWND service, int64_t epoch, int64_t seq) noexcept;
-    static LocalReply LocalKey(HWND focus, HWND service, int64_t epoch, int64_t seq, int key, bool afterDigit, RECT caret) noexcept;
+    static LocalReply LocalKey(HWND focus, HWND service, int64_t epoch, int64_t seq, int key, bool afterDigit, RECT caret, int prevChar = 0) noexcept;
 #ifdef TYPEFLOW_TEST_PIPE
     static inline const wchar_t* kPipeName = nullptr; // isolated native test executable only
 #else

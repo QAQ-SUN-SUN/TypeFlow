@@ -44,4 +44,48 @@ enum OfflineTools {
         guard result.isFinite else { return nil }
         return String(format: "%.12g", locale: Locale(identifier: "en_US_POSIX"), result)
     }
+
+    private static func isCJK(_ ch: Character) -> Bool {
+        guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
+        return (0x4E00...0x9FFF).contains(scalar.value)
+    }
+
+    private static func isASCIIAlphaNum(_ ch: Character) -> Bool {
+        guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
+        let v = scalar.value
+        return (0x30...0x39).contains(v) || (0x41...0x5A).contains(v) || (0x61...0x7A).contains(v)
+    }
+
+    private static func needsSpaceBetween(_ left: Character, _ right: Character) -> Bool {
+        (isCJK(left) && isASCIIAlphaNum(right)) || (isASCIIAlphaNum(left) && isCJK(right))
+    }
+
+    static func applyCJKSpacing(_ text: String, precedingCharacter: Character? = nil) -> String {
+        guard !text.isEmpty else { return text }
+        if text.contains("://") || text.contains("@") || text.contains("/") || text.contains("\\") {
+            return text
+        }
+        var result = ""
+        result.reserveCapacity(text.count + 4)
+        var previous = precedingCharacter
+        for ch in text {
+            if let prev = previous, needsSpaceBetween(prev, ch) {
+                result.append(" ")
+            }
+            result.append(ch)
+            previous = ch
+        }
+        return result
+    }
+
+    static func autoPairPunctuation(for key: String) -> String? {
+        switch key {
+        case "(": return "（）"
+        case "[": return "【】"
+        case "\"": return "“”"
+        case "'": return "‘’"
+        case "<": return "《》"
+        default: return nil
+        }
+    }
 }

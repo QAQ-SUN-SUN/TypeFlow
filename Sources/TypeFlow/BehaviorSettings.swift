@@ -42,6 +42,8 @@ struct BehaviorSettings: View {
         SettingsCard("输出与标点") {
             Toggle("禁止句尾自动加句号", isOn: $store.config.suppressTrailingPeriod)
             Toggle("中英文与数字之间自动添加空格", isOn: $store.config.addCJKSpacing)
+            Toggle("成对中文标点自动闭合（光标居中）", isOn: $store.config.enableAutoPairPunctuation)
+            Toggle("上屏后零按键下一词联想", isOn: $store.config.enableNextWordPrediction)
             Toggle("存在歧义时显示多个候选", isOn: $store.config.enableMultiCandidates)
             HStack {
                 Text("候选浮窗自动隐藏　\(store.config.candidateAutoHideSeconds, specifier: "%.1f") 秒")

@@ -37,6 +37,9 @@ internal sealed class SessionPreferences
         words.TryGetValue((category, Compact(code)), out var choice) && choice.Word == word && choice.Streak >= 2
             ? choice.Streak * 0.6 : 0;
 
+    internal string? NextWord(string category, string previous) =>
+        pairs.TryGetValue((category, previous), out var choice) ? choice.Word : null;
+
     internal (string Word, string Code)? Complete(string category, string previous, string prefix)
     {
         prefix = Compact(prefix);

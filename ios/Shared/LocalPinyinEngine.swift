@@ -443,6 +443,59 @@ public final class LocalPinyinEngine {
         return String(format: "%.12g", locale: Locale(identifier: "en_US_POSIX"), result)
     }
 
+    // MARK: - Offline CJK Spacing & Auto-Pair Chinese Punctuation
+
+    private static func isCJKHan(_ ch: Character) -> Bool {
+        guard ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first else { return false }
+        return (0x4E00...0x9FFF).contains(scalar.value)
+    }
+
+    private static func isASCIIAlphaNumeric(_ ch: Character) -> Bool {
+        guard ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first else { return false }
+        let v = scalar.value
+        return (48...57).contains(v) || (65...90).contains(v) || (97...122).contains(v)
+    }
+
+    private static func needsCJKSpace(between lhs: Character, and rhs: Character) -> Bool {
+        (isCJKHan(lhs) && isASCIIAlphaNumeric(rhs)) || (isASCIIAlphaNumeric(lhs) && isCJKHan(rhs))
+    }
+
+    /// Conservative Pangu-style spacing between CJK Han characters (0x4E00...0x9FFF)
+    /// and ASCII alphanumeric characters ([A-Za-z0-9]), both intra-string and across
+    /// `precedingCharacter`. Skips URLs/emails/paths and never inserts duplicate spaces.
+    public static func applyCJKSpacing(_ text: String, precedingCharacter: Character? = nil) -> String {
+        guard !text.isEmpty else { return text }
+        if text.contains("://") || text.contains("@") || text.contains("/") || text.contains("\\") {
+            return text
+        }
+
+        var out = ""
+        out.reserveCapacity(text.count + 4)
+
+        var prev: Character? = precedingCharacter
+        for ch in text {
+            if let p = prev, p != " ", ch != " ", needsCJKSpace(between: p, and: ch) {
+                out.append(" ")
+            }
+            out.append(ch)
+            prev = ch
+        }
+        return out
+    }
+
+    /// Returns the paired Chinese punctuation string when typing an opening bracket/quote
+    /// in Chinese mode so the caller can insert the pair and move the cursor inside.
+    public static func autoPairPunctuation(for symbol: String) -> String? {
+        switch symbol {
+        case "（", "(": return "（）"
+        case "【", "[": return "【】"
+        case "“", "\"": return "“”"
+        case "‘", "'": return "‘’"
+        case "《", "<": return "《》"
+        default: return nil
+        }
+    }
+
     public static func toT9Digits(_ pinyin: String) -> String {
         var out = ""
         out.reserveCapacity(pinyin.count)

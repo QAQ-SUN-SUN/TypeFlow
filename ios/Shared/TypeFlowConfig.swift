@@ -139,6 +139,7 @@ public struct TypeFlowConfig: Codable, Equatable {
     public var preserveColloquial: Bool
     public var suppressTrailingPeriod: Bool
     public var addCJKSpacing: Bool
+    public var enableAutoPairPunctuation: Bool
     public var enableMultiCandidates: Bool
     public var enableProgrammerPunctuation: Bool
     public var enableHaptics: Bool
@@ -239,6 +240,7 @@ public struct TypeFlowConfig: Codable, Equatable {
             preserveColloquial: true,
             suppressTrailingPeriod: true,
             addCJKSpacing: true,
+            enableAutoPairPunctuation: true,
             enableMultiCandidates: true,
             enableProgrammerPunctuation: false,
             enableHaptics: true,
@@ -275,6 +277,7 @@ public struct TypeFlowConfig: Codable, Equatable {
         preserveColloquial: Bool = true,
         suppressTrailingPeriod: Bool = true,
         addCJKSpacing: Bool = true,
+        enableAutoPairPunctuation: Bool = true,
         enableMultiCandidates: Bool = true,
         enableProgrammerPunctuation: Bool = false,
         enableHaptics: Bool = true,
@@ -308,6 +311,7 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.preserveColloquial = preserveColloquial
         self.suppressTrailingPeriod = suppressTrailingPeriod
         self.addCJKSpacing = addCJKSpacing
+        self.enableAutoPairPunctuation = enableAutoPairPunctuation
         self.enableMultiCandidates = enableMultiCandidates
         self.enableProgrammerPunctuation = enableProgrammerPunctuation
         self.enableHaptics = enableHaptics
@@ -337,7 +341,7 @@ public struct TypeFlowConfig: Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case hostURL, accessToken, selectedProfileID, cachedProfiles
-        case preserveColloquial, suppressTrailingPeriod, addCJKSpacing, enableMultiCandidates
+        case preserveColloquial, suppressTrailingPeriod, addCJKSpacing, enableAutoPairPunctuation, enableMultiCandidates
         case enableProgrammerPunctuation, enableHaptics, enableKeyClicks, enableEmojiSuggestions, enableLocalPinyin, keyboardLayout, pinyinScheme, enableFuzzyPinyin
         case fuzzyZhChSh, fuzzyNasal, fuzzyLN, fuzzyFH, fuzzyRL, fuzzyIangUang
         case enablePausePreview, enableAutoPauseTrigger, autoPauseDelayMs
@@ -355,6 +359,7 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.preserveColloquial = try c.decodeIfPresent(Bool.self, forKey: .preserveColloquial) ?? def.preserveColloquial
         self.suppressTrailingPeriod = try c.decodeIfPresent(Bool.self, forKey: .suppressTrailingPeriod) ?? def.suppressTrailingPeriod
         self.addCJKSpacing = try c.decodeIfPresent(Bool.self, forKey: .addCJKSpacing) ?? def.addCJKSpacing
+        self.enableAutoPairPunctuation = try c.decodeIfPresent(Bool.self, forKey: .enableAutoPairPunctuation) ?? def.enableAutoPairPunctuation
         self.enableMultiCandidates = try c.decodeIfPresent(Bool.self, forKey: .enableMultiCandidates) ?? def.enableMultiCandidates
         self.enableProgrammerPunctuation = try c.decodeIfPresent(Bool.self, forKey: .enableProgrammerPunctuation) ?? def.enableProgrammerPunctuation
         self.enableHaptics = try c.decodeIfPresent(Bool.self, forKey: .enableHaptics) ?? def.enableHaptics

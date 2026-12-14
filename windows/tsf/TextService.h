@@ -19,6 +19,8 @@ static_assert(WM_TYPEFLOW_TAKE_COMMAND != WM_TYPEFLOW_PAGE_ACTION);
 inline constexpr UINT WM_TYPEFLOW_PREVIEW = WM_APP + 0x103;
 inline constexpr UINT WM_TYPEFLOW_TRIGGER = WM_APP + 0x101;
 inline constexpr UINT WM_TYPEFLOW_APPLY_RESULT = WM_APP + 0x102;
+inline constexpr int kDeleteCandidate = 0x10020;
+inline constexpr int kPickPrediction = 0x10030;
 
 struct TransformResultPayload {
     uint64_t seq = 0;
@@ -136,12 +138,13 @@ private:
     Microsoft::WRL::ComPtr<ITfComposition> composition;
     int LocalKeyCode(WPARAM vk, LPARAM flags);
     bool localBusy = false, deferredAction = false;
+    int predictionCount = 0;
     bool HasLocalFocus(ITfContext* context) const;
     bool HandleLocalKey(ITfContext* context, int key);
     bool ProcessLocalKey(ITfContext* context, int key);
     enum class LocalWrite { Rejected, Uncertain, Applied };
     LocalWrite WriteLocal(ITfContext* context, const std::wstring& commit,
-                          const std::wstring& preedit, bool watchTail = false);
+                          const std::wstring& preedit, bool watchTail = false, int caretBack = 0);
     void ReleaseLocal();
     bool AllowsLocalInput(ITfContext* context);
     void CheckTail();

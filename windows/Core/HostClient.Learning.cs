@@ -50,6 +50,9 @@ public sealed partial class HostClient
         await LearningRequest(c, HttpMethod.Delete, "/v1/learning/item?code=" + Uri.EscapeDataString(code) +
             "&text=" + Uri.EscapeDataString(term), privateFields: [term, code]);
     }
+    internal Task BlockTermAsync(TypeFlowConfig c, string term) =>
+        LearningRequest(c, HttpMethod.Delete, "/v1/learning/item?code=&text=" + Uri.EscapeDataString(term),
+            privateFields: [term]);
 
     internal Task<string> SendEvents(TypeFlowConfig c, JsonElement[] events, CancellationToken token) =>
         LearningRequest(c, HttpMethod.Post, "/v1/learning/events", () => new { device_id = LearningSyncManager.DeviceId(c), events },

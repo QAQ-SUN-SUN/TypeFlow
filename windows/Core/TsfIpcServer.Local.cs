@@ -40,7 +40,7 @@ internal sealed class LocalSessionClock
 }
 
 internal sealed record ComposingView(string Preedit, string[] Items, int Highlight, int Page,
-    System.Drawing.Rectangle Caret, Action<int> Pick);
+    System.Drawing.Rectangle Caret, Action<int> Pick, bool IsPrediction = false);
 
 public sealed partial class TsfIpcServer
 {
@@ -49,10 +49,11 @@ public sealed partial class TsfIpcServer
     private readonly RimeEngine _rime;
     internal event Action<ComposingView>? ShowComposing;
     private readonly LocalSessionClock clock = new();
-    private string preedit = "", previous = "", calculator = "";
-    private string[] choices = [];
+    private string preedit = "", previous = "", calculator = "", predictionAnchor = "";
+    private string[] choices = [], predictions = [];
     private int[] indices = [];
     private int highlight, page;
+    private char compositionPrevChar;
     private bool localMode;
     private ComposingView? deferredView;
     private (bool Enabled, RimeSchemaOptions Schema)? deploymentSettings;
@@ -126,19 +127,28 @@ public sealed partial class TsfIpcServer
                 _activeFocusHwnd, _activePid, _activeTsfMsgHwnd, localMode, _rime.Ready);
         }
     }
-    private void EndPreedit()
+    private void ClearPredictions(bool hideHud = false)
+    {
+        bool had = predictions.Length > 0;
+        predictions = [];
+        predictionAnchor = "";
+        if (hideHud && had && preedit.Length == 0) HideHud?.Invoke();
+    }
+    private void EndPreedit(bool hideHud = true)
     {
         bool visible = preedit.Length > 0;
         DiscardCommand(endSession: true);
         deferredView = null;
         calculator = preedit = "";
+        compositionPrevChar = '\0';
         choices = []; indices = []; highlight = page = 0;
         _rime.SetComposing(false);
-        if (visible) HideHud?.Invoke();
+        if (hideHud && visible) HideHud?.Invoke();
     }
     private void ResetLocal()
     {
-        EndPreedit();
+        EndPreedit(hideHud: true);
+        ClearPredictions(hideHud: true);
         ClearLearning();
         clock.End();
     }
@@ -186,6 +196,11 @@ public sealed partial class TsfIpcServer
                 }
                 return "{}";
             }
+            if (key == -12)
+            {
+                if (clock.Target == target) ClearPredictions(hideHud: true);
+                return "{}";
+            }
             if (key == -2)
             {
                 if (clock.Target == target) ConfirmLearning(seq, hwnd);
@@ -201,17 +216,67 @@ public sealed partial class TsfIpcServer
             DiscardCommand(endSession: false);
             if (key < 0) { ResetLocal(); return "{}"; }
             Diagnostics.Observe(CompatibilitySignal.LocalRequest, hwnd, _activePid, service);
-            if (changed) { EndPreedit(); ClearLearning(); }
+            if (changed) { EndPreedit(); ClearPredictions(hideHud: true); ClearLearning(); }
+            if (preedit.Length == 0)
+            {
+                int rawPrev = GetInt32Property(root, "prevChar", 0);
+                compositionPrevChar = rawPrev is > 0 and <= 0xFFFF ? (char)rawPrev : '\0';
+            }
             ObserveLearning(key, hwnd);
             var caret = ParseCaretRect(root);
-            string Finish(string text, bool learn = false, string? edge = null, string original = "")
+            string Finish(string rawText, bool learn = false, string? edge = null, string original = "", int caretBack = 0)
             {
-                if (learn && text.Length > 0)
-                    PrepareLearning(seq, hwnd, text, edge, original);
+                char prevChar = compositionPrevChar;
+                if (learn && rawText.Length > 0)
+                    PrepareLearning(seq, hwnd, rawText, edge, original);
                 else if (key != 0xff08) ClearLearning();
-                EndPreedit();
-                return JsonSerializer.Serialize(new { ok = true, commit = text,
-                    watchTail = learning is { Word.Edge: null } && text.Length > 1 && LearningPolicy.ShortWord(text) }, ResponseJsonOptions);
+                var cfg = ConfigStore.Shared.Config;
+                string emitText = cfg.AddCjkSpacing && caretBack == 0 && rawText.Length > 0
+                    ? OfflineTools.ApplyCjkSpacing(rawText, prevChar)
+                    : rawText;
+                bool addedLeadingSpace = emitText.Length > rawText.Length && emitText.StartsWith(' ');
+                bool watchTail = !addedLeadingSpace && caretBack == 0 && learning is { Word.Edge: null } &&
+                    rawText.Length > 1 && LearningPolicy.ShortWord(rawText);
+
+                string[] nextPreds = [];
+                if (cfg.EnableNextWordPrediction && caretBack == 0 &&
+                    rawText.Length is >= 1 and <= 6 && rawText.All(c => c is >= '\u4e00' and <= '\u9fff'))
+                {
+                    var predHints = cfg.EnableLearning && learningCategory.Length > 0 ? sessionHints : null;
+                    nextPreds = NextWordPredictor.Predict(rawText, LocalCandidateReranker.Shared, predHints, learningCategory, 5);
+                }
+
+                if (nextPreds.Length > 0)
+                {
+                    EndPreedit(hideHud: false);
+                    predictions = nextPreds;
+                    predictionAnchor = rawText;
+                    ShowComposing?.Invoke(new ComposingView(rawText, predictions, -1, 0, caret, index =>
+                    {
+                        lock (_stateLock)
+                        {
+                            if (clock.Revision != seq || clock.Target != target || _focusedWindow() != hwnd ||
+                                index < 0 || index >= 9 || index >= predictions.Length) return;
+                            Win32Api.PostMessage(service, Win32Api.WM_APP + 0x106, 0x30 + index, (nint)seq);
+                        }
+                    }, IsPrediction: true));
+                }
+                else
+                {
+                    bool hadPreds = predictions.Length > 0;
+                    ClearPredictions();
+                    EndPreedit(hideHud: true);
+                    if (hadPreds) HideHud?.Invoke();
+                }
+
+                return JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    commit = emitText,
+                    watchTail,
+                    caretBack,
+                    predictionCount = predictions.Length
+                }, ResponseJsonOptions);
             }
             string Show(string committed = "")
             {
@@ -242,6 +307,54 @@ public sealed partial class TsfIpcServer
             }
 
             if (key == 0xff1b) return Finish("");
+            if (key is >= 0x10030 and < 0x10039)
+            {
+                int predIdx = key - 0x10030;
+                if (predIdx >= predictions.Length)
+                {
+                    ClearPredictions(hideHud: true);
+                    return "{}";
+                }
+                var chosen = predictions[predIdx];
+                var anchor = predictionAnchor;
+                ClearPredictions();
+                var predCfg = ConfigStore.Shared.Config;
+                var process = WindowsAppCategory.ProcessName(hwnd);
+                if (predCfg.EnableLearning && anchor.Length > 0 &&
+                    LearningPolicy.AllowsApp(predCfg, process) &&
+                    LearningPolicy.AllowsText(predCfg, anchor, chosen))
+                {
+                    LocalCandidateReranker.Shared.Record("", chosen, 1, anchor);
+                }
+                var predReply = Finish(chosen, learn: false);
+                previous = chosen;
+                return predReply;
+            }
+            if (predictions.Length > 0) ClearPredictions();
+            if (key == 0x10020)
+            {
+                if (choices.Length == 0 || highlight < 0 || highlight >= choices.Length) return Show();
+                var word = choices[highlight].Trim();
+                if (word.Length is >= 1 and <= 120 && !word.Any(char.IsControl) && !LocalPrivacyGate.IsSensitive(word))
+                {
+                    LocalCandidateReranker.Shared.BlockLocalTerm(word);
+                    var nextChoices = new List<string>(choices.Length);
+                    var nextIndices = new List<int>(indices.Length);
+                    for (int i = 0; i < choices.Length; i++)
+                    {
+                        if (string.Equals(choices[i].Trim(), word, StringComparison.Ordinal)) continue;
+                        nextChoices.Add(choices[i]);
+                        if (i < indices.Length) nextIndices.Add(indices[i]);
+                    }
+                    choices = nextChoices.ToArray();
+                    indices = nextIndices.ToArray();
+                    highlight = choices.Length == 0 ? 0 : Math.Clamp(highlight, 0, choices.Length - 1);
+                    var delCfg = ConfigStore.Shared.Config.Clone();
+                    if (!string.IsNullOrWhiteSpace(delCfg.HostUrl) && (delCfg.EnableLearningUpload || delCfg.EnableAutoLexiconSync))
+                        _ = Task.Run(async () => { try { await HostClient.Shared.BlockTermAsync(delCfg, word); } catch { } });
+                }
+                return Show();
+            }
             // Absolute indices into the displayed, reranked page. Moving the
             // highlight must never feed a selection key into Rime.
             if (key is >= 0x10010 and < 0x10019)
@@ -277,7 +390,7 @@ public sealed partial class TsfIpcServer
                 if (key is '[' or ']')
                 {
                     var word = choices[highlight];
-                    if (indices[highlight] < 0) return Finish(word);
+                    if (indices[highlight] == -1) return Finish(word);
                     var trimmed = OfflineTools.Trim(word, preedit, key == ']');
                     return Finish(trimmed.Text, true, key == ']' ? "last" : "first", word);
                 }
@@ -285,14 +398,28 @@ public sealed partial class TsfIpcServer
                 if (selected >= 0)
                 {
                     if (selected >= choices.Length) return Show();
+                    if (indices[selected] == -2)
+                    {
+                        highlight = selected;
+                        return Finish(choices[selected], learn: true);
+                    }
                     if (indices[selected] < 0) return Finish(choices[selected]);
                     key = '1' + indices[selected];
                     highlight = selected;
                 }
             }
-            if (preedit.Length == 0 && key < 128 && char.IsPunctuation((char)key) &&
-                OfflineTools.UseAscii((char)key, ConfigStore.Shared.Config.ProgrammerPunctuation, GetBoolProperty(root, "afterDigit", false)))
-                return Finish(((char)key).ToString());
+            if (preedit.Length == 0 && key is >= 32 and < 128)
+            {
+                var punctCfg = ConfigStore.Shared.Config;
+                bool afterDigit = GetBoolProperty(root, "afterDigit", false);
+                if (punctCfg.EnableAutoPairPunctuation &&
+                    !OfflineTools.UseAscii((char)key, punctCfg.ProgrammerPunctuation, afterDigit) &&
+                    OfflineTools.TryAutoPair((char)key) is { } autoPair)
+                    return Finish(autoPair.Pair, learn: false, caretBack: autoPair.CaretBack);
+                if (char.IsPunctuation((char)key) &&
+                    OfflineTools.UseAscii((char)key, punctCfg.ProgrammerPunctuation, afterDigit))
+                    return Finish(((char)key).ToString());
+            }
             var state = _rime.Key(key, ConfigStore.Shared.Config.ProgrammerPunctuation);
             if (state == null) { if (preedit.Length != 0) return Show(); return "{}"; }
             Diagnostics.Observe(CompatibilitySignal.EngineResponse, hwnd, _activePid, service);
@@ -304,7 +431,9 @@ public sealed partial class TsfIpcServer
             var hints = settings.EnableLearning && learningCategory.Length > 0 &&
                 LearningPolicy.AllowsText(settings, preedit, previous) ? sessionHints : null;
             var ranker = LocalCandidateReranker.Shared;
-            indices = ranker.Rank(state.Items, preedit, previous, hints, learningCategory);
+            indices = ranker.Rank(state.Items, preedit, previous, hints, learningCategory)
+                .Where(i => !ranker.IsBlocked(preedit, state.Items[i]))
+                .ToArray();
             // Rime may offer only completions ("ABC" for "AB") or split a mixed-case
             // name into Chinese syllables. Keep the literal selectable as one unit.
             bool literal = page == 0 && preedit.Any(char.IsAsciiLetterUpper) && preedit.All(char.IsAsciiLetter);
@@ -314,6 +443,37 @@ public sealed partial class TsfIpcServer
             highlight = 0;
             if (page == 0 && OfflineTools.Calendar(preedit.Replace(" ", ""), DateTime.Now) is string date)
             { choices = [date, .. choices.Take(8)]; indices = [-1, .. indices.Take(8)]; }
+            if (page == 0 && !literal && settings.EnableLearning)
+            {
+                var personal = ranker.SuggestPersonalTerms(preedit, 2)
+                    .Where(w => !choices.Contains(w) && LearningPolicy.AllowsText(settings, preedit, w))
+                    .ToArray();
+                if (personal.Length > 0)
+                {
+                    int insertAt = 0;
+                    while (insertAt < indices.Length && indices[insertAt] == -1) insertAt++;
+                    var nextChoices = new List<string>(Math.Min(9, choices.Length + personal.Length));
+                    var nextIndices = new List<int>(Math.Min(9, indices.Length + personal.Length));
+                    for (int i = 0; i < insertAt && nextChoices.Count < 9; i++)
+                    {
+                        nextChoices.Add(choices[i]);
+                        nextIndices.Add(indices[i]);
+                    }
+                    foreach (var term in personal)
+                    {
+                        if (nextChoices.Count >= 9) break;
+                        nextChoices.Add(term);
+                        nextIndices.Add(-2);
+                    }
+                    for (int i = insertAt; i < choices.Length && nextChoices.Count < 9; i++)
+                    {
+                        nextChoices.Add(choices[i]);
+                        nextIndices.Add(indices[i]);
+                    }
+                    choices = nextChoices.ToArray();
+                    indices = nextIndices.ToArray();
+                }
+            }
             if (page == 0 && settings.EnableEmojiSuggestions)
                 (choices, indices) = EmojiSuggester.Inject(choices, indices, preedit, enabled: true);
             if (page == 0 && choices.Length is > 0 and < 9 &&

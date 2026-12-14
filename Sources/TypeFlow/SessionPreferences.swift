@@ -49,4 +49,10 @@ struct SessionPreferences {
               choice.streak >= 2, choice.code.count > prefix.count, choice.code.hasPrefix(prefix) else { return nil }
         return (choice.word, choice.code)
     }
+
+    func nextWord(category: String, previous: String) -> String? {
+        guard let choice = pairs[Key(category: category, value: previous)],
+              choice.streak >= 2 else { return nil }
+        return choice.word
+    }
 }
