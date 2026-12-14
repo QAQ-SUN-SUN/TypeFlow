@@ -1,7 +1,7 @@
 # TypeFlow 项目现状与功能路线图
 
 > 文档更新日期：2026-12-14  
-> 当前版本：`v1.0.0`（1.0 Beta：全端 P0+P1 持续学习升级、候选栏交互操控、中英混输、本地输入体验指标与 AES-256-GCM 端到端加密跨端剪贴板）  
+> 当前版本：`v1.0.1`（macOS & Windows 空闲静默自动更新、Windows TSF UAC 解耦，以及 1.0 Beta 全端 P0+P1 持续学习升级、候选栏交互操控、中英混输、本地输入体验指标与 AES-256-GCM 端到端加密跨端剪贴板）  
 > 适用范围：`server/`、`rime/`、macOS（`Sources/`）、Windows（`windows/`）、iOS（`ios/`）及 CI/CD
 
 ---
