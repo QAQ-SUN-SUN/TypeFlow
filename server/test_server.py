@@ -826,7 +826,7 @@ class TypeFlowServerTests(unittest.TestCase):
             calls.append(url)
             if url.endswith("update-manifest.json"):
                 return fake_manifest
-            return fake_release
+            return [fake_release]
 
         mgr = update_manager.UpdateManager(config={}, http_get_json=fake_fetcher)
 
@@ -891,7 +891,7 @@ class TypeFlowServerTests(unittest.TestCase):
             }
             state.updater = update_manager.UpdateManager(
                 config={"updates": {"github_token": "ghp_test_token"}},
-                http_get_json=lambda url, h, t: fake_release,
+                http_get_json=lambda url, h, t: [fake_release],
             )
             for platform in ("macos", "ios"):
                 missing = state.updater.check_update(platform, current_version="0.0.1")
