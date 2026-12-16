@@ -121,6 +121,7 @@ private:
     );
 
     LocalMode localMode;
+    HWND gamePassthrough = nullptr;
     HANDLE commandSignal = nullptr;
     bool deferredCommand = false;
     std::string signalId;

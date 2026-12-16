@@ -109,10 +109,28 @@ public sealed partial class TsfIpcServer
         }
         UpdateLocalMode();
     }
-    private bool UseLocalMode(TypeFlowConfig c, string process) =>
+    private nint minecraftWindow;
+    private bool minecraftEditing, minecraftChinese;
+
+    internal void SetMinecraftMode(nint window, bool editing, bool chinese)
+    {
+        lock (_stateLock)
+        {
+            if (minecraftWindow == window && minecraftEditing == editing && minecraftChinese == chinese) return;
+            var previous = minecraftWindow;
+            minecraftWindow = window;
+            minecraftEditing = editing;
+            minecraftChinese = chinese;
+            if (_activeFocusHwnd != 0 && (_activeFocusHwnd == window || _activeFocusHwnd == previous))
+                UpdateLocalMode();
+        }
+    }
+
+    private bool UseLocalMode(TypeFlowConfig c, string process, nint hwnd) =>
         c.IsEnabled && c.EnableLocalRime && _rime.Ready &&
-        !c.AppAsciiModes.GetValueOrDefault(process, c.EnableAutoAsciiForDevApps &&
-            WindowsAppCategory.IsDevelopmentApp(process, c.DevProcesses));
+        (hwnd != 0 && hwnd == minecraftWindow ? minecraftChinese :
+            !MinecraftWindow.Matches(hwnd, process) && !c.AppAsciiModes.GetValueOrDefault(process,
+                c.EnableAutoAsciiForDevApps && WindowsAppCategory.IsDevelopmentApp(process, c.DevProcesses)));
 
     private string QueryLocalMode(JsonElement root, NamedPipeServerStream pipe)
     {
@@ -123,7 +141,7 @@ public sealed partial class TsfIpcServer
             if (hwnd == 0 || hwnd != _focusedWindow() ||
                 !Win32Api.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var pid) ||
                 !_ownsFocusedWindow(hwnd, service, pid)) return "{}";
-            var enabled = UseLocalMode(ConfigStore.Shared.Config, WindowsAppCategory.ProcessName(hwnd) ?? "");
+            var enabled = UseLocalMode(ConfigStore.Shared.Config, WindowsAppCategory.ProcessName(hwnd) ?? "", hwnd);
             Diagnostics.Observe(CompatibilitySignal.ModeQuery, hwnd, pid, service, enabled, _rime.Ready);
             return enabled ? "{\"ok\":true}" : "{}";
         }
@@ -140,13 +158,18 @@ public sealed partial class TsfIpcServer
             var process = WindowsAppCategory.ProcessName(_activeFocusHwnd) ?? "";
             learningCategory = c.EnableLearning && LearningPolicy.AllowsApp(c, process)
                 ? WindowsAppCategory.Classify(process) : "";
-            localMode = UseLocalMode(c, process);
+            localMode = UseLocalMode(c, process, _activeFocusHwnd);
             if (!localMode)
             {
                 commandSignal?.Set();
                 ResetLocal();
             }
             modePostFailed = !Win32Api.PostMessage(_activeTsfMsgHwnd, Win32Api.WM_APP + 0x105, localMode ? 1 : 0, _activeFocusHwnd);
+            // 0x105 also disables local Rime on older DLLs. The extra message
+            // stops TSF from retaining movement keys for later AI conversions.
+            if (_activeFocusHwnd != 0 && (_activeFocusHwnd == minecraftWindow
+                    ? !minecraftEditing : MinecraftWindow.Matches(_activeFocusHwnd, process)))
+                Win32Api.PostMessage(_activeTsfMsgHwnd, Win32Api.WM_APP + 0x10B, 0, _activeFocusHwnd);
             Diagnostics.Observe(modePostFailed ? CompatibilitySignal.ModePostFailed : CompatibilitySignal.ModePosted,
                 _activeFocusHwnd, _activePid, _activeTsfMsgHwnd, localMode, _rime.Ready);
         }
