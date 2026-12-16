@@ -12,6 +12,8 @@ server/clipboard_sync.json
 server/logs/
 windows/bin/
 windows/obj/
+Tests/MinecraftInput/bin/
+Tests/MinecraftInput/obj/
 Tests/WindowsPrivacy/bin/
 Tests/WindowsPrivacy/obj/
 windows/dist/

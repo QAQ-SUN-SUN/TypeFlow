@@ -59,6 +59,7 @@ target_link_libraries(TypeFlowTSF PRIVATE
     ole32.lib
     oleaut32.lib
     advapi32.lib
+    imm32.lib
     user32.lib
     uuid.lib
 )

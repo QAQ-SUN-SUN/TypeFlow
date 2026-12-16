@@ -4,6 +4,7 @@
 #include "EditSession.h"
 #include "PipeBridge.h"
 
+#include <imm.h>
 #include <iterator>
 #include <functional>
 #include <wrl/implements.h>
@@ -287,7 +288,7 @@ STDMETHODIMP TextService::OnTestKeyDown(
         return E_INVALIDARG;
     }
 
-    if (InputDisabled(pic)) {
+    if ((gamePassthrough && gamePassthrough == LocalFocusWindow()) || InputDisabled(pic)) {
         if (composition || m_canUndo) ResetState();
         *pfEaten = FALSE;
         return S_OK;
@@ -345,7 +346,7 @@ STDMETHODIMP TextService::OnKeyDown(
     *pfEaten = FALSE;
 
     // Built-in fuse: degrade immediately to 100% pass-through when daemon is offline.
-    if (!PipeBridge::IsDaemonAlive() || InputDisabled(pic)) {
+    if ((gamePassthrough && gamePassthrough == LocalFocusWindow()) || !PipeBridge::IsDaemonAlive() || InputDisabled(pic)) {
         return S_OK;
     }
 
@@ -454,8 +455,15 @@ LRESULT CALLBACK TextService::MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         self->TakeCommand();
         return 0;
     }
+    if (self && msg == WM_APP + 0x10B) {
+        if (reinterpret_cast<HWND>(lParam) != self->LocalFocusWindow()) return 0;
+        self->gamePassthrough = reinterpret_cast<HWND>(lParam);
+        self->ResetState();
+        return 0;
+    }
     if (self && msg == WM_APP + 0x105) {
         if (reinterpret_cast<HWND>(lParam) != self->LocalFocusWindow()) return 0;
+        self->gamePassthrough = nullptr;
         self->localMode.Notify(reinterpret_cast<HWND>(lParam), wParam != 0);
         if (!wParam && self->localEpoch) self->ResetState();
         return 0;
@@ -483,6 +491,19 @@ LRESULT CALLBACK TextService::MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         if (self->composition && self->localSeq == lParam && wParam < 9 && self->localFocus == self->LocalFocusWindow())
             self->HandleLocalKey(self->localContext.Get(), 0x10000 + static_cast<int>(wParam));
         return 0;
+    }
+    if (self && msg == WM_APP + 0x10A) {
+        // Query on the owning thread. Never export a HIMC or composition text.
+        HWND focus = GetFocus();
+        if (!focus || focus != reinterpret_cast<HWND>(lParam) || focus != GetForegroundWindow()) return 0;
+        HIMC input = ImmGetContext(focus);
+        if (!input) return 1;
+        ImmReleaseContext(focus, input);
+        Microsoft::WRL::ComPtr<ITfDocumentMgr> document;
+        Microsoft::WRL::ComPtr<ITfContext> context;
+        if (self->m_pThreadMgr && self->m_pThreadMgr->GetFocus(&document) == S_OK && document &&
+            document->GetTop(&context) == S_OK && context && InputDisabled(context.Get())) return 1;
+        return 2;
     }
     if (self && msg == WM_APP + 0x107) {
         int64_t stamp = lParam;

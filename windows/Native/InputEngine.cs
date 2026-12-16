@@ -32,6 +32,11 @@ public sealed class InputEngine : IDisposable
     private readonly StringBuilder _shadowBuffer = new();
     private string _processName = "";
     private bool _leftShiftAlone;
+    private MinecraftInput? _game;
+    private nint _observedWindow;
+    private bool _probing, _gameShortcutDown;
+    private readonly System.Windows.Threading.DispatcherTimer _gameTimer = new()
+        { Interval = TimeSpan.FromMilliseconds(80) };
     internal event Action<string>? ModeChanged;
     private IntPtr _lastForegroundWindow = IntPtr.Zero;
 
@@ -59,6 +64,8 @@ public sealed class InputEngine : IDisposable
 
     public void Start()
     {
+        _gameTimer.Tick += ProbeGame;
+        _gameTimer.Start();
         _kbProc = KeyboardHookCallback;
         _mouseProc = MouseHookCallback;
 
@@ -72,6 +79,9 @@ public sealed class InputEngine : IDisposable
 
     public void Stop()
     {
+        _gameTimer.Stop();
+        _gameTimer.Tick -= ProbeGame;
+        ObserveWindow(0, "");
         CancelAutoPauseTimer();
         CancelCapsLockPendingTimer();
         CancelInFlight();
@@ -119,6 +129,58 @@ public sealed class InputEngine : IDisposable
         _ = RevertSessionAsync();
     }
 
+    private void ResetShift()
+    {
+        _leftShiftAlone = _rightShiftDownAlone = false;
+        _lastRightShiftTapTick = 0;
+    }
+
+    private void ObserveWindow(nint window, string process)
+    {
+        if (_observedWindow == window) return;
+        _observedWindow = window;
+        bool leavingGame = _game != null;
+        _game = MinecraftWindow.Matches(window, process) ? new MinecraftInput() : null;
+        if (!leavingGame && _game == null) return;
+        _gameShortcutDown = false;
+        ApplyGameMode();
+    }
+
+    private async void ProbeGame(object? sender, EventArgs args)
+    {
+        var window = ConfigStore.Shared.Config.IsEnabled ? Win32Api.GetForegroundWindow() : 0;
+        if (_observedWindow != window) ObserveWindow(window, WindowsAppCategory.ProcessName(window) ?? "");
+        if (_game is not { } game || _probing) return;
+        _probing = true;
+        try
+        {
+            var sample = await Task.Run(() => MinecraftWindow.Probe(window));
+            if (_game != game || Win32Api.GetForegroundWindow() != window) return;
+            var editing = game.Editing;
+            game.Observe(sample.Caret, sample.Context);
+            if (game.Editing != editing) ApplyGameMode();
+        }
+        finally { _probing = false; }
+    }
+
+    private void ApplyGameMode()
+    {
+        ResetShift();
+        _game?.CancelShift();
+        _shadowBuffer.Clear();
+        CancelAutoPauseTimer();
+        CancelCapsLockPendingTimer();
+        CancelInFlight();
+        _capsLockDown = _swallowingCapsLock = false;
+        if (_activeSession != null)
+        {
+            _activeSession = null;
+            HideHud?.Invoke();
+        }
+        TsfIpcServer.Shared.SetMinecraftMode(_game == null ? 0 : _observedWindow,
+            _game is { Editing: true }, _game is { Editing: true, Ascii: false });
+    }
+
     private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
         if (nCode >= 0)
@@ -126,6 +188,7 @@ public sealed class InputEngine : IDisposable
             int msg = wParam.ToInt32();
             if (msg == Win32Api.WM_LBUTTONDOWN || msg == Win32Api.WM_RBUTTONDOWN)
             {
+                if (_game != null) { _game.CancelShift(); ResetShift(); }
                 var point = Marshal.PtrToStructure<Win32Api.POINT>(lParam);
                 if (Win32Api.WindowFromPoint(point) != CandidateWindow && TsfIpcServer.Shared.TryGetActiveTsfMsgHwnd(out var service))
                     TsfIpcServer.Shared.ResetAfterPointerDown(service);
@@ -168,7 +231,7 @@ public sealed class InputEngine : IDisposable
         if (fg != _lastForegroundWindow)
         {
             _processName = WindowsAppCategory.ProcessName(fg) ?? "";
-            _leftShiftAlone = false;
+            ResetShift();
             _lastForegroundWindow = fg;
             _shadowBuffer.Clear();
             CancelAutoPauseTimer();
@@ -180,8 +243,40 @@ public sealed class InputEngine : IDisposable
             }
         }
 
+        ObserveWindow(fg, _processName);
+        if (_game is { } game)
+        {
+            // Ctrl+Alt+F10 is a temporary override for custom, self-drawn widgets.
+            if (vk == 0x79 && (_gameShortcutDown || (isKeyDown && Win32Api.IsKeyDown(Win32Api.VK_CONTROL)
+                && Win32Api.IsKeyDown(Win32Api.VK_MENU) && !Win32Api.IsKeyDown(Win32Api.VK_SHIFT))))
+            {
+                if (!_gameShortcutDown)
+                {
+                    game.Toggle();
+                    game.Ascii = false;
+                    ApplyGameMode();
+                    ModeChanged?.Invoke(game.Editing ? "中" : "En");
+                }
+                _gameShortcutDown = !isKeyUp;
+                return (IntPtr)1;
+            }
+            if (game.Editing && isKeyDown && (vk == Win32Api.VK_ESCAPE || (vk == Win32Api.VK_RETURN && game.ManualInput)) &&
+                !TsfIpcServer.Shared.IsComposingActive)
+            {
+                game.Close();
+                ApplyGameMode();
+            }
+            if (!game.Editing)
+                return Win32Api.CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+            if (vk is Win32Api.VK_LSHIFT or Win32Api.VK_RSHIFT)
+            {
+                if (isKeyDown) game.BeginShift(vk, Environment.TickCount64);
+                if (isKeyUp && !game.EndShift(vk, Environment.TickCount64)) ResetShift();
+            }
+        }
+
         bool dev = WindowsAppCategory.IsDevelopmentApp(_processName, config.DevProcesses);
-        bool ascii = config.AppAsciiModes.GetValueOrDefault(_processName, dev && config.EnableAutoAsciiForDevApps);
+        bool ascii = _game?.Ascii ?? config.AppAsciiModes.GetValueOrDefault(_processName, dev && config.EnableAutoAsciiForDevApps);
         if (vk == Win32Api.VK_LSHIFT)
         {
             if (isKeyDown) _leftShiftAlone = true;
@@ -189,7 +284,12 @@ public sealed class InputEngine : IDisposable
             {
                 _leftShiftAlone = false;
                 ascii = !ascii;
-                ConfigStore.Shared.Update(c => c.AppAsciiModes[_processName] = ascii);
+                if (_game != null)
+                {
+                    _game.Ascii = ascii;
+                    TsfIpcServer.Shared.SetMinecraftMode(fg, true, !ascii);
+                }
+                else ConfigStore.Shared.Update(c => c.AppAsciiModes[_processName] = ascii);
                 CancelAutoPauseTimer();
                 _shadowBuffer.Clear();
                 ModeChanged?.Invoke(ascii ? "En" : "中");
