@@ -2580,7 +2580,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
                 aiReadyMetaRow.isHidden = true
                 statusBanner.isHidden = true
                 candidateCollection.isHidden = false
-                let preds = isChineseMode ? Array(nextWordPredictions.prefix(8)) : []
+                let preds = Array(nextWordPredictions.prefix(8))
                 let puncts = useChinesePunct ? quickCnPuncts : quickEnPuncts
                 let prevPreds: [String] = {
                     if case .idleStrip(let old, _) = stripMode { return old }
@@ -2900,7 +2900,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
             guard list.indices.contains(idx) else { return }
             showCandidateControlBar(index: idx, title: list[idx].text, isPredictionMode: false)
         case .idleStrip(let preds, _):
-            guard idx < preds.count else { return }
+            guard isChineseMode, idx < preds.count else { return }
             showCandidateControlBar(index: idx, title: preds[idx], isPredictionMode: true)
         case .aiCandidates:
             return

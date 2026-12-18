@@ -80,3 +80,33 @@ enum TypingKeyPolicy {
         return characters
     }
 }
+
+// While Rime is redeploying, IMK lets the host insert letters normally. Only reclaim
+// a short contiguous prefix on the next letter, after checking the actual host text.
+struct PassthroughPrefix {
+    let range: NSRange
+    let text: String
+    let time: TimeInterval
+
+    static func letter(_ characters: String?, flags: NSEvent.ModifierFlags) -> String? {
+        guard flags.intersection([.command, .control, .option, .shift, .capsLock]).isEmpty,
+              let characters, characters.utf8.count == 1, let byte = characters.utf8.first,
+              (97...122).contains(byte) else { return nil }
+        return characters
+    }
+
+    init?(previous: Self?, letter: String, selection: NSRange, time: TimeInterval) {
+        guard selection.location != NSNotFound, selection.length == 0 else { return nil }
+        if let previous, previous.continues(at: selection, time: time) {
+            text = previous.text + letter
+        } else {
+            text = letter
+        }
+        range = NSRange(location: selection.location + 1 - text.utf8.count, length: text.utf8.count)
+        self.time = time
+    }
+
+    func continues(at selection: NSRange, time: TimeInterval) -> Bool {
+        selection == NSRange(location: NSMaxRange(range), length: 0) && time - self.time <= 1 && range.length < 32
+    }
+}

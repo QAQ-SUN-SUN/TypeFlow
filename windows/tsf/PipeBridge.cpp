@@ -154,7 +154,7 @@ struct ParsedTransformJson {
     std::vector<std::string> candidates;
     std::string requestId;
     int latencyMs = 0;
-    bool timingTracked = false, watchTail = false, candidateUI = false;
+    bool autoSpace = false, timingTracked = false, watchTail = false, candidateUI = false;
     int selection = 0;
     int command = -2;
     int predictionCount = 0;
@@ -255,6 +255,8 @@ public:
                 auto value = ParseString();
                 if (!value) return false;
                 out.signal = std::move(*value);
+            } else if (*key == "autoSpace" && MatchLiteral("true")) {
+                out.autoSpace = true;
             } else if (*key == "watchTail" && MatchLiteral("true")) {
                 out.watchTail = true;
             } else if (*key == "timingTracked" && MatchLiteral("true")) {
@@ -832,7 +834,7 @@ int PipeBridge::TakeCommand(HWND focus, HWND service, int64_t epoch, int64_t seq
     return -2;
 }
 
-LocalReply PipeBridge::LocalKey(HWND focus, HWND service, int64_t epoch, int64_t seq, int key, bool afterDigit, RECT caret, int prevChar) noexcept {
+LocalReply PipeBridge::LocalKey(HWND focus, HWND service, int64_t epoch, int64_t seq, int key, bool afterDigit, RECT caret, int prevChar, bool sentenceStart) noexcept {
     try {
         auto deadline = GetTickCount64() + 45;
         auto pipe = ConnectPipeWithTimeout(5);
@@ -841,6 +843,7 @@ LocalReply PipeBridge::LocalKey(HWND focus, HWND service, int64_t epoch, int64_t
             ",\"service\":" + std::to_string(reinterpret_cast<uintptr_t>(service)) +
             ",\"epoch\":" + std::to_string(epoch) + ",\"seq\":" + std::to_string(seq) +
             ",\"key\":" + std::to_string(key) + ",\"afterDigit\":" + (afterDigit ? "true" : "false") +
+            ",\"sentenceStart\":" + (sentenceStart ? "true" : "false") +
             ",\"prevChar\":" + std::to_string(prevChar) +
             ",\"caretRect\":{\"x\":" + std::to_string(caret.left) + ",\"y\":" + std::to_string(caret.top) +
             ",\"w\":" + std::to_string(caret.right - caret.left) + ",\"h\":" + std::to_string(caret.bottom - caret.top) + "}}\n";
@@ -851,7 +854,7 @@ LocalReply PipeBridge::LocalKey(HWND focus, HWND service, int64_t epoch, int64_t
         if (!ResponseJsonParser(line).ParseTransformResponse(reply) || !reply.ok) return {};
         LocalReply result{true, Utf8ToWide(reply.text), Utf8ToWide(reply.commit), reply.watchTail,
                           reply.candidateUI, {}, reply.selection, std::move(reply.signal),
-                          reply.predictionCount, reply.caretBack};
+                          reply.predictionCount, reply.caretBack, reply.autoSpace};
         for (const auto& item : reply.candidates) result.candidates.push_back(Utf8ToWide(item));
         return result;
     } catch (...) { return {}; }

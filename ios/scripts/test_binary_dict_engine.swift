@@ -44,6 +44,24 @@ struct BinaryDictEngineTests {
                    "typeflow_dict.bin size should stay within target budget, got \(m.dictByteSize) bytes")
         }
 
+        let engine = LocalPinyinEngine.shared
+        expect(engine.englishCompletions(for: "git").contains("GitHub"), "English prefix preserves canonical casing")
+        expect(engine.englishCompletions(for: "HeLLo").contains("Hello"), "English exact word at sentence start")
+        expect(engine.englishCompletions(for: "HELLO").contains("HELLO"), "English caps lock")
+        expect(engine.englishCompletions(for: "he2").isEmpty, "Reject non-letter prefix")
+        expect(LocalPinyinEngine.englishPrefix(before: "你好 He") == "He", "Replace only the trailing English word")
+        expect(LocalPinyinEngine.englishPrefix(before: "Hello ").isEmpty, "Space ends the current word")
+        for context in ["", "Hi!  ", "Hi. ", "你好。", "Hi\n", "What?” "] {
+            expect(LocalPinyinEngine.isSentenceStart(context), "Sentence start after \(context)")
+        }
+        expect(!LocalPinyinEngine.isSentenceStart(nil, hasText: true), "Hidden context must not repeatedly capitalize")
+        expect(LocalPinyinEngine.isSentenceStart(nil, hasText: false), "Empty field starts a sentence")
+        for context in ["Hi ", "3.14", "a, ", "www.", "3."] {
+            expect(!LocalPinyinEngine.isSentenceStart(context), "Continue sentence after \(context)")
+        }
+        let legacy = try? JSONDecoder().decode(TypeFlowConfig.self, from: Data("{}".utf8))
+        expect(legacy?.englishAutoSpace == true && legacy?.englishAutoCapitalize == true, "Upgrade English defaults")
+
         // Measure pure warm reload latency (excluding first-time OS dyld / Swift metadata setup)
         let tReload0 = nowMs()
         LocalPinyinEngine.shared.loadFromResourceDirectory(resDir)
@@ -51,7 +69,6 @@ struct BinaryDictEngineTests {
         print(String(format: "[Reload] %.2f ms", reloadMs))
         expect(reloadMs < 30.0, "BinaryDictStore reload must be < 30 ms, got \(reloadMs) ms")
 
-        let engine = LocalPinyinEngine.shared
         // Disable emoji suggestions during pure ranking assertions so index 0/1 checks are deterministic
         ConfigStore.shared.config.enableEmojiSuggestions = false
 

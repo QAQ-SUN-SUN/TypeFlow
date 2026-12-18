@@ -19,7 +19,13 @@ final class KeyboardViewController: UIInputViewController {
     private var heightConstraint: NSLayoutConstraint?
 
     // Dedicated background queues for zero-hitch local pinyin lookup and audio clicks
-    private let pinyinQueue = DispatchQueue(label: "com.typeflow.ios.pinyin", qos: .userInteractive)
+    // Shared across controller instances so a previous dismissal cannot race a new scope load.
+    private static let lookupQueue = DispatchQueue(label: "com.typeflow.ios.pinyin", qos: .userInitiated)
+    private var pinyinQueue: DispatchQueue { Self.lookupQueue }
+    private var storesReady = false
+    private var sessionGeneration: UInt64 = 0
+    private var startupTask: Task<Void, Never>?
+    private var hasAppeared = false
     private let audioQueue = DispatchQueue(label: "com.typeflow.ios.audio", qos: .userInteractive)
     private var queryGeneration: UInt64 = 0
     private var predictionGeneration: UInt64 = 0
@@ -72,6 +78,9 @@ final class KeyboardViewController: UIInputViewController {
     private var returnKeyProminent = false
     private var cachedIsPrivateField = false
     private var englishWordBuffer = ""
+    private var englishDocument: UUID?
+    private var autoSpace: (document: UUID, suffix: String)?
+    private var manualShift = false
     private var currentAdaptiveProbs: [Float] = []
     private var currentAdaptiveConfidence: Float = 0
     private var isClipboardPanelOpen = false
@@ -106,11 +115,6 @@ final class KeyboardViewController: UIInputViewController {
         super.viewDidLoad()
         view.backgroundColor = .clear
 
-        // Warm up lightweight offline pinyin engine in background
-        pinyinQueue.async {
-            LocalPinyinEngine.shared.ensureLoaded()
-        }
-
         rootView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(rootView)
         NSLayoutConstraint.activate([
@@ -126,19 +130,28 @@ final class KeyboardViewController: UIInputViewController {
         self.heightConstraint = hc
 
         wireRootViewCallbacks()
-        syncConfigFromStore()
-        refreshPrivateFieldCache()
-        updateReturnKeyMetadata()
-        render()
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         syncConfigFromStore(resetCandidates: true)
         refreshPrivateFieldCache()
-        // Observe any adaptive profile reset made in the containing app.
-        AdaptiveHitTargetEngine.shared.flushPersistence()
-        LocalLearningStore.shared.reloadIfChanged()
+        updateReturnKeyMetadata()
+        render()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        hasAppeared = true
+        disableWindowSystemGestureTouchDelay()
+        syncInlineDocumentCandidatesIfNeeded()
+        if composingRaw.isEmpty && inlineDocumentPinyin.isEmpty {
+            scheduleNextWordPredictions()
+        }
+        if storesReady { startSessionServices() }
+    }
+
+    private func startSessionServices() {
         let cfg = ConfigStore.shared.config
         let hasHost = !cfg.hostURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if cfg.enableHaptics {
@@ -149,32 +162,20 @@ final class KeyboardViewController: UIInputViewController {
         if cfg.enablePausePreview && hasFullAccess && !privateField && !previewEnabled {
             previewDocument = textDocumentProxy.documentIdentifier
             previewEnabled = true
+            render()
         }
-        if hasFullAccess && hasHost && (cfg.enableAutoLexiconSync || !ConfigStore.shared.isUsingAppGroup) {
-            Task { @MainActor in
+        guard hasFullAccess, hasHost else { return }
+        startupTask?.cancel()
+        startupTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled, self?.hasAppeared == true, cfg == ConfigStore.shared.config else { return }
+            if cfg.enableAutoLexiconSync || !ConfigStore.shared.isUsingAppGroup {
                 await LearningSyncManager.shared.syncNow(config: cfg, silent: true)
             }
+            guard !Task.isCancelled, self?.hasAppeared == true, cfg == ConfigStore.shared.config,
+                  cfg.enableClipboardSync else { return }
+            await ClipboardSyncManager.shared.syncNow(config: cfg, silent: true, client: "ios-keyboard")
+            if !Task.isCancelled, let self, self.isClipboardPanelOpen { self.render() }
         }
-        ClipboardSyncManager.shared.refreshScopeIfNeeded(config: cfg)
-        if hasFullAccess && cfg.enableClipboardSync && hasHost {
-            Task { @MainActor [weak self] in
-                await ClipboardSyncManager.shared.syncNow(config: cfg, silent: true, client: "ios-keyboard")
-                if let self, self.isClipboardPanelOpen {
-                    self.render()
-                }
-            }
-        }
-        render()
-        syncInlineDocumentCandidatesIfNeeded()
-        if composingRaw.isEmpty && inlineDocumentPinyin.isEmpty {
-            scheduleNextWordPredictions()
-        }
-    }
-
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        // Mitigate iOS UISystemGateGestureRecognizer eating rapid taps near left/right/bottom edges
-        disableWindowSystemGestureTouchDelay()
     }
 
     private func disableWindowSystemGestureTouchDelay() {
@@ -186,6 +187,13 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        hasAppeared = false
+        sessionGeneration &+= 1
+        predictionGeneration &+= 1
+        queryGeneration &+= 1
+        startupTask?.cancel()
+        startupTask = nil
+        autoSpace = nil
         finalizeActiveAIFeedbackIfNeeded()
         stopPreview()
         autoPauseTask?.cancel()
@@ -195,26 +203,36 @@ final class KeyboardViewController: UIInputViewController {
         isClipboardPanelOpen = false
         rootView.dismissCandidateControlBar()
         misselectionTracker.reset()
-        ConsecutivePhraseTracker.shared.resetChain()
+        if storesReady { ConsecutivePhraseTracker.shared.resetChain() }
         cancelActiveAI()
         if !composingRaw.isEmpty {
             commitRawComposing()
         }
         englishWordBuffer = ""
-        AdaptiveHitTargetEngine.shared.endSession()
+        manualShift = false
+        englishDocument = nil
+        pinyinQueue.async { AdaptiveHitTargetEngine.shared.endSession() }
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
+        guard hasAppeared else { return }
         refreshPrivateFieldCache()
         updateReturnKeyMetadata()
         let currentDocID = textDocumentProxy.documentIdentifier
         let docChanged = lastDocumentID != nil && lastDocumentID != currentDocID
         lastDocumentID = currentDocID
 
+        if docChanged || privateField {
+            autoSpace = nil
+            englishWordBuffer = ""
+            englishDocument = nil
+            manualShift = false
+            if !isChineseMode && !isCapsLocked { isShifted = false }
+        }
         if privateField {
             misselectionTracker.reset()
-            ConsecutivePhraseTracker.shared.resetChain()
+            if storesReady { ConsecutivePhraseTracker.shared.resetChain() }
             rootView.dismissCandidateControlBar()
             cancelActiveAI()
             stopPreview()
@@ -225,7 +243,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         if docChanged || ProcessInfo.processInfo.systemUptime > suppressNextTextDidChangeResetUntil {
             misselectionTracker.reset()
-            ConsecutivePhraseTracker.shared.resetChain()
+            if storesReady { ConsecutivePhraseTracker.shared.resetChain() }
         }
         if let previewDocument, previewDocument != currentDocID {
             stopPreview()
@@ -422,7 +440,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private var isAdaptiveHitTargetActive: Bool {
         let cfg = ConfigStore.shared.config
-        return cfg.enableAdaptiveHitTarget
+        return storesReady && cfg.enableAdaptiveHitTarget
             && layoutMode == .qwerty26
             && keyboardPage == .letters
             && !privateField
@@ -434,7 +452,7 @@ final class KeyboardViewController: UIInputViewController {
         if isChineseMode {
             return "zh:\(composingRaw)"
         } else {
-            return "en:\(englishWordBuffer)"
+            return "en:\(englishWordBuffer.lowercased())"
         }
     }
 
@@ -445,7 +463,7 @@ final class KeyboardViewController: UIInputViewController {
             return ([], 0, "")
         }
         let cfg = ConfigStore.shared.config
-        let activeComposing = isChineseMode ? composingRaw : englishWordBuffer
+        let activeComposing = isChineseMode ? composingRaw : englishWordBuffer.lowercased()
         let pred = LocalPinyinEngine.shared.predictNextLetterWeights(
             composing: activeComposing,
             isChineseMode: isChineseMode,
@@ -505,10 +523,26 @@ final class KeyboardViewController: UIInputViewController {
         let old = ConfigStore.shared.config
         ConfigStore.shared.reload()
         let cfg = ConfigStore.shared.config
-        LearningSyncManager.shared.refreshScopeIfNeeded(config: cfg)
-        TypingMetricsStore.shared.selectScope(cfg.learningScope)
-        ConsecutivePhraseTracker.shared.selectScope(cfg.learningScope)
         if resetCandidates || old.learningScope != cfg.learningScope || !old.sameLearningSettings(as: cfg) {
+            startupTask?.cancel()
+            englishDocument = nil
+            storesReady = false
+            sessionGeneration &+= 1
+            let generation = sessionGeneration
+            pinyinQueue.async { [weak self] in
+                LocalLearningStore.shared.configureLearning(cfg)
+                LocalLearningStore.shared.selectScope(cfg.learningScope)
+                TypingMetricsStore.shared.selectScope(cfg.learningScope)
+                ConsecutivePhraseTracker.shared.selectScope(cfg.learningScope)
+                AdaptiveHitTargetEngine.shared.flushPersistence()
+                LocalPinyinEngine.shared.ensureLoaded()
+                DispatchQueue.main.async {
+                    guard let self, self.sessionGeneration == generation else { return }
+                    self.storesReady = true
+                    self.syncAdaptivePredictionToCanvas()
+                    if self.hasAppeared { self.startSessionServices() }
+                }
+            }
             predictionGeneration &+= 1
             queryGeneration &+= 1
             nextWordPredictions = []
@@ -539,7 +573,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func render() {
         let cfg = ConfigStore.shared.config
-        rootView.hasContextForControl = !cachedPrevCJKContext.isEmpty || !trailingCJKContext(maxChars: 12).isEmpty
+        rootView.hasContextForControl = !cachedPrevCJKContext.isEmpty || (hasAppeared && !nextWordPredictions.isEmpty && isChineseMode)
         let adaptiveActive = isAdaptiveHitTargetActive
         let pred = computeAdaptivePrediction()
         rootView.applyState(
@@ -562,7 +596,7 @@ final class KeyboardViewController: UIInputViewController {
             selectedT9Syllable: selectedT9Syllable,
             nextWordPredictions: nextWordPredictions,
             clipboardPanelVisible: isClipboardPanelOpen,
-            clipboardItems: ClipboardSyncManager.shared.items,
+            clipboardItems: isClipboardPanelOpen ? ClipboardSyncManager.shared.items : [],
             clipboardStatus: clipboardStatusHint,
             adaptiveEnabled: adaptiveActive,
             adaptiveDebugOverlay: cfg.enableAdaptiveHitTargetDebugOverlay,
@@ -585,6 +619,7 @@ final class KeyboardViewController: UIInputViewController {
         } else {
             isShifted.toggle()
         }
+        manualShift = true
         lastShiftTapTime = now
         render()
     }
@@ -594,18 +629,18 @@ final class KeyboardViewController: UIInputViewController {
         hapticLight()
         if !composingRaw.isEmpty { commitRawComposing() }
         englishWordBuffer = ""
-        AdaptiveHitTargetEngine.shared.discardPendingBuffer()
+        englishDocument = nil
+        if storesReady { AdaptiveHitTargetEngine.shared.discardPendingBuffer() }
         clearInlineDocumentCandidates()
         isChineseMode.toggle()
         isShifted = false
         isCapsLocked = false
-        if !isChineseMode {
-            nextWordPredictions = []
-        }
+        autoSpace = nil
+        manualShift = false
+        predictionGeneration &+= 1
+        nextWordPredictions = []
         render()
-        if isChineseMode {
-            scheduleNextWordPredictions()
-        }
+        scheduleNextWordPredictions()
     }
 
     private func toggleLayoutMode() {
@@ -613,7 +648,8 @@ final class KeyboardViewController: UIInputViewController {
         hapticLight()
         if !composingRaw.isEmpty { clearComposing() }
         englishWordBuffer = ""
-        AdaptiveHitTargetEngine.shared.discardPendingBuffer()
+        englishDocument = nil
+        if storesReady { AdaptiveHitTargetEngine.shared.discardPendingBuffer() }
         clearInlineDocumentCandidates()
         layoutMode = layoutMode == .qwerty26 ? .t9 : .qwerty26
         ConfigStore.shared.config.keyboardLayout = layoutMode
@@ -626,7 +662,8 @@ final class KeyboardViewController: UIInputViewController {
         hapticLight()
         if !composingRaw.isEmpty { clearComposing() }
         englishWordBuffer = ""
-        AdaptiveHitTargetEngine.shared.discardPendingBuffer()
+        englishDocument = nil
+        if storesReady { AdaptiveHitTargetEngine.shared.discardPendingBuffer() }
         let all = PinyinScheme.allCases
         let current = ConfigStore.shared.config.pinyinScheme
         let nextIndex = ((all.firstIndex(of: current) ?? -1) + 1) % all.count
@@ -738,7 +775,7 @@ final class KeyboardViewController: UIInputViewController {
         isClipboardPanelOpen = false
         clipboardStatusHint = ""
         misselectionTracker.reset()
-        ConsecutivePhraseTracker.shared.resetChain()
+        if storesReady { ConsecutivePhraseTracker.shared.resetChain() }
         textDocumentProxy.insertText(item.text)
         render()
         didEditText()
@@ -817,7 +854,7 @@ final class KeyboardViewController: UIInputViewController {
             isShifted = false
             selectedT9Syllable = nil
             // Immediate 0.01ms zero-flicker incremental display preserving existing syllable spaces
-            let optimistic = LocalPinyinEngine.shared.quickIncrementalDisplay(
+            let optimistic = !storesReady ? composingRaw : LocalPinyinEngine.shared.quickIncrementalDisplay(
                 previousDisplay: lastSegmentedDisplay,
                 previousRaw: lastSegmentedRaw,
                 newRaw: composingRaw,
@@ -832,18 +869,10 @@ final class KeyboardViewController: UIInputViewController {
             if !composingRaw.isEmpty {
                 commitBestOrRawBeforePunctuation()
             }
-            if !isChineseMode && !privateField,
-               ch.count == 1,
-               let scalar = ch.lowercased().unicodeScalars.first,
-               (97...122).contains(scalar.value) {
-                englishWordBuffer.append(ch.lowercased())
-                if englishWordBuffer.count > 32 {
-                    englishWordBuffer.removeFirst(englishWordBuffer.count - 32)
-                }
-            } else {
-                englishWordBuffer = ""
-                AdaptiveHitTargetEngine.shared.discardPendingBuffer()
+            if isChineseMode || privateField {
+                if storesReady { AdaptiveHitTargetEngine.shared.discardPendingBuffer() }
             }
+            autoSpace = nil
             textDocumentProxy.insertText(ch)
             if isShifted && !isCapsLocked && keyboardPage == .letters {
                 isShifted = false
@@ -957,19 +986,7 @@ final class KeyboardViewController: UIInputViewController {
             let remaining = String(inline.dropFirst(consume))
             let prevContext = trailingCJKBefore(asciiTailLength: inline.count, maxChars: 12)
             let cfg = ConfigStore.shared.config
-            let committedText: String
-            if cfg.addCJKSpacing {
-                let prevChar: Character? = {
-                    guard let before = textDocumentProxy.documentContextBeforeInput, before.count > inline.count else {
-                        return nil
-                    }
-                    return before.dropLast(inline.count).last
-                }()
-                committedText = LocalPinyinEngine.applyCJKSpacing(chosen.text, precedingCharacter: prevChar)
-            } else {
-                committedText = chosen.text
-            }
-
+            let committedText = chosen.text
             suppressNextTextDidChangeResetUntil = ProcessInfo.processInfo.systemUptime + 0.15
             let before = String((textDocumentProxy.documentContextBeforeInput ?? inline).dropLast(inline.count))
             confirmedLetters = ConfirmedLetterBoundary(document: textDocumentProxy.documentIdentifier,
@@ -1030,20 +1047,14 @@ final class KeyboardViewController: UIInputViewController {
         let remaining = String(raw.dropFirst(consume))
         let cfg = ConfigStore.shared.config
 
-        if !privateField && layoutMode == .qwerty26 {
+        if storesReady && !privateField && layoutMode == .qwerty26 {
             AdaptiveHitTargetEngine.shared.recordConfirmedCommit(
                 consumedLetterCount: consume,
                 canvasWidth: rootView.canvasWidth
             )
         }
 
-        let committedText: String
-        if cfg.addCJKSpacing {
-            let prevChar = textDocumentProxy.documentContextBeforeInput?.last
-            committedText = LocalPinyinEngine.applyCJKSpacing(chosen.text, precedingCharacter: prevChar)
-        } else {
-            committedText = chosen.text
-        }
+        let committedText = chosen.text
         suppressNextTextDidChangeResetUntil = ProcessInfo.processInfo.systemUptime + 0.15
         insertComposedText(committedText)
         // Update cached context in memory without doing an XPC roundtrip!
@@ -1074,7 +1085,7 @@ final class KeyboardViewController: UIInputViewController {
             render()
             scheduleNextWordPredictions(context: cachedPrevCJKContext)
         } else {
-            let optimistic = LocalPinyinEngine.shared.quickIncrementalDisplay(
+            let optimistic = !storesReady ? composingRaw : LocalPinyinEngine.shared.quickIncrementalDisplay(
                 previousDisplay: lastSegmentedDisplay,
                 previousRaw: raw,
                 newRaw: remaining,
@@ -1102,7 +1113,7 @@ final class KeyboardViewController: UIInputViewController {
     private func commitRawComposing() {
         let raw = composingRaw
         guard !raw.isEmpty else { return }
-        if !privateField && layoutMode == .qwerty26 {
+        if storesReady && !privateField && layoutMode == .qwerty26 {
             AdaptiveHitTargetEngine.shared.recordConfirmedCommit(
                 consumedLetterCount: nil,
                 canvasWidth: rootView.canvasWidth
@@ -1120,6 +1131,11 @@ final class KeyboardViewController: UIInputViewController {
         guard !composingRaw.isEmpty else { return }
         if lastResolvedComposingRaw == composingRaw && lastResolvedT9Syllable == selectedT9Syllable,
            case .localComposing = barState {
+            return
+        }
+        // A fast space during cold start must never run a second dictionary load on the UI thread.
+        guard storesReady else {
+            barState = .idle
             return
         }
         let raw = composingRaw
@@ -1178,7 +1194,7 @@ final class KeyboardViewController: UIInputViewController {
         inlineDocumentPinyin = ""
         t9Syllables = []
         selectedT9Syllable = nil
-        if !preserveAdaptiveUndo {
+        if storesReady && !preserveAdaptiveUndo {
             AdaptiveHitTargetEngine.shared.discardPendingBuffer()
         }
         if case .localComposing = barState { barState = .idle }
@@ -1189,6 +1205,10 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func handleSpaceKey() {
+        if hasPendingAutoSpace {
+            autoSpace = nil
+            return
+        }
         finalizeActiveAIFeedbackIfNeeded()
         if !composingRaw.isEmpty || !inlineDocumentPinyin.isEmpty {
             if !composingRaw.isEmpty {
@@ -1207,9 +1227,9 @@ final class KeyboardViewController: UIInputViewController {
         if case .ready = barState { barState = .idle; render() }
         if !nextWordPredictions.isEmpty { nextWordPredictions = []; render() }
         misselectionTracker.reset()
-        ConsecutivePhraseTracker.shared.resetChain()
+        if storesReady { ConsecutivePhraseTracker.shared.resetChain() }
         if !englishWordBuffer.isEmpty {
-            if !privateField {
+            if storesReady && !privateField {
                 AdaptiveHitTargetEngine.shared.recordConfirmedCommit(
                     consumedLetterCount: nil,
                     canvasWidth: rootView.canvasWidth
@@ -1237,9 +1257,9 @@ final class KeyboardViewController: UIInputViewController {
         if case .ready = barState { barState = .idle; render() }
         if !nextWordPredictions.isEmpty { nextWordPredictions = []; render() }
         misselectionTracker.reset()
-        ConsecutivePhraseTracker.shared.resetChain()
+        if storesReady { ConsecutivePhraseTracker.shared.resetChain() }
         if !englishWordBuffer.isEmpty {
-            if !privateField {
+            if storesReady && !privateField {
                 AdaptiveHitTargetEngine.shared.recordConfirmedCommit(
                     consumedLetterCount: nil,
                     canvasWidth: rootView.canvasWidth
@@ -1263,7 +1283,7 @@ final class KeyboardViewController: UIInputViewController {
             let prevRaw = composingRaw
             composingRaw.removeLast()
             selectedT9Syllable = nil
-            if !privateField && layoutMode == .qwerty26 {
+            if storesReady && !privateField && layoutMode == .qwerty26 {
                 AdaptiveHitTargetEngine.shared.recordBackspace(
                     contextSignatureAfterDelete: currentAdaptiveContextSignature,
                     timestamp: now,
@@ -1273,7 +1293,7 @@ final class KeyboardViewController: UIInputViewController {
             if composingRaw.isEmpty {
                 clearComposing(preserveAdaptiveUndo: true)
             } else {
-                let optimistic = LocalPinyinEngine.shared.quickIncrementalDisplay(
+                let optimistic = !storesReady ? composingRaw : LocalPinyinEngine.shared.quickIncrementalDisplay(
                     previousDisplay: lastSegmentedDisplay,
                     previousRaw: prevRaw,
                     newRaw: composingRaw,
@@ -1289,19 +1309,17 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         if !englishWordBuffer.isEmpty {
-            englishWordBuffer.removeLast()
-            if !privateField && layoutMode == .qwerty26 {
+            if storesReady && !privateField && layoutMode == .qwerty26 {
                 AdaptiveHitTargetEngine.shared.recordBackspace(
-                    contextSignatureAfterDelete: currentAdaptiveContextSignature,
+                    contextSignatureAfterDelete: "en:\(englishWordBuffer.dropLast().lowercased())",
                     timestamp: now,
                     canvasWidth: rootView.canvasWidth
                 )
             }
-            syncAdaptivePredictionToCanvas()
         }
         if case .ready = barState { barState = .idle; render() }
         misselectionTracker.recordBackspace()
-        ConsecutivePhraseTracker.shared.resetChain()
+        if storesReady { ConsecutivePhraseTracker.shared.resetChain() }
         suppressNextTextDidChangeResetUntil = ProcessInfo.processInfo.systemUptime + 0.15
         textDocumentProxy.deleteBackward()
         didEditText()
@@ -1314,11 +1332,11 @@ final class KeyboardViewController: UIInputViewController {
             clearComposing()
             return
         }
-        AdaptiveHitTargetEngine.shared.discardPendingBuffer()
+        if storesReady { AdaptiveHitTargetEngine.shared.discardPendingBuffer() }
         syncAdaptivePredictionToCanvas()
         clearInlineDocumentCandidates()
         if case .ready = barState { barState = .idle; render() }
-        ConsecutivePhraseTracker.shared.resetChain()
+        if storesReady { ConsecutivePhraseTracker.shared.resetChain() }
         guard let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty else {
             misselectionTracker.recordBackspace()
             suppressNextTextDidChangeResetUntil = ProcessInfo.processInfo.systemUptime + 0.15
@@ -1349,8 +1367,10 @@ final class KeyboardViewController: UIInputViewController {
     private func moveCursor(by offset: Int) {
         guard offset != 0, composingRaw.isEmpty else { return }
         misselectionTracker.reset()
-        ConsecutivePhraseTracker.shared.resetChain()
+        if storesReady { ConsecutivePhraseTracker.shared.resetChain() }
+        autoSpace = nil
         textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
+        if !isChineseMode { refreshEnglishInput() }
     }
 
     private static let autoReturnPunctuations: Set<String> = [
@@ -1380,10 +1400,14 @@ final class KeyboardViewController: UIInputViewController {
 
     private func insertDirectText(_ text: String) {
         finalizeActiveAIFeedbackIfNeeded()
+        if text.count == 1, let ch = text.first, ",.!?;:，。！？；：".contains(ch), hasPendingAutoSpace {
+            textDocumentProxy.deleteBackward()
+        }
+        autoSpace = nil
         let wasComposing = !composingRaw.isEmpty
         if wasComposing { commitBestOrRawBeforePunctuation() }
         if !englishWordBuffer.isEmpty {
-            if !privateField {
+            if storesReady && !privateField {
                 AdaptiveHitTargetEngine.shared.recordConfirmedCommit(
                     consumedLetterCount: nil,
                     canvasWidth: rootView.canvasWidth
@@ -1394,7 +1418,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         clearInlineDocumentCandidates()
         misselectionTracker.reset()
-        ConsecutivePhraseTracker.shared.resetChain()
+        if storesReady { ConsecutivePhraseTracker.shared.resetChain() }
         if case .ready = barState { barState = .idle; render() }
         let shouldClearPreds = !nextWordPredictions.isEmpty
         if shouldClearPreds { nextWordPredictions = [] }
@@ -1520,7 +1544,81 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: - Contextual Next-Word Prediction (Native iOS-style 联想候选)
 
+    private var hasPendingAutoSpace: Bool {
+        guard let autoSpace, !isChineseMode, !privateField,
+              autoSpace.document == textDocumentProxy.documentIdentifier,
+              textDocumentProxy.selectedText == nil else { return false }
+        return textDocumentProxy.documentContextBeforeInput?.hasSuffix(autoSpace.suffix) == true
+    }
+
+    private func refreshEnglishInput() {
+        guard !isChineseMode, !privateField else { return }
+        let document = textDocumentProxy.documentIdentifier
+        let context = textDocumentProxy.documentContextBeforeInput
+        let before = context ?? ""
+        if let marker = autoSpace, marker.document != document || !before.hasSuffix(marker.suffix) {
+            autoSpace = nil
+        }
+        let prefix = textDocumentProxy.selectedText == nil ? LocalPinyinEngine.englishPrefix(before: before) : ""
+        let previousShift = isShifted
+        if !manualShift && !isCapsLocked {
+            isShifted = ConfigStore.shared.config.englishAutoCapitalize
+                && textDocumentProxy.autocapitalizationType != UITextAutocapitalizationType.none
+                && ![.emailAddress, .URL, .asciiCapableNumberPad].contains(textDocumentProxy.keyboardType ?? .default)
+                && LocalPinyinEngine.isSentenceStart(context, hasText: before.isEmpty && textDocumentProxy.hasText)
+        }
+        if englishWordBuffer == prefix && englishDocument == document {
+            if previousShift != isShifted { render() }
+            return
+        }
+        englishDocument = document
+        englishWordBuffer = prefix
+        predictionGeneration &+= 1
+        let generation = predictionGeneration
+        let hadPredictions = !nextWordPredictions.isEmpty
+        nextWordPredictions = []
+        if hadPredictions || previousShift != isShifted { render() }
+        else { syncAdaptivePredictionToCanvas() }
+        guard prefix.count >= 2 else { return }
+        pinyinQueue.async { [weak self] in
+            let words = LocalPinyinEngine.shared.englishCompletions(for: prefix)
+            DispatchQueue.main.async {
+                guard let self, !self.privateField, !self.isChineseMode,
+                      self.predictionGeneration == generation,
+                      self.englishDocument == document, self.englishWordBuffer == prefix else { return }
+                self.nextWordPredictions = words
+                self.render()
+            }
+        }
+    }
+
+    private func commitEnglishCompletion(_ word: String) {
+        let document = textDocumentProxy.documentIdentifier
+        guard !privateField, englishDocument == document, nextWordPredictions.contains(word),
+              textDocumentProxy.selectedText == nil, !englishWordBuffer.isEmpty,
+              let before = textDocumentProxy.documentContextBeforeInput,
+              LocalPinyinEngine.englishPrefix(before: before) == englishWordBuffer else {
+            refreshEnglishInput()
+            return
+        }
+        let space = ConfigStore.shared.config.englishAutoSpace
+            && (textDocumentProxy.documentContextAfterInput ?? "").isEmpty
+        let insertion = word + (space ? " " : "")
+        autoSpace = space ? (document, insertion) : nil
+        AdaptiveHitTargetEngine.shared.recordConfirmedCommit(consumedLetterCount: nil, canvasWidth: rootView.canvasWidth)
+        if insertion.hasPrefix(englishWordBuffer) {
+            textDocumentProxy.insertText(String(insertion.dropFirst(englishWordBuffer.count)))
+        } else {
+            replaceInDocument(deleteCount: englishWordBuffer.count, newText: insertion)
+        }
+        didEditText()
+    }
+
     private func scheduleNextWordPredictions(context: String? = nil) {
+        if !isChineseMode {
+            refreshEnglishInput()
+            return
+        }
         let cfg = ConfigStore.shared.config
         guard isChineseMode && cfg.enableLocalPinyin && !privateField && composingRaw.isEmpty && inlineDocumentPinyin.isEmpty else {
             predictionGeneration &+= 1
@@ -1565,6 +1663,10 @@ final class KeyboardViewController: UIInputViewController {
         playKeySound(.letter)
         hapticLight()
 
+        if !isChineseMode {
+            commitEnglishCompletion(word)
+            return
+        }
         let prevCtx = currentPrevCJKContext(maxChars: 12)
         suppressNextTextDidChangeResetUntil = ProcessInfo.processInfo.systemUptime + 0.15
         textDocumentProxy.insertText(word)
@@ -1811,6 +1913,10 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func didEditText() {
+        if !isChineseMode {
+            manualShift = false
+            refreshEnglishInput()
+        }
         if activeTask != nil { cancelActiveAI() }
         scheduleBackgroundAIHelpers()
     }

@@ -163,6 +163,8 @@ public partial class PreferencesWindow : Window
 
             SuppressPeriodCheck.IsChecked = cfg.SuppressTrailingPeriod;
             AddCjkSpacingCheck.IsChecked = cfg.AddCjkSpacing;
+            EnglishAutoSpaceCheck.IsChecked = cfg.EnglishAutoSpace;
+            EnglishAutoCapitalizeCheck.IsChecked = cfg.EnglishAutoCapitalize;
             AutoPairPunctuationCheck.IsChecked = cfg.EnableAutoPairPunctuation;
             MultiCandidatesCheck.IsChecked = cfg.EnableMultiCandidates;
             AutoHideSlider.Value = cfg.CandidateAutoHideSeconds;
@@ -318,6 +320,8 @@ public partial class PreferencesWindow : Window
             cfg.EnableAutoBoundaryTrigger = AutoBoundaryTriggerCheck.IsChecked == true;
             cfg.SuppressTrailingPeriod = SuppressPeriodCheck.IsChecked == true;
             cfg.AddCjkSpacing = AddCjkSpacingCheck.IsChecked == true;
+            cfg.EnglishAutoSpace = EnglishAutoSpaceCheck.IsChecked == true;
+            cfg.EnglishAutoCapitalize = EnglishAutoCapitalizeCheck.IsChecked == true;
             cfg.EnableAutoPairPunctuation = AutoPairPunctuationCheck.IsChecked == true;
             cfg.EnableMultiCandidates = MultiCandidatesCheck.IsChecked == true;
         });

@@ -8,9 +8,11 @@ namespace typeflow::tsf {
 // may not pump the message window. Ask the tray about the focus, never the key.
 class LocalMode {
 public:
-    void Notify(HWND focus, bool enabled) noexcept {
+    void Notify(HWND focus, bool enabled, ULONGLONG now = GetTickCount64()) noexcept {
         window = focus;
-        received = true;
+        // A later readiness notification can be lost. Probe again after a
+        // short grace period, still asking only for mode, never sending a key.
+        retryAfter = enabled ? 0 : now + 500;
         active = enabled;
     }
 
@@ -21,7 +23,7 @@ public:
             *this = {};
             window = focus;
         }
-        if (received || active) return active;
+        if (active) return true;
         if (vk < 'A' || vk > 'Z' || now < retryAfter) return false;
         retryAfter = now + 500;
         active = query(focus, service);
@@ -30,7 +32,7 @@ public:
 
 private:
     HWND window = nullptr;
-    bool received = false, active = false;
+    bool active = false;
     ULONGLONG retryAfter = 0;
 };
 

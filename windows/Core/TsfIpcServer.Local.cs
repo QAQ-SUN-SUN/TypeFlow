@@ -67,7 +67,7 @@ public sealed partial class TsfIpcServer
     private string[] choices = [], predictions = [];
     private int[] indices = [];
     private int highlight, page;
-    private char compositionPrevChar;
+    private bool englishMode;
     private bool localMode;
     private ComposingView? deferredView;
     private (bool Enabled, RimeSchemaOptions Schema)? deploymentSettings;
@@ -129,8 +129,8 @@ public sealed partial class TsfIpcServer
     private bool UseLocalMode(TypeFlowConfig c, string process, nint hwnd) =>
         c.IsEnabled && c.EnableLocalRime && _rime.Ready &&
         (hwnd != 0 && hwnd == minecraftWindow ? minecraftChinese :
-            !MinecraftWindow.Matches(hwnd, process) && !c.AppAsciiModes.GetValueOrDefault(process,
-                c.EnableAutoAsciiForDevApps && WindowsAppCategory.IsDevelopmentApp(process, c.DevProcesses)));
+            !MinecraftWindow.Matches(hwnd, process) && (c.AppAsciiModes.ContainsKey(process) ||
+                !c.EnableAutoAsciiForDevApps || !WindowsAppCategory.IsDevelopmentApp(process, c.DevProcesses)));
 
     private string QueryLocalMode(JsonElement root, NamedPipeServerStream pipe)
     {
@@ -159,11 +159,15 @@ public sealed partial class TsfIpcServer
             learningCategory = c.EnableLearning && LearningPolicy.AllowsApp(c, process)
                 ? WindowsAppCategory.Classify(process) : "";
             localMode = UseLocalMode(c, process, _activeFocusHwnd);
-            if (!localMode)
+            bool english = localMode && _activeFocusHwnd != minecraftWindow && c.AppAsciiModes.GetValueOrDefault(process);
+            if (english != englishMode && localMode && clock.Target.Window != 0)
+                Win32Api.PostMessage(_activeTsfMsgHwnd, Win32Api.WM_APP + 0x105, 0, _activeFocusHwnd);
+            if (!localMode || english != englishMode)
             {
                 commandSignal?.Set();
                 ResetLocal();
             }
+            englishMode = english;
             modePostFailed = !Win32Api.PostMessage(_activeTsfMsgHwnd, Win32Api.WM_APP + 0x105, localMode ? 1 : 0, _activeFocusHwnd);
             // 0x105 also disables local Rime on older DLLs. The extra message
             // stops TSF from retaining movement keys for later AI conversions.
@@ -193,7 +197,7 @@ public sealed partial class TsfIpcServer
         DiscardCommand(endSession: true);
         deferredView = null;
         calculator = preedit = "";
-        compositionPrevChar = '\0';
+        _rime.English.Clear();
         choices = []; indices = []; highlight = page = 0;
         Volatile.Write(ref _isComposingActive, 0);
         _rime.SetComposing(false);
@@ -247,7 +251,7 @@ public sealed partial class TsfIpcServer
             }
         },
         IsPrediction: false,
-        Control: (index, action) => HandleCandidateControl(seq, target, hwnd, service, caret, index, action, isPrediction: false),
+        Control: englishMode ? null : (index, action) => HandleCandidateControl(seq, target, hwnd, service, caret, index, action, isPrediction: false),
         IsPinned: index =>
         {
             lock (_stateLock)
@@ -465,15 +469,12 @@ public sealed partial class TsfIpcServer
                 {
                     ResetSessionTrackers();
                 }
-                int rawPrev = GetInt32Property(root, "prevChar", 0);
-                compositionPrevChar = rawPrev is > 0 and <= 0xFFFF ? (char)rawPrev : '\0';
             }
-            ObserveLearning(key, hwnd);
+            if (!englishMode) ObserveLearning(key, hwnd);
             var caret = ParseCaretRect(root);
             string Finish(string rawText, bool learn = false, string? edge = null, string original = "", int caretBack = 0)
             {
                 TouchTypingActivity();
-                char prevChar = compositionPrevChar;
                 if (learn && rawText.Length > 0)
                     PrepareLearning(seq, hwnd, rawText, edge, original);
                 else if (key != 0xff08)
@@ -483,11 +484,9 @@ public sealed partial class TsfIpcServer
                         ResetSessionTrackers();
                 }
                 var cfg = ConfigStore.Shared.Config;
-                string emitText = cfg.AddCjkSpacing && caretBack == 0 && rawText.Length > 0
-                    ? OfflineTools.ApplyCjkSpacing(rawText, prevChar)
-                    : rawText;
-                bool addedLeadingSpace = emitText.Length > rawText.Length && emitText.StartsWith(' ');
-                bool watchTail = !addedLeadingSpace && caretBack == 0 && learning is { Word.Edge: null } &&
+                bool autoSpace = englishMode && cfg.EnglishAutoSpace && rawText.EndsWith(' ') &&
+                    (key != ' ' || highlight != 0);
+                bool watchTail = caretBack == 0 && learning is { Word.Edge: null } &&
                     rawText.Length > 1 && LearningPolicy.ShortWord(rawText);
 
                 string[] nextPreds = [];
@@ -526,7 +525,8 @@ public sealed partial class TsfIpcServer
                 return JsonSerializer.Serialize(new
                 {
                     ok = true,
-                    commit = emitText,
+                    commit = rawText,
+                    autoSpace,
                     watchTail,
                     caretBack,
                     predictionCount = predictions.Length
@@ -554,6 +554,51 @@ public sealed partial class TsfIpcServer
             }
 
             if (key == 0xff1b) return Finish("");
+            if (englishMode)
+            {
+                var english = _rime.English;
+                if (key is >= 'a' and <= 'z' or >= 'A' and <= 'Z')
+                {
+                    english.Type((char)key, ConfigStore.Shared.Config.EnglishAutoCapitalize &&
+                        GetBoolProperty(root, "sentenceStart", false));
+                }
+                else if (preedit.Length == 0) return "{}";
+                else if (key == 0xff08)
+                {
+                    english.Backspace();
+                    if (english.Raw.Length == 0) return Finish("");
+                }
+                else if (key == 0xff0d) return Finish(english.Raw);
+                else if (key is 0xff51 or 0xff52 or 0xff53 or 0xff54)
+                {
+                    highlight = Math.Clamp(highlight + (key is 0xff51 or 0xff52 ? -1 : 1), 0, choices.Length - 1);
+                    return Show();
+                }
+                else if (key is >= 0x10010 and < 0x10019)
+                {
+                    if (key - 0x10010 >= choices.Length) return "{}";
+                    highlight = key - 0x10010;
+                    return Show();
+                }
+                else
+                {
+                    // Keep number keys literal for identifiers such as abc123.
+                    int selected = key is >= 0x10000 and < 0x10009 ? key - 0x10000 : key == ' ' ? highlight : -1;
+                    if (selected >= 0 && selected < choices.Length)
+                    {
+                        bool space = key == ' ' || ConfigStore.Shared.Config.EnglishAutoSpace;
+                        return Finish(choices[selected] + (space ? " " : ""));
+                    }
+                    if (key is >= '0' and <= '9' or '@' or '_') return Finish(english.Raw + (char)key);
+                    if (key is >= 32 and <= 126) return Finish(preedit + (char)key);
+                    return "{}";
+                }
+                if (english.Raw.Length >= 128) return Finish(english.Text);
+                preedit = english.Text;
+                choices = english.Candidates();
+                highlight = page = 0;
+                return Show();
+            }
             if (key is >= 0x10030 and < 0x10039)
             {
                 int predIdx = key - 0x10030;
@@ -669,6 +714,13 @@ public sealed partial class TsfIpcServer
             var state = _rime.Key(key, ConfigStore.Shared.Config.ProgrammerPunctuation);
             if (state == null) { if (preedit.Length != 0) return Show(); return "{}"; }
             Diagnostics.Observe(CompatibilitySignal.EngineResponse, hwnd, _activePid, service);
+            // Never acknowledge a first letter unless the engine produced visible text.
+            if (preedit.Length == 0 && state.Preedit.Length == 0 && state.Commit.Length == 0 &&
+                key is >= 'a' and <= 'z' or >= 'A' and <= 'Z')
+            {
+                ResetLocal();
+                return "{}";
+            }
             if (state.Preedit.Length == 0) return Finish(state.Commit, key != 0xff0d && choices.Length > 0 && state.Commit == choices[highlight]);
             preedit = state.Preedit;
             page = state.Page;
