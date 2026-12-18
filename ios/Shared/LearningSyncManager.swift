@@ -658,7 +658,7 @@ public final class LearningSyncManager: ObservableObject {
         let sceneUnigrams = json["scene_unigrams"] as? [String: [String: [[Any]]]]
         let mixedTerms = json["mixed_terms"] as? [String: [[Any]]]
 
-        guard scope == config.learningScope else { return false }
+        guard !Task.isCancelled, scope == config.learningScope, isCurrent(config) else { return false }
         store.applySyncedBundle(
             version: remoteVer,
             unigramBoost: unigrams,
@@ -689,7 +689,7 @@ public final class LearningSyncManager: ObservableObject {
             let body = String(data: data, encoding: .utf8) ?? ""
             throw HostClientError.httpError(code: http.statusCode, message: body)
         }
-        guard scope == config.learningScope else { return }
+        guard !Task.isCancelled, scope == config.learningScope, isCurrent(config) else { return }
         let decoded = try JSONDecoder().decode(LexiconEntriesResponse.self, from: data)
         let filtered = decoded.entries.filter { !store.isBlocked(code: $0.pinyin, text: $0.term) }
         self.entries = filtered

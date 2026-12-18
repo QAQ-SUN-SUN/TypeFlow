@@ -1,5 +1,6 @@
 #include "CandidateUI.h"
 #include "LocalMode.h"
+#include "SentenceStart.h"
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -64,15 +65,24 @@ static void TestLocalMode() {
     CHECK(calls == 3);
     // A new focus must not inherit the previous window's retry delay.
     CHECK(mode.Enabled(first, service, 'A', 506, probe));
-    mode.Notify(first, false);
+    mode.Notify(first, false, 1900);
     CHECK(!mode.Enabled(first, service, 'A', 2000, probe));
+    CHECK(mode.Enabled(first, service, 'A', 2400, probe));
     mode.Notify(first, true);
-    CHECK(mode.Enabled(first, service, 'A', 2001, probe));
-    CHECK(calls == 4);
+    CHECK(mode.Enabled(first, service, 'A', 2401, probe));
+    CHECK(calls == 5);
 }
 
 int main() {
     TestLocalMode();
+    CHECK(SentenceStart(L"", true));
+    CHECK(SentenceStart(L"Done!  ", false));
+    CHECK(SentenceStart(L"你好。", false));
+    CHECK(SentenceStart(L"first\n ", false));
+    CHECK(!SentenceStart(L"Hello ", true));
+    CHECK(!SentenceStart(L"www.", true));
+    CHECK(SentenceStart(L"Done. ", false));
+    CHECK(!SentenceStart(L"   ", false));
     CHECK(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)));
     {
         ComPtr<ITfThreadMgrEx> thread;

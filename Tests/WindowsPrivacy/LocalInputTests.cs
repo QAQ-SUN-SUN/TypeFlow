@@ -390,9 +390,13 @@ internal static class LocalInputTests
         {
             modes[""] = true; // The synthetic HWND has no process name.
             focused = editor;
-            if ((await Probe()).TryGetProperty("ok", out _)) throw new Exception("Mode probe ignored ASCII mode");
-            if ((await Key('n', 25, 26)).TryGetProperty("ok", out _) || server.ActiveFocusHwnd != editor)
-                throw new Exception("Recovery bypassed English passthrough");
+            if ((await Probe()).TryGetProperty("ok", out _) != engine.Ready)
+                throw new Exception("Explicit English mode ignored engine readiness");
+            var english = await Key('n', 25, 26);
+            if (server.ActiveFocusHwnd != editor || (engine.Ready
+                ? english.GetProperty("text").GetString() != "n"
+                : english.TryGetProperty("ok", out _)))
+                throw new Exception("Recovery lost English input or blocked offline passthrough");
         }
         finally
         {
@@ -517,6 +521,43 @@ internal static class LocalInputTests
             await CheckLiteral("niA\bhao", ' ', "你好");
 
             var config = ConfigStore.Shared.Config;
+            var hadEnglish = config.AppAsciiModes.TryGetValue("", out var oldEnglish);
+            bool autoCap = config.EnglishAutoCapitalize, autoSpace = config.EnglishAutoSpace;
+            try
+            {
+                config.AppAsciiModes[""] = true;
+                config.EnglishAutoSpace = config.EnglishAutoCapitalize = true;
+                literals.UpdateLocalMode();
+                literalEpoch = sequence++;
+                var initial = await SendToPipe(literals.PipeName, new { type = "local", hwnd = editor,
+                    service, epoch = literalEpoch, seq = sequence++, key = (int)'h', sentenceStart = true });
+                if (initial.GetProperty("text").GetString() != "H") throw new Exception("English first key lost");
+                await TypeKey('e');
+                if (view == null || !view.Items.Contains("Hello") || view.Items[1] != "he")
+                    throw new Exception("Missing English completion or raw alternative");
+                int pick = Array.IndexOf(view.Items, "Hello");
+                var chosen = await TypeKey(0x10000 + pick);
+                if (chosen.GetProperty("commit").GetString() != "Hello " || !chosen.GetProperty("autoSpace").GetBoolean())
+                    throw new Exception("English click spacing");
+                await TypeKey('a');
+                await TypeKey('b');
+                await TypeKey('c');
+                if ((await TypeKey('1')).GetProperty("commit").GetString() != "abc1")
+                    throw new Exception("English number was consumed as a candidate");
+                config.EnglishAutoSpace = config.EnglishAutoCapitalize = false;
+                await SendToPipe(literals.PipeName, new { type = "local", hwnd = editor,
+                    service, epoch = literalEpoch, seq = sequence++, key = (int)'a', sentenceStart = true });
+                if ((await TypeKey(0x10000)).GetProperty("commit").GetString() != "a")
+                    throw new Exception("Disabled English formatting changed text");
+            }
+            finally
+            {
+                config.EnglishAutoCapitalize = autoCap;
+                config.EnglishAutoSpace = autoSpace;
+                if (hadEnglish) config.AppAsciiModes[""] = oldEnglish;
+                else config.AppAsciiModes.Remove("");
+                literals.UpdateLocalMode();
+            }
             bool original = config.EnableNextWordPrediction;
             bool hidden = false;
             literals.HideHud += () => hidden = true;

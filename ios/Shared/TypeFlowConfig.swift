@@ -139,6 +139,8 @@ public struct TypeFlowConfig: Codable, Equatable {
     public var preserveColloquial: Bool
     public var suppressTrailingPeriod: Bool
     public var addCJKSpacing: Bool
+    public var englishAutoCapitalize: Bool
+    public var englishAutoSpace: Bool
     public var enableAutoPairPunctuation: Bool
     public var enableMultiCandidates: Bool
     public var enableProgrammerPunctuation: Bool
@@ -281,6 +283,8 @@ public struct TypeFlowConfig: Codable, Equatable {
         preserveColloquial: Bool = true,
         suppressTrailingPeriod: Bool = true,
         addCJKSpacing: Bool = true,
+        englishAutoCapitalize: Bool = true,
+        englishAutoSpace: Bool = true,
         enableAutoPairPunctuation: Bool = true,
         enableMultiCandidates: Bool = true,
         enableProgrammerPunctuation: Bool = false,
@@ -317,6 +321,8 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.preserveColloquial = preserveColloquial
         self.suppressTrailingPeriod = suppressTrailingPeriod
         self.addCJKSpacing = addCJKSpacing
+        self.englishAutoCapitalize = englishAutoCapitalize
+        self.englishAutoSpace = englishAutoSpace
         self.enableAutoPairPunctuation = enableAutoPairPunctuation
         self.enableMultiCandidates = enableMultiCandidates
         self.enableProgrammerPunctuation = enableProgrammerPunctuation
@@ -349,7 +355,7 @@ public struct TypeFlowConfig: Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case hostURL, accessToken, selectedProfileID, cachedProfiles
-        case preserveColloquial, suppressTrailingPeriod, addCJKSpacing, enableAutoPairPunctuation, enableMultiCandidates
+        case preserveColloquial, suppressTrailingPeriod, addCJKSpacing, englishAutoCapitalize, englishAutoSpace, enableAutoPairPunctuation, enableMultiCandidates
         case enableProgrammerPunctuation, enableHaptics, enableKeyClicks, enableEmojiSuggestions, enableAdaptiveHitTarget, enableAdaptiveHitTargetDebugOverlay, enableLocalPinyin, keyboardLayout, pinyinScheme, enableFuzzyPinyin
         case fuzzyZhChSh, fuzzyNasal, fuzzyLN, fuzzyFH, fuzzyRL, fuzzyIangUang
         case enablePausePreview, enableAutoPauseTrigger, autoPauseDelayMs
@@ -367,6 +373,8 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.preserveColloquial = try c.decodeIfPresent(Bool.self, forKey: .preserveColloquial) ?? def.preserveColloquial
         self.suppressTrailingPeriod = try c.decodeIfPresent(Bool.self, forKey: .suppressTrailingPeriod) ?? def.suppressTrailingPeriod
         self.addCJKSpacing = try c.decodeIfPresent(Bool.self, forKey: .addCJKSpacing) ?? def.addCJKSpacing
+        self.englishAutoCapitalize = try c.decodeIfPresent(Bool.self, forKey: .englishAutoCapitalize) ?? def.englishAutoCapitalize
+        self.englishAutoSpace = try c.decodeIfPresent(Bool.self, forKey: .englishAutoSpace) ?? def.englishAutoSpace
         self.enableAutoPairPunctuation = try c.decodeIfPresent(Bool.self, forKey: .enableAutoPairPunctuation) ?? def.enableAutoPairPunctuation
         self.enableMultiCandidates = try c.decodeIfPresent(Bool.self, forKey: .enableMultiCandidates) ?? def.enableMultiCandidates
         self.enableProgrammerPunctuation = try c.decodeIfPresent(Bool.self, forKey: .enableProgrammerPunctuation) ?? def.enableProgrammerPunctuation
@@ -482,7 +490,7 @@ public final class ConfigStore: ObservableObject {
 
     public func reload() {
         if let data = defaults.data(forKey: defaultsKey),
-           let decoded = try? JSONDecoder().decode(TypeFlowConfig.self, from: data) {
+           let decoded = try? JSONDecoder().decode(TypeFlowConfig.self, from: data), decoded != config {
             self.config = decoded
         }
     }

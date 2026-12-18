@@ -158,6 +158,8 @@ public sealed class TypeFlowConfig
     public bool PreserveColloquial { get; set; } = true;
     public bool SuppressTrailingPeriod { get; set; } = true;
     public bool AddCjkSpacing { get; set; } = true;
+    public bool EnglishAutoCapitalize { get; set; } = true;
+    public bool EnglishAutoSpace { get; set; } = true;
     public bool EnableMultiCandidates { get; set; } = true;
     public double CandidateAutoHideSeconds { get; set; } = 4.5;
     public bool IsEnabled { get; set; } = true;
@@ -204,6 +206,8 @@ public sealed class TypeFlowConfig
         PreserveColloquial = true,
         SuppressTrailingPeriod = true,
         AddCjkSpacing = true,
+        EnglishAutoCapitalize = true,
+        EnglishAutoSpace = true,
         EnableMultiCandidates = true,
         CandidateAutoHideSeconds = 4.5,
         IsEnabled = true,
@@ -262,6 +266,8 @@ public sealed class TypeFlowConfig
         PreserveColloquial = PreserveColloquial,
         SuppressTrailingPeriod = SuppressTrailingPeriod,
         AddCjkSpacing = AddCjkSpacing,
+        EnglishAutoCapitalize = EnglishAutoCapitalize,
+        EnglishAutoSpace = EnglishAutoSpace,
         EnableMultiCandidates = EnableMultiCandidates,
         CandidateAutoHideSeconds = CandidateAutoHideSeconds,
         IsEnabled = IsEnabled,

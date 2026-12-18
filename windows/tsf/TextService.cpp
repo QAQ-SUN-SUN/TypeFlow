@@ -3,6 +3,7 @@
 #include "ClassFactory.h"
 #include "EditSession.h"
 #include "PipeBridge.h"
+#include "SentenceStart.h"
 
 #include <imm.h>
 #include <iterator>
@@ -310,8 +311,8 @@ STDMETHODIMP TextService::OnTestKeyDown(
         return S_OK;
     }
 
-    *pfEaten = pic && LocalKeyCode(wParam, lParam) != 0;
-    if (!*pfEaten) ObservePassthrough(wParam, lParam, true);
+    *pfEaten = !localBusy && pic && LocalKeyCode(wParam, lParam) != 0;
+    if (!*pfEaten && !localBusy) ObservePassthrough(wParam, lParam, true);
     return S_OK;
 }
 
@@ -367,6 +368,7 @@ STDMETHODIMP TextService::OnKeyDown(
         return S_OK;
     }
 
+    if (localBusy) return S_OK;
     if (int key = LocalKeyCode(wParam, lParam); pic && key && HandleLocalKey(pic, key)) {
         *pfEaten = TRUE;
         return S_OK;
@@ -971,7 +973,7 @@ int TextService::LocalKeyCode(WPARAM vk, LPARAM flags) {
     int ch = chars[0];
     if (ch < 32 || ch > 126) return 0;
     // Shift+letter can start a mixed-case composition. Keep Caps Lock passthrough.
-    if (!composition && (ch == ' ' || (ch >= '0' && ch <= '9') ||
+    if (!composition && ((ch == ' ' && !englishSpace) || (ch >= '0' && ch <= '9') ||
         (ch >= 'A' && ch <= 'Z' && !(state[VK_SHIFT] & 0x80)))) return 0;
     return ch;
 }
@@ -986,7 +988,7 @@ bool TextService::HasLocalFocus(ITfContext* context) const {
 }
 
 TextService::LocalWrite TextService::WriteLocal(ITfContext* context, const std::wstring& commit,
-                                                const std::wstring& preedit, bool watchTail, int caretBack) {
+                                                const std::wstring& preedit, bool watchTail, int caretBack, bool autoSpace) {
     ComPtr<ITfContext> owner = context;
     const auto epoch = localEpoch, seq = localSeq;
     const bool finish = preedit.empty();
@@ -1036,6 +1038,8 @@ TextService::LocalWrite TextService::WriteLocal(ITfContext* context, const std::
         ComPtr<ITfRange> tail;
         if (watchTail && finish && text.size() > 1 && text.size() <= 8) range->Clone(&tail);
         if (range->Collapse(ec, TF_ANCHOR_END) != S_OK || !valid()) return E_FAIL;
+        if (autoSpace && finish && !text.empty() && text.back() == L' ')
+            range->Clone(&englishSpace);
         if (finish && caretBack > 0 && !commit.empty()) {
             LONG moved = 0;
             if (range->ShiftStart(ec, -caretBack, &moved, nullptr) == S_OK && moved == -caretBack)
@@ -1132,6 +1136,7 @@ void TextService::TakeCommand() {
 
 void TextService::ReleaseLocal() {
     WatchCommands({});
+    englishSpace.Reset();
     predictionCount = 0;
     // Invalidate before calling a host that can synchronously change focus.
     const auto epoch = std::exchange(localEpoch, 0);
@@ -1187,7 +1192,7 @@ bool TextService::AllowsLocalInput(ITfContext* context) {
 }
 
 bool TextService::HandleLocalKey(ITfContext* context, int key) {
-    if (localBusy) return true;
+    if (localBusy) return false;
     localBusy = true;
     const bool handled = ProcessLocalKey(context, key);
     localBusy = false;
@@ -1222,7 +1227,36 @@ bool TextService::ProcessLocalKey(ITfContext* context, int key) {
     const auto epoch = localEpoch;
     RECT caret{};
     TryGetCaretRect(caret);
+    // Only replace a space inserted by our immediately preceding choice.
+    // Recheck the exact collapsed selection and character under the write lock.
+    auto space = std::move(englishSpace);
+    if (space && !composition && key >= 32 && key < 128 &&
+        std::wstring_view(L" .,!?;:").find(static_cast<wchar_t>(key)) != std::wstring_view::npos) {
+        bool written = false;
+        EditNow(context, m_tfClientId, [&](TfEditCookie ec) -> HRESULT {
+            TF_SELECTION sel{};
+            ULONG count = 0;
+            if (context->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &count) != S_OK ||
+                !count || !sel.range) return E_FAIL;
+            ComPtr<ITfRange> cursor;
+            cursor.Attach(sel.range);
+            LONG start = -1, end = -1, moved = 0;
+            wchar_t preceding = 0;
+            if (cursor->CompareStart(ec, space.Get(), TF_ANCHOR_END, &start) != S_OK ||
+                cursor->CompareEnd(ec, space.Get(), TF_ANCHOR_END, &end) != S_OK || start || end ||
+                cursor->ShiftStart(ec, -1, &moved, nullptr) != S_OK || moved != -1 ||
+                cursor->GetText(ec, 0, &preceding, 1, &count) != S_OK || count != 1 || preceding != L' ' ||
+                !HasLocalFocus(context) || epoch != localEpoch || previousSeq != localSeq) return E_FAIL;
+            const wchar_t replacement = static_cast<wchar_t>(key);
+            if (key != ' ' && cursor->SetText(ec, 0, &replacement, 1) != S_OK) return E_FAIL;
+            written = true;
+            if (cursor->Collapse(ec, TF_ANCHOR_END) != S_OK) return E_FAIL;
+            return context->SetSelection(ec, 1, &sel);
+        });
+        return written;
+    }
     wchar_t prevChar = 0;
+    bool sentenceStart = false;
     if (!composition) {
         afterDigit = false;
         EditNow(context, m_tfClientId, [&](TfEditCookie ec) {
@@ -1232,11 +1266,15 @@ bool TextService::ProcessLocalKey(ITfContext* context, int key) {
             ComPtr<ITfRange> range;
             range.Attach(sel.range);
             LONG shifted = 0;
-            wchar_t preceding = 0;
-            if (SUCCEEDED(range->Collapse(ec, TF_ANCHOR_START)) && SUCCEEDED(range->ShiftStart(ec, -1, &shifted, nullptr)) &&
-                shifted == -1 && SUCCEEDED(range->GetText(ec, 0, &preceding, 1, &count)) && count == 1) {
-                prevChar = preceding;
-                afterDigit = preceding >= L'0' && preceding <= L'9';
+            wchar_t preceding[32]{};
+            constexpr LONG limit = static_cast<LONG>(std::size(preceding));
+            if (range && SUCCEEDED(range->Collapse(ec, TF_ANCHOR_START)) &&
+                SUCCEEDED(range->ShiftStart(ec, -limit, &shifted, nullptr)) &&
+                SUCCEEDED(range->GetText(ec, 0, preceding, limit, &count)) && count <= std::size(preceding) &&
+                static_cast<LONG>(count) == -shifted) {
+                sentenceStart = SentenceStart({preceding, count}, shifted > -limit);
+                if (count) prevChar = preceding[count - 1];
+                afterDigit = prevChar >= L'0' && prevChar <= L'9';
             }
             return S_OK;
         }, TF_ES_READ);
@@ -1245,7 +1283,7 @@ bool TextService::ProcessLocalKey(ITfContext* context, int key) {
     if (epoch != localEpoch || focus != LocalFocusWindow() || previousSeq != localSeq) return false;
     predictionCount = 0;
     const auto seq = localSeq = MonotonicTimestamp();
-    auto reply = PipeBridge::LocalKey(localFocus, m_msgHwnd, localEpoch, localSeq, key, afterDigit, caret, static_cast<int>(prevChar));
+    auto reply = PipeBridge::LocalKey(localFocus, m_msgHwnd, localEpoch, localSeq, key, afterDigit, caret, static_cast<int>(prevChar), sentenceStart);
     if (epoch != localEpoch || seq != localSeq || focus != LocalFocusWindow()) return false;
     if (!reply.handled) { localMode = {}; ResetState(); return false; }
     if (key >= kHighlightCandidate && key < kDeleteCandidate) {
@@ -1262,7 +1300,7 @@ bool TextService::ProcessLocalKey(ITfContext* context, int key) {
     } else if (isPredictionKey && key == 0xff1b && reply.commit.empty() && reply.preedit.empty()) {
         // Dismissing next-word prediction via Escape does not modify document text.
     } else {
-        const auto write = WriteLocal(context, reply.commit, reply.preedit, reply.watchTail, reply.caretBack);
+        const auto write = WriteLocal(context, reply.commit, reply.preedit, reply.watchTail, reply.caretBack, reply.autoSpace);
         if (write != LocalWrite::Applied) {
             ResetState();
             return write == LocalWrite::Uncertain;
@@ -1305,6 +1343,7 @@ void TextService::ObservePassthrough(WPARAM vk, LPARAM flags, bool testing) {
     observedTime = testing ? time : -1;
     observedKey = vk;
     observedFlags = flags;
+    if (!IsModifierKey(vk)) englishSpace.Reset();
     if (tailRange && !IsModifierKey(vk)) {
         if (vk == VK_BACK && !IsKeyDown(VK_CONTROL) && !IsKeyDown(VK_MENU) && !IsKeyDown(VK_SHIFT) &&
             localFocus == LocalFocusWindow() && GetTickCount64() < tailDeadline) {

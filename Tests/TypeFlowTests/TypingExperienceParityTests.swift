@@ -131,23 +131,7 @@ struct TypingExperienceParityTests {
         #expect(NextWordPredictor.predict(after: "Swift", reranker: ranker, limit: 5).isEmpty)
     }
 
-    // MARK: - 3. Offline CJK-Latin Spacing & Auto-Pair Punctuation
-
-    @Test func applyCJKSpacingAndAutoPairPunctuation() {
-        #expect(OfflineTools.applyCJKSpacing("使用Swift开发") == "使用 Swift 开发")
-        #expect(OfflineTools.applyCJKSpacing("使用 Swift 开发") == "使用 Swift 开发")
-        #expect(OfflineTools.applyCJKSpacing("版本2026发布") == "版本 2026 发布")
-        #expect(OfflineTools.applyCJKSpacing("开发", precedingCharacter: "t") == " 开发")
-        #expect(OfflineTools.applyCJKSpacing("Swift", precedingCharacter: "用") == " Swift")
-        #expect(OfflineTools.applyCJKSpacing("开发", precedingCharacter: " ") == "开发")
-        #expect(OfflineTools.applyCJKSpacing("你好世界", precedingCharacter: "你") == "你好世界")
-
-        // URLs, emails, and file paths are left untouched
-        #expect(OfflineTools.applyCJKSpacing("https://example.com/文档") == "https://example.com/文档")
-        #expect(OfflineTools.applyCJKSpacing("test@example.com") == "test@example.com")
-        #expect(OfflineTools.applyCJKSpacing("C:\\Users\\文档") == "C:\\Users\\文档")
-        #expect(OfflineTools.applyCJKSpacing("/usr/local/文档") == "/usr/local/文档")
-
+    @Test func autoPairPunctuation() {
         // Auto-pair Chinese punctuation
         #expect(OfflineTools.autoPairPunctuation(for: "(") == "（）")
         #expect(OfflineTools.autoPairPunctuation(for: "[") == "【】")

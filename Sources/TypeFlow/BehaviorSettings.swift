@@ -41,7 +41,9 @@ struct BehaviorSettings: View {
         }
         SettingsCard("输出与标点") {
             Toggle("禁止句尾自动加句号", isOn: $store.config.suppressTrailingPeriod)
-            Toggle("中英文与数字之间自动添加空格", isOn: $store.config.addCJKSpacing)
+            Toggle("AI 转换时在中英文与数字之间添加空格", isOn: $store.config.addCJKSpacing)
+            Toggle("英文选词后自动加空格", isOn: $store.config.englishAutoSpace)
+            Toggle("英文句首自动大写", isOn: $store.config.englishAutoCapitalize)
             Toggle("成对中文标点自动闭合（光标居中）", isOn: $store.config.enableAutoPairPunctuation)
             Toggle("存在歧义时显示多个候选", isOn: $store.config.enableMultiCandidates)
             HStack {

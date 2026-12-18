@@ -120,11 +120,14 @@ public final class TypeFlowInputController: IMKInputController {
     private var recentCommitTime: TimeInterval = 0
     private var recentCommitDeletedChars: Int = 0
 
-    // Post-commit zero-keystroke next-word predictions & CJK spacing boundary
+    // Post-commit zero-keystroke next-word predictions
     private var predictionObserver: AnyCancellable?
     private var activePredictions: [String] = []
     private var predictionAnchor: String = ""
-    private var compositionPrecedingChar: Character?
+    private var passthroughPrefix: PassthroughPrefix?
+    private var englishLookup: Task<Void, Never>?
+    private var englishChoices: (range: NSRange, prefix: String, words: [String])?
+    private var pendingEnglishSpace: (range: NSRange, word: String)?
 
     // Double-tap Right Shift detection
     private var rightShiftDownAlone = false
@@ -265,6 +268,7 @@ public final class TypeFlowInputController: IMKInputController {
     }
 
     private func resetTransientState() {
+        passthroughPrefix = nil
         cancelPendingTriggers()
         preview?.task.cancel()
         preview = nil
@@ -280,7 +284,6 @@ public final class TypeFlowInputController: IMKInputController {
         rightShiftDownAlone = false
         leftShiftDownAlone = false
         wasComposingInRime = false
-        compositionPrecedingChar = nil
         clearPredictions()
         capitalizedWord.reset()
         resetTypingContext()
@@ -290,6 +293,7 @@ public final class TypeFlowInputController: IMKInputController {
     }
 
     private func resetTypingContext() {
+        clearEnglish()
         numericPunctuation.observe(nil)
         lastCommittedWord = ""
         abandonedPreeditCode = ""
@@ -320,7 +324,20 @@ public final class TypeFlowInputController: IMKInputController {
             resetTransientState()
             lastClient = client
         }
-        guard RimeEngine.shared.beginTyping() else { return false }
+        let previousPrefix = passthroughPrefix
+        passthroughPrefix = nil
+        guard RimeEngine.shared.beginTyping(waitForKey: event.type == .keyDown) else {
+            if event.type == .keyDown, !wasComposingInRime, ConfigStore.shared.config.enableLocalRime,
+               !LocalPrivacyRedactor.shouldDropEvent(fields: [], bundleID: client.bundleIdentifier()),
+               let letter = PassthroughPrefix.letter(event.characters, flags: event.modifierFlags) {
+                passthroughPrefix = PassthroughPrefix(previous: previousPrefix, letter: letter,
+                                                       selection: client.selectedRange(), time: event.timestamp)
+            }
+            clearEnglish()
+            leftShiftDownAlone = false
+            rightShiftDownAlone = false
+            return false
+        }
         defer { RimeEngine.shared.endTyping() }
         if LocalPrivacyRedactor.shouldDropEvent(fields: [], bundleID: client.bundleIdentifier()) {
             flushRimeCompositionIfNeeded(client: client, commit: false)
@@ -352,6 +369,13 @@ public final class TypeFlowInputController: IMKInputController {
         rightShiftDownAlone = false
         leftShiftDownAlone = false
         lastRightShiftTapTime = 0
+
+        let pendingSpace = pendingEnglishSpace
+        if englishChoices != nil && event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
+            if event.keyCode == 48 { return selectEnglish(0, client: client) }
+            if event.keyCode == 53 { clearEnglish(); return true }
+        }
+        clearEnglish()
 
         // 1. If a request is in flight, Esc cancels it
         if inFlightTask != nil {
@@ -465,6 +489,10 @@ public final class TypeFlowInputController: IMKInputController {
 
             let previousSession = rimeSessionID
             rimeSessionID = RimeEngine.shared.ensureSession(previousSession)
+            if previousSession != rimeSessionID && rimeSessionID != 0 {
+                let remembered = bundleID.flatMap { UserDefaults.standard.object(forKey: "typeflow.ascii." + $0) as? Bool }
+                RimeEngine.shared.setAsciiMode(remembered ?? config.shouldAutoAscii(bundleID: bundleID), sessionID: rimeSessionID)
+            }
             updateRimePrivacy(client)
             if previousSession != rimeSessionID && wasComposingInRime {
                 clearCompositionUI(client: client, clearMarkedText: true)
@@ -726,17 +754,30 @@ public final class TypeFlowInputController: IMKInputController {
                     }
                 }
 
+                if !isChinese && !wasComposingInRime && !config.isDeveloperApp(bundleID: bundleID) {
+                    return handleEnglish(event, client: client, pendingSpace: pendingSpace)
+                }
                 if !isChinese && !wasComposingInRime && (config.enableAutoPauseTrigger || config.enableAutoBoundaryTrigger) {
                     observePassthrough(event, client: client)
                     return false
                 }
-                pendingSelectedRank = nil
-                if !wasComposingInRime {
-                    compositionPrecedingChar = precedingCharacter(in: client)
+                if isChinese, !wasComposingInRime, let prefix = previousPrefix,
+                   PassthroughPrefix.letter(event.characters, flags: event.modifierFlags) != nil,
+                   prefix.continues(at: client.selectedRange(), time: event.timestamp),
+                   Self.matches(client, range: prefix.range, original: prefix.text),
+                   let restored = RimeEngine.shared.restorePrefix(prefix.text, sessionID: rimeSessionID) {
+                    _ = applyRimeKeyResult(restored, client: client, replacementRange: prefix.range)
                 }
+                pendingSelectedRank = nil
                 let result = RimeEngine.shared.processEvent(event, sessionID: rimeSessionID, unshiftSpace: shiftSpace)
-                if !result.snapshot.isComposing && result.committedText == nil {
-                    compositionPrecedingChar = nil
+                // Some sessions accept a key before the first usable context is ready.
+                // Do not consume a starting letter unless the client can see its effect.
+                if isChinese, !wasComposingInRime, !result.hasVisibleOutput,
+                   let letter = PassthroughPrefix.letter(event.characters, flags: event.modifierFlags) {
+                    RimeEngine.shared.clearComposition(sessionID: rimeSessionID)
+                    passthroughPrefix = PassthroughPrefix(previous: previousPrefix, letter: letter,
+                                                          selection: client.selectedRange(), time: event.timestamp)
+                    return false
                 }
                 if !result.snapshot.isComposing, let draft = deletingCompositionDraft {
                     if result.committedText == nil {
@@ -768,23 +809,17 @@ public final class TypeFlowInputController: IMKInputController {
     }
 
     private func commitRawComposition(_ text: String?, client: IMKTextInput & NSObjectProtocol) {
-        let isChinese = rimeSessionID != 0 && !RimeEngine.shared.isAsciiMode(sessionID: rimeSessionID)
-        let preceding = compositionPrecedingChar
         RimeEngine.shared.clearComposition(sessionID: rimeSessionID)
         resetTypingContext()
         clearCompositionUI(client: client, clearMarkedText: text == nil)
         if let text {
-            let outputText = (isChinese && ConfigStore.shared.config.addCJKSpacing)
-                ? OfflineTools.applyCJKSpacing(text, precedingCharacter: preceding)
-                : text
-            client.insertText(outputText, replacementRange: NSRange(location: NSNotFound, length: 0))
+            client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
         }
         shadowBuffer = text ?? ""
     }
 
     private func clearCompositionUI(client: IMKTextInput & NSObjectProtocol, clearMarkedText: Bool, hideHUD: Bool = true) {
         wasComposingInRime = false
-        compositionPrecedingChar = nil
         activePreeditCode = ""
         activeOriginalTop1 = ""
         currentRerankedIndexMap = []
@@ -803,11 +838,83 @@ public final class TypeFlowInputController: IMKInputController {
         }
     }
 
-    private func precedingCharacter(in client: IMKTextInput & NSObjectProtocol) -> Character? {
+    private func clearEnglish() {
+        englishLookup?.cancel()
+        englishLookup = nil
+        pendingEnglishSpace = nil
+        if englishChoices != nil {
+            englishChoices = nil
+            Task { @MainActor in
+                if case .english = FloatingCandidatePanel.shared.model.state { FloatingCandidatePanel.shared.hide() }
+            }
+        }
+    }
+
+    private func selectEnglish(_ index: Int, client: IMKTextInput & NSObjectProtocol) -> Bool {
+        guard let choices = englishChoices, choices.words.indices.contains(index),
+              lastClient === client, Self.matches(client, range: choices.range, original: choices.prefix) else {
+            clearEnglish()
+            return false
+        }
+        let word = choices.words[index]
+        clearEnglish()
+        cancelPendingTriggers()
+        client.insertText(word, replacementRange: choices.range)
+        shadowBuffer = ""
+        if ConfigStore.shared.config.englishAutoSpace {
+            pendingEnglishSpace = (NSRange(location: choices.range.location, length: word.utf16.count), word)
+        }
+        return true
+    }
+
+    private func handleEnglish(_ event: NSEvent, client: IMKTextInput & NSObjectProtocol,
+                               pendingSpace: (range: NSRange, word: String)?) -> Bool {
+        let config = ConfigStore.shared.config
         let selection = client.selectedRange()
-        guard selection.location != NSNotFound, selection.location > 0 else { return nil }
-        let range = NSRange(location: selection.location - 1, length: 1)
-        return client.attributedSubstring(from: range)?.string.last
+        guard let letter = event.characters, letter.utf8.count == 1, letter.first?.isLetter == true,
+              selection.length == 0, selection.location != NSNotFound else {
+            observePassthrough(event, client: client)
+            return false
+        }
+        let length = min(selection.location, 64)
+        let range = NSRange(location: selection.location - length, length: length)
+        let before = length == 0 ? "" : client.attributedSubstring(from: range)?.string
+        guard let before, before.utf16.count == length else {
+            observePassthrough(event, client: client)
+            return false
+        }
+        let separate = config.englishAutoSpace && pendingSpace.map {
+            Self.matches(client, range: $0.range, original: $0.word)
+        } == true
+        let input = EnglishInput(before: before, atDocumentStart: range.location == 0, letter: letter,
+                                 capitalize: config.englishAutoCapitalize, separate: separate)
+        if input.output == letter {
+            observePassthrough(event, client: client)
+        } else {
+            client.insertText(input.output, replacementRange: NSRange(location: NSNotFound, length: 0))
+            shadowBuffer = String((shadowBuffer + input.output).suffix(300))
+        }
+        let prefix = input.prefix
+        if (2...47).contains(prefix.utf16.count) {
+            let end = selection.location + input.output.utf16.count
+            let target = NSRange(location: end - prefix.utf16.count, length: prefix.utf16.count)
+            englishLookup = Task { @MainActor [weak self, weak client] in
+                let lexicon = await EnglishLexicon.bundled.value
+                guard !Task.isCancelled, let self, let client, self.lastClient === client else { return }
+                let words = lexicon.candidates(prefix)
+                guard !words.isEmpty else { return }
+                self.englishChoices = (target, prefix, words)
+                let panel = FloatingCandidatePanel.shared
+                panel.model.onSelectCandidate = { [weak self, weak client] index in
+                    guard let self, let client, self.englishChoices?.range == target, self.englishChoices?.prefix == prefix else { return }
+                    _ = self.selectEnglish(index, client: client)
+                }
+                panel.show(state: .english(words), near: self.caretRect(for: client), autoHideAfter: 4) { [weak self] in
+                    self?.englishChoices = nil
+                }
+            }
+        }
+        return input.output != letter
     }
 
     private func caretStillFollowsDigit(_ client: IMKTextInput & NSObjectProtocol) -> Bool {
@@ -1017,7 +1124,8 @@ public final class TypeFlowInputController: IMKInputController {
         return true
     }
 
-    private func applyRimeKeyResult(_ result: RimeKeyResult, client: IMKTextInput & NSObjectProtocol) -> Bool {
+    private func applyRimeKeyResult(_ result: RimeKeyResult, client: IMKTextInput & NSObjectProtocol,
+                                    replacementRange: NSRange = NSRange(location: NSNotFound, length: 0)) -> Bool {
         var justCommitted: String? = nil
         if let committed = result.committedText, !committed.isEmpty {
             let visible = removingBlockedCandidate(from: committed)
@@ -1032,12 +1140,7 @@ public final class TypeFlowInputController: IMKInputController {
                 return true
             }
             let settings = ConfigStore.shared.config
-            let preceding = compositionPrecedingChar
-            let outputText = (!result.snapshot.isAsciiMode && settings.addCJKSpacing)
-                ? OfflineTools.applyCJKSpacing(committed, precedingCharacter: preceding)
-                : committed
-            client.insertText(outputText, replacementRange: NSRange(location: NSNotFound, length: 0))
-            compositionPrecedingChar = result.snapshot.isComposing ? committed.last : nil
+            client.insertText(committed, replacementRange: NSRange(location: NSNotFound, length: 0))
             justCommitted = committed
             if client.bundleIdentifier() != Bundle.main.bundleIdentifier {
                 Task { @MainActor in CompatibilityDiagnostics.shared.observe(commit: true) }
@@ -1219,7 +1322,7 @@ public final class TypeFlowInputController: IMKInputController {
             client.setMarkedText(
                 displayPreedit,
                 selectionRange: NSRange(location: caretOffset, length: 0),
-                replacementRange: NSRange(location: NSNotFound, length: 0)
+                replacementRange: replacementRange
             )
             refreshComposingHUD(client: client)
             let code = snap.preedit.replacingOccurrences(of: " ", with: "")
@@ -1308,16 +1411,12 @@ public final class TypeFlowInputController: IMKInputController {
         let prevCtxUsed = currentPrevContext
         let bundleID = client.bundleIdentifier()
         let settings = ConfigStore.shared.config
-        let preceding = compositionPrecedingChar
         let isAscii = RimeEngine.shared.isAsciiMode(sessionID: rimeSessionID)
         let willShowPredictions = !isAscii && NextWordPredictor.shouldShow(after: committed, config: settings)
 
         RimeEngine.shared.clearComposition(sessionID: rimeSessionID)
         clearCompositionUI(client: client, clearMarkedText: false, hideHUD: !willShowPredictions)
-        let outputText = (!isAscii && settings.addCJKSpacing)
-            ? OfflineTools.applyCJKSpacing(committed, precedingCharacter: preceding)
-            : committed
-        client.insertText(outputText, replacementRange: NSRange(location: NSNotFound, length: 0))
+        client.insertText(committed, replacementRange: NSRange(location: NSNotFound, length: 0))
         if client.bundleIdentifier() != Bundle.main.bundleIdentifier {
             Task { @MainActor in CompatibilityDiagnostics.shared.observe(commit: true) }
         }
@@ -1499,11 +1598,7 @@ public final class TypeFlowInputController: IMKInputController {
         let willChain = NextWordPredictor.shouldShow(after: word, config: settings)
         clearPredictions(hideHUD: !willChain)
 
-        let preceding = precedingCharacter(in: client)
-        let outputText = settings.addCJKSpacing
-            ? OfflineTools.applyCJKSpacing(word, precedingCharacter: preceding)
-            : word
-        client.insertText(outputText, replacementRange: NSRange(location: NSNotFound, length: 0))
+        client.insertText(word, replacementRange: NSRange(location: NSNotFound, length: 0))
         numericPunctuation.observe(word)
         shadowBuffer = ""
         clearRecentTrimCommit()

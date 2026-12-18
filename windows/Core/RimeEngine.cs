@@ -347,6 +347,8 @@ internal sealed class RimeEngine : IDisposable
         return false;
     }
 
+    internal EnglishInput English { get; } = new();
+
     private void Initialize()
     {
 
@@ -355,6 +357,7 @@ internal sealed class RimeEngine : IDisposable
         var shared = roots.SelectMany(r => new[] { Path.Combine(r, "data"), Path.Combine(r, "rime", "data"), r })
             .FirstOrDefault(p => File.Exists(Path.Combine(p, "rime_ice.dict.yaml")) && File.Exists(Path.Combine(p, "default.yaml")))
             ?? throw new DirectoryNotFoundException("缺少 Rime 基础数据或雾凇词库");
+        English.Load(Path.Combine(shared, "en_dicts", "en.dict.yaml"));
         Directory.CreateDirectory(user);
         // Install missing templates before deciding whether to attach the user dictionary.
         bool usePersonal = false;

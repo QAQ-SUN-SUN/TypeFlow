@@ -48,6 +48,11 @@ public struct RimeSnapshot: Equatable {
 }
 
 public struct RimeKeyResult {
+    var hasVisibleOutput: Bool {
+        committedText?.isEmpty == false ||
+            (snapshot.isComposing && (!snapshot.preedit.isEmpty || !snapshot.commitTextPreview.isEmpty))
+    }
+
     public let handled: Bool
     public let committedText: String?
     public let snapshot: RimeSnapshot
@@ -60,7 +65,11 @@ public final class RimeEngine {
     private var composingSessions: Set<TFRimeSessionId> = []
 
     // Hold across a complete input event so maintenance cannot start between API calls.
-    func beginTyping() -> Bool { lock.try() }
+    func beginTyping(waitForKey: Bool = false) -> Bool {
+        // Brief dictionary writes must not split the first key from the rest of a syllable.
+        // Keep a hard limit for long redeploys, and keep updater probes nonblocking.
+        lock.try() || (waitForKey && lock.lock(before: Date(timeIntervalSinceNow: 0.020)))
+    }
     func endTyping() { lock.unlock() }
 
     private var initialized = false
@@ -331,6 +340,26 @@ public final class RimeEngine {
         composingSessions.remove(sessionID)
         _ = tf_rime_commit_composition(sessionID)
         return takeCommitLocked(sessionID: sessionID)
+    }
+
+    // Called under the event lock, before handling the next key. Never replay a
+    // commit or an incomplete prefix into the document.
+    func restorePrefix(_ prefix: String, sessionID: TFRimeSessionId) -> RimeKeyResult? {
+        guard !getSnapshotLocked(sessionID: sessionID).isComposing else { return nil }
+        for byte in prefix.utf8 {
+            let handled = tf_rime_process_key(sessionID, Int32(byte), 0)
+            guard takeCommitLocked(sessionID: sessionID) == nil, handled else {
+                clearComposition(sessionID: sessionID)
+                return nil
+            }
+        }
+        let snapshot = getSnapshotLocked(sessionID: sessionID)
+        guard snapshot.isComposing, !snapshot.preedit.isEmpty,
+              TypingKeyPolicy.rawASCII(input: rawInput(sessionID: sessionID), preedit: snapshot.preedit) == prefix else {
+            clearComposition(sessionID: sessionID)
+            return nil
+        }
+        return RimeKeyResult(handled: true, committedText: nil, snapshot: snapshot)
     }
 
     public func processEvent(_ event: NSEvent, sessionID: TFRimeSessionId, unshiftSpace: Bool = false) -> RimeKeyResult {

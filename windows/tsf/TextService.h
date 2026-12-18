@@ -145,11 +145,12 @@ private:
     bool ProcessLocalKey(ITfContext* context, int key);
     enum class LocalWrite { Rejected, Uncertain, Applied };
     LocalWrite WriteLocal(ITfContext* context, const std::wstring& commit,
-                          const std::wstring& preedit, bool watchTail = false, int caretBack = 0);
+                          const std::wstring& preedit, bool watchTail = false, int caretBack = 0, bool autoSpace = false);
     void ReleaseLocal();
     bool AllowsLocalInput(ITfContext* context);
     void CheckTail();
     void ClearTail();
+    Microsoft::WRL::ComPtr<ITfRange> englishSpace;
     Microsoft::WRL::ComPtr<ITfRange> tailRange;
     Microsoft::WRL::ComPtr<ITfContext> tailContext;
     std::wstring tailWord;

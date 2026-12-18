@@ -11,6 +11,7 @@ public enum CandidateHUDState: Equatable {
         isLastPage: Bool,
         isAsciiMode: Bool
     )
+    case english([String])
     case predictions(anchor: String, candidates: [String])
     case loading(action: TransformAction, preview: String)
     case ready(action: TransformAction, candidates: [String], selectedIndex: Int, latencyMs: Int?)
@@ -144,6 +145,13 @@ struct CandidateHUDView: View {
                     }
                 }
             }.frame(minWidth: 214, maxWidth: 440, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 8)
+        case .english(let words):
+            CandidateRows {
+                ForEach(Array(words.enumerated()), id: \.offset) { index, word in
+                    Button(index == 0 ? "⇥ " + word : word) { model.onSelectCandidate?(index) }
+                        .buttonStyle(.plain).padding(6)
+                }
+            }.frame(maxWidth: 440, alignment: .leading).padding(5)
         case .predictions(let anchor, let candidates):
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {

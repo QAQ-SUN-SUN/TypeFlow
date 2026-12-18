@@ -1040,45 +1040,48 @@ public final class LocalPinyinEngine {
         return String(format: "%.12g", locale: Locale(identifier: "en_US_POSIX"), result)
     }
 
-    // MARK: - Offline CJK Spacing & Auto-Pair Chinese Punctuation
+    // MARK: - English keyboard
 
-    private static func isCJKHan(_ ch: Character) -> Bool {
-        guard ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first else { return false }
-        return (0x4E00...0x9FFF).contains(scalar.value)
+    static func englishPrefix(before text: String) -> String {
+        let prefix = text.reversed().prefix { $0.isASCII && $0.isLetter }
+        return prefix.count <= 32 ? String(prefix.reversed()) : ""
     }
 
-    private static func isASCIIAlphaNumeric(_ ch: Character) -> Bool {
-        guard ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first else { return false }
-        let v = scalar.value
-        return (48...57).contains(v) || (65...90).contains(v) || (97...122).contains(v)
-    }
-
-    private static func needsCJKSpace(between lhs: Character, and rhs: Character) -> Bool {
-        (isCJKHan(lhs) && isASCIIAlphaNumeric(rhs)) || (isASCIIAlphaNumeric(lhs) && isCJKHan(rhs))
-    }
-
-    /// Conservative Pangu-style spacing between CJK Han characters (0x4E00...0x9FFF)
-    /// and ASCII alphanumeric characters ([A-Za-z0-9]), both intra-string and across
-    /// `precedingCharacter`. Skips URLs/emails/paths and never inserts duplicate spaces.
-    public static func applyCJKSpacing(_ text: String, precedingCharacter: Character? = nil) -> String {
-        guard !text.isEmpty else { return text }
-        if text.contains("://") || text.contains("@") || text.contains("/") || text.contains("\\") {
-            return text
+    static func isSentenceStart(_ before: String?, hasText: Bool = false) -> Bool {
+        guard let before, !before.isEmpty else { return !hasText }
+        var separated = false
+        for ch in before.reversed() {
+            if ch.isNewline { return true }
+            if ch.isWhitespace { separated = true; continue }
+            if ch == "." { return separated } // URLs and decimals
+            if "“”‘’「」『』()[]（）".contains(ch) || ch == "\"" { continue }
+            return "!?。！？".contains(ch)
         }
+        return true
+    }
 
-        var out = ""
-        out.reserveCapacity(text.count + 4)
-
-        var prev: Character? = precedingCharacter
-        for ch in text {
-            if let p = prev, p != " ", ch != " ", needsCJKSpace(between: p, and: ch) {
-                out.append(" ")
+    func englishCompletions(for typed: String, limit: Int = 8) -> [String] {
+        guard typed.count >= 2, Self.englishPrefix(before: typed) == typed, limit > 0 else { return [] }
+        ensureLoaded()
+        let key = typed.lowercased()
+        let words = lookupEnglishExactWords(for: key) + lookupEnglishPrefixWords(for: key, limit: limit)
+        var results: [String] = []
+        for word in words {
+            let display: String
+            if typed == typed.uppercased() {
+                display = word.uppercased()
+            } else if typed.first?.isUppercase == true && word == word.lowercased() {
+                display = word.prefix(1).uppercased() + word.dropFirst()
+            } else {
+                display = word
             }
-            out.append(ch)
-            prev = ch
+            if !results.contains(display) { results.append(display) }
+            if results.count == limit { break }
         }
-        return out
+        return results
     }
+
+    // MARK: - Auto-Pair Chinese Punctuation
 
     /// Returns the paired Chinese punctuation string when typing an opening bracket/quote
     /// in Chinese mode so the caller can insert the pair and move the cursor inside.

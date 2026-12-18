@@ -199,6 +199,8 @@ public struct TypeFlowConfig: Codable, Equatable {
     public var enableDoubleTapRightShift: Bool
     public var suppressTrailingPeriod: Bool
     public var addCJKSpacing: Bool
+    public var englishAutoSpace = true
+    public var englishAutoCapitalize = true
     public var enableMultiCandidates: Bool
     public var candidateAutoHideSeconds: Double
     public var protectedTerms: [String]
@@ -385,6 +387,8 @@ public struct TypeFlowConfig: Codable, Equatable {
         self.enableDoubleTapRightShift = try c.decodeIfPresent(Bool.self, forKey: .enableDoubleTapRightShift) ?? def.enableDoubleTapRightShift
         self.suppressTrailingPeriod = try c.decodeIfPresent(Bool.self, forKey: .suppressTrailingPeriod) ?? def.suppressTrailingPeriod
         self.addCJKSpacing = try c.decodeIfPresent(Bool.self, forKey: .addCJKSpacing) ?? def.addCJKSpacing
+        self.englishAutoSpace = try c.decodeIfPresent(Bool.self, forKey: .englishAutoSpace) ?? def.englishAutoSpace
+        self.englishAutoCapitalize = try c.decodeIfPresent(Bool.self, forKey: .englishAutoCapitalize) ?? def.englishAutoCapitalize
         self.enableMultiCandidates = try c.decodeIfPresent(Bool.self, forKey: .enableMultiCandidates) ?? def.enableMultiCandidates
         self.candidateAutoHideSeconds = try c.decodeIfPresent(Double.self, forKey: .candidateAutoHideSeconds) ?? def.candidateAutoHideSeconds
         self.protectedTerms = try c.decodeIfPresent([String].self, forKey: .protectedTerms) ?? def.protectedTerms
