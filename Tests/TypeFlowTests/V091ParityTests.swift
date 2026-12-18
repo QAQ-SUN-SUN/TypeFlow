@@ -178,8 +178,8 @@ struct V091ParityTests {
         #expect(item.truncatedSummary(limit: 10) == "hello worl…")
     }
 
-    @Test func fallbackVersionIs103() {
-        #expect(UpdateClient.currentAppVersion == "1.0.3")
+    @Test func fallbackVersionIs104() {
+        #expect(UpdateClient.currentAppVersion == "1.0.4")
     }
 
     @MainActor @Test func clipboardSyncE2EEAndAntiEchoLoop() async throws {
