@@ -33,7 +33,8 @@ final class KeyboardViewController: UIInputViewController {
 
     // Session adaptive learning trackers
     private let misselectionTracker = MisselectionTracker()
-    private var lastDocumentID: UUID?
+    private var field = KeyboardFieldPolicy()
+    private var needsFirstKeyCheck = true
     private var suppressNextTextDidChangeResetUntil: TimeInterval = 0
 
     // Pre-warmed haptic engines (never re-instantiated per keystroke)
@@ -46,7 +47,7 @@ final class KeyboardViewController: UIInputViewController {
     private var isShifted = false
     private var isCapsLocked = false
     private var keyboardPage: KeyboardPage = .letters
-    private var isChineseMode = true
+    private var isChineseMode: Bool { field.isChinese }
     private var layoutMode: KeyboardLayoutMode = .qwerty26
     private var composingRaw = ""
     private var lastSegmentedDisplay = ""
@@ -76,7 +77,6 @@ final class KeyboardViewController: UIInputViewController {
 
     private var returnKeyTitle = "换行"
     private var returnKeyProminent = false
-    private var cachedIsPrivateField = false
     private var englishWordBuffer = ""
     private var englishDocument: UUID?
     private var autoSpace: (document: UUID, suffix: String)?
@@ -87,16 +87,57 @@ final class KeyboardViewController: UIInputViewController {
     private var clipboardStatusHint = ""
     private var clipboardTask: Task<Void, Never>?
 
-    private var privateField: Bool { cachedIsPrivateField }
+    private var privateField: Bool { field.isPrivate }
 
-    private func refreshPrivateFieldCache() {
-        let trait = textDocumentProxy.textContentType
-        cachedIsPrivateField = textDocumentProxy.isSecureTextEntry == true
-            || trait == .password
-            || trait == .newPassword
-            || trait == .oneTimeCode
-            || trait == .creditCardNumber
-        if cachedIsPrivateField { confirmedLetters = nil }
+    private func checkFirstKey() {
+        guard needsFirstKeyCheck else { return }
+        needsFirstKeyCheck = false
+        refreshField()
+    }
+
+    @discardableResult
+    private func refreshField() -> Bool {
+        let proxy = textDocumentProxy
+        let trait = proxy.textContentType
+        let protected = proxy.isSecureTextEntry == true || trait == .password
+            || trait == .newPassword || trait == .creditCardNumber
+        let otp = trait == .oneTimeCode
+        let textKeyboard = otp && [.default, .webSearch, .twitter].contains(proxy.keyboardType ?? .default)
+        let kind = KeyboardFieldPolicy.Kind(protected: protected, oneTimeCode: otp, textKeyboard: textKeyboard)
+        updateReturnKeyMetadata()
+        let wasPrivate = privateField
+        guard field.update(document: proxy.documentIdentifier, kind: kind) else { return false }
+
+        // Never commit pending text into the new field, even if both are public.
+        autoSpace = nil
+        englishWordBuffer = ""
+        englishDocument = nil
+        manualShift = false
+        if !isCapsLocked { isShifted = false }
+        confirmedLetters = nil
+        inlineDocumentID = nil
+        lastDirectInsertedChar = nil
+        cachedPrevCJKContext = ""
+        misselectionTracker.reset()
+        if storesReady { ConsecutivePhraseTracker.shared.resetChain() }
+        rootView.dismissCandidateControlBar()
+        if privateField { startupTask?.cancel() }
+        activeAIResult = nil
+        originalText = ""
+        currentInsertedLength = 0
+        predictionGeneration &+= 1
+        nextWordPredictions = []
+        cancelActiveAI(renderAfter: false)
+        stopPreview(renderAfter: false)
+        if hasAppeared && storesReady && !privateField {
+            if wasPrivate {
+                startSessionServices(renderAfter: false)
+            } else {
+                enableConfiguredPreview()
+            }
+        }
+        clearComposing()
+        return true
     }
 
     override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
@@ -135,13 +176,14 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         syncConfigFromStore(resetCandidates: true)
-        refreshPrivateFieldCache()
-        updateReturnKeyMetadata()
-        render()
+        needsFirstKeyCheck = true
+        if !refreshField() { render() }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        needsFirstKeyCheck = true
+        if !refreshField() { render() }
         hasAppeared = true
         disableWindowSystemGestureTouchDelay()
         syncInlineDocumentCandidatesIfNeeded()
@@ -151,7 +193,14 @@ final class KeyboardViewController: UIInputViewController {
         if storesReady { startSessionServices() }
     }
 
-    private func startSessionServices() {
+    private func enableConfiguredPreview() {
+        if ConfigStore.shared.config.enablePausePreview && hasFullAccess && !privateField && !previewEnabled {
+            previewDocument = textDocumentProxy.documentIdentifier
+            previewEnabled = true
+        }
+    }
+
+    private func startSessionServices(renderAfter: Bool = true) {
         let cfg = ConfigStore.shared.config
         let hasHost = !cfg.hostURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if cfg.enableHaptics {
@@ -159,12 +208,9 @@ final class KeyboardViewController: UIInputViewController {
             mediumFeedback.prepare()
         }
         updateReturnKeyMetadata()
-        if cfg.enablePausePreview && hasFullAccess && !privateField && !previewEnabled {
-            previewDocument = textDocumentProxy.documentIdentifier
-            previewEnabled = true
-            render()
-        }
-        guard hasFullAccess, hasHost else { return }
+        enableConfiguredPreview()
+        if renderAfter && previewEnabled { render() }
+        guard !privateField, hasFullAccess, hasHost else { return }
         startupTask?.cancel()
         startupTask = Task { @MainActor [weak self] in
             guard !Task.isCancelled, self?.hasAppeared == true, cfg == ConfigStore.shared.config else { return }
@@ -188,6 +234,7 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         hasAppeared = false
+        if !composingRaw.isEmpty && !privateField { refreshField() }
         sessionGeneration &+= 1
         predictionGeneration &+= 1
         queryGeneration &+= 1
@@ -195,7 +242,7 @@ final class KeyboardViewController: UIInputViewController {
         startupTask = nil
         autoSpace = nil
         finalizeActiveAIFeedbackIfNeeded()
-        stopPreview()
+        stopPreview(renderAfter: false)
         autoPauseTask?.cancel()
         autoPauseTask = nil
         clipboardTask?.cancel()
@@ -204,10 +251,13 @@ final class KeyboardViewController: UIInputViewController {
         rootView.dismissCandidateControlBar()
         misselectionTracker.reset()
         if storesReady { ConsecutivePhraseTracker.shared.resetChain() }
-        cancelActiveAI()
-        if !composingRaw.isEmpty {
+        cancelActiveAI(renderAfter: false)
+        if !privateField && !composingRaw.isEmpty {
             commitRawComposing()
+        } else {
+            clearComposing()
         }
+        field.endSession()
         englishWordBuffer = ""
         manualShift = false
         englishDocument = nil
@@ -217,36 +267,12 @@ final class KeyboardViewController: UIInputViewController {
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
         guard hasAppeared else { return }
-        refreshPrivateFieldCache()
-        updateReturnKeyMetadata()
-        let currentDocID = textDocumentProxy.documentIdentifier
-        let docChanged = lastDocumentID != nil && lastDocumentID != currentDocID
-        lastDocumentID = currentDocID
-
-        if docChanged || privateField {
-            autoSpace = nil
-            englishWordBuffer = ""
-            englishDocument = nil
-            manualShift = false
-            if !isChineseMode && !isCapsLocked { isShifted = false }
-        }
-        if privateField {
+        if refreshField() { needsFirstKeyCheck = true }
+        // UIKit also sends changes within one field. Keep its local buffer intact.
+        guard !privateField else { return }
+        if ProcessInfo.processInfo.systemUptime > suppressNextTextDidChangeResetUntil {
             misselectionTracker.reset()
             if storesReady { ConsecutivePhraseTracker.shared.resetChain() }
-            rootView.dismissCandidateControlBar()
-            cancelActiveAI()
-            stopPreview()
-            predictionGeneration &+= 1
-            nextWordPredictions = []
-            clearComposing()
-            return
-        }
-        if docChanged || ProcessInfo.processInfo.systemUptime > suppressNextTextDidChangeResetUntil {
-            misselectionTracker.reset()
-            if storesReady { ConsecutivePhraseTracker.shared.resetChain() }
-        }
-        if let previewDocument, previewDocument != currentDocID {
-            stopPreview()
         }
         // Only inspect document text when not actively composing on the soft keyboard
         if composingRaw.isEmpty {
@@ -260,6 +286,7 @@ final class KeyboardViewController: UIInputViewController {
     // MARK: - Wiring
 
     private func wireRootViewCallbacks() {
+        rootView.onKeyTouch = { [weak self] in self?.checkFirstKey() }
         rootView.onLetterDownFeedback = { [weak self] in
             self?.playKeySound(.letter)
             self?.hapticLight()
@@ -268,6 +295,7 @@ final class KeyboardViewController: UIInputViewController {
             self?.handleLetterInput(key)
         }
         rootView.onCommitSymbol = { [weak self] sym, needsFeedback in
+            self?.checkFirstKey()
             if needsFeedback {
                 self?.playKeySound(.letter)
                 self?.hapticLight()
@@ -275,6 +303,7 @@ final class KeyboardViewController: UIInputViewController {
             self?.insertDirectText(sym)
         }
         rootView.onT9Digit = { [weak self] digit in
+            self?.checkFirstKey()
             self?.playKeySound(.letter)
             self?.hapticLight()
             self?.handleT9DigitInput(digit)
@@ -302,6 +331,7 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         rootView.onDeleteOne = { [weak self] in
+            self?.checkFirstKey()
             self?.playKeySound(.delete)
             self?.hapticLight()
             self?.handleDeleteBackward()
@@ -312,6 +342,7 @@ final class KeyboardViewController: UIInputViewController {
             self?.handleDeleteWordSwipe()
         }
         rootView.onClearOrPeriod = { [weak self] in
+            self?.checkFirstKey()
             guard let self else { return }
             if !self.composingRaw.isEmpty {
                 self.playKeySound(.delete)
@@ -354,6 +385,7 @@ final class KeyboardViewController: UIInputViewController {
             self?.handleReturnKey()
         }
         rootView.onTriggerAction = { [weak self] action in
+            self?.checkFirstKey()
             self?.playKeySound(.modifier)
             self?.hapticMedium()
             self?.triggerTransform(action: action)
@@ -374,6 +406,7 @@ final class KeyboardViewController: UIInputViewController {
             self?.closeClipboardPanel()
         }
         rootView.onTogglePreview = { [weak self] in
+            self?.checkFirstKey()
             self?.playKeySound(.modifier)
             self?.togglePreview()
         }
@@ -390,9 +423,11 @@ final class KeyboardViewController: UIInputViewController {
             self?.importConfigFromPasteboard()
         }
         rootView.onSelectPrediction = { [weak self] word in
+            self?.checkFirstKey()
             self?.commitNextWordPrediction(word)
         }
         rootView.onSelectLocalCandidate = { [weak self] idx in
+            self?.checkFirstKey()
             self?.playKeySound(.letter)
             self?.hapticLight()
             self?.commitLocalCandidate(at: idx)
@@ -553,7 +588,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         layoutMode = cfg.keyboardLayout
         if !cfg.enableLocalPinyin {
-            isChineseMode = false
+            field.disableChinese()
         }
     }
 
@@ -573,6 +608,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func render() {
         let cfg = ConfigStore.shared.config
+        rootView.privateSpaceTitle = field.spaceTitle
         rootView.hasContextForControl = !cachedPrevCJKContext.isEmpty || (hasAppeared && !nextWordPredictions.isEmpty && isChineseMode)
         let adaptiveActive = isAdaptiveHitTargetActive
         let pred = computeAdaptivePrediction()
@@ -625,6 +661,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func toggleChineseEnglish() {
+        guard !privateField || ConfigStore.shared.config.enableLocalPinyin else { return }
         playKeySound(.modifier)
         hapticLight()
         if !composingRaw.isEmpty { commitRawComposing() }
@@ -632,7 +669,7 @@ final class KeyboardViewController: UIInputViewController {
         englishDocument = nil
         if storesReady { AdaptiveHitTargetEngine.shared.discardPendingBuffer() }
         clearInlineDocumentCandidates()
-        isChineseMode.toggle()
+        field.toggleLanguage()
         isShifted = false
         isCapsLocked = false
         autoSpace = nil
@@ -843,12 +880,12 @@ final class KeyboardViewController: UIInputViewController {
         if case .ready = barState { barState = .idle }
 
         let config = ConfigStore.shared.config
-        let shouldCompose = isChineseMode && config.enableLocalPinyin && !privateField && !isCapsLocked
+        let shouldCompose = isChineseMode && config.enableLocalPinyin && !isCapsLocked
             && (!isShifted || layoutMode == .qwerty26)
         if shouldCompose, ch.count == 1, let scalar = ch.lowercased().unicodeScalars.first, (97...122).contains(scalar.value) {
             // Only perform ONE XPC context read when starting a new composing word!
             if composingRaw.isEmpty {
-                cachedPrevCJKContext = currentPrevCJKContext(maxChars: 12)
+                cachedPrevCJKContext = privateField ? "" : currentPrevCJKContext(maxChars: 12)
             }
             composingRaw.append(isShifted ? ch.uppercased() : ch)
             isShifted = false
@@ -887,9 +924,9 @@ final class KeyboardViewController: UIInputViewController {
         inlineDocumentPinyin = ""
         if case .ready = barState { barState = .idle }
         let config = ConfigStore.shared.config
-        if isChineseMode && config.enableLocalPinyin && !privateField {
+        if isChineseMode && config.enableLocalPinyin {
             if composingRaw.isEmpty {
-                cachedPrevCJKContext = currentPrevCJKContext(maxChars: 12)
+                cachedPrevCJKContext = privateField ? "" : currentPrevCJKContext(maxChars: 12)
             }
             composingRaw.append(digit)
             selectedT9Syllable = nil
@@ -939,9 +976,9 @@ final class KeyboardViewController: UIInputViewController {
             let startTime = CFAbsoluteTimeGetCurrent()
             let result: PinyinQueryResult
             if isT9 {
-                result = LocalPinyinEngine.shared.queryT9(digits: raw, selectedSyllable: pinnedSyl, prevText: prev)
+                result = LocalPinyinEngine.shared.queryT9(digits: raw, selectedSyllable: pinnedSyl, prevText: prev, dictionaryOnly: isPrivate)
             } else {
-                result = LocalPinyinEngine.shared.query(rawInput: raw, prevText: prev, scheme: scheme, fuzzyOptions: fuzzyOptions)
+                result = LocalPinyinEngine.shared.query(rawInput: raw, prevText: prev, scheme: scheme, fuzzyOptions: fuzzyOptions, dictionaryOnly: isPrivate)
             }
             let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
             if !isPrivate && cfg.permitsLearning([raw], context: prev) {
@@ -1015,7 +1052,7 @@ final class KeyboardViewController: UIInputViewController {
                 let isPrivate = privateField
                 pinyinQueue.async { [weak self] in
                     let startTime = CFAbsoluteTimeGetCurrent()
-                    let nextRes = LocalPinyinEngine.shared.query(rawInput: remaining, prevText: prev, scheme: scheme, fuzzyOptions: fuzzyOptions)
+                    let nextRes = LocalPinyinEngine.shared.query(rawInput: remaining, prevText: prev, scheme: scheme, fuzzyOptions: fuzzyOptions, dictionaryOnly: isPrivate)
                     let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
                     if !isPrivate && cfg.permitsLearning([remaining], context: prev) {
                         let nextTop1 = nextRes.candidates.first?.text ?? ""
@@ -1057,8 +1094,7 @@ final class KeyboardViewController: UIInputViewController {
         let committedText = chosen.text
         suppressNextTextDidChangeResetUntil = ProcessInfo.processInfo.systemUptime + 0.15
         insertComposedText(committedText)
-        // Update cached context in memory without doing an XPC roundtrip!
-        cachedPrevCJKContext = String((prevContext + chosen.text).suffix(12))
+        if !privateField { cachedPrevCJKContext = String((prevContext + chosen.text).suffix(12)) }
 
         let learningCode: String? = {
             if consumedCode.allSatisfy({ $0 >= "a" && $0 <= "z" }) { return consumedCode }
@@ -1144,9 +1180,9 @@ final class KeyboardViewController: UIInputViewController {
         let startTime = CFAbsoluteTimeGetCurrent()
         let result: PinyinQueryResult
         if isT9 {
-            result = LocalPinyinEngine.shared.queryT9(digits: raw, selectedSyllable: selectedT9Syllable, prevText: cachedPrevCJKContext)
+            result = LocalPinyinEngine.shared.queryT9(digits: raw, selectedSyllable: selectedT9Syllable, prevText: cachedPrevCJKContext, dictionaryOnly: privateField)
         } else {
-            result = LocalPinyinEngine.shared.query(rawInput: raw, prevText: cachedPrevCJKContext, scheme: cfg.pinyinScheme, fuzzyOptions: cfg.fuzzyPinyinOptions)
+            result = LocalPinyinEngine.shared.query(rawInput: raw, prevText: cachedPrevCJKContext, scheme: cfg.pinyinScheme, fuzzyOptions: cfg.fuzzyPinyinOptions, dictionaryOnly: privateField)
         }
         let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
         if !privateField && cfg.permitsLearning([raw], context: cachedPrevCJKContext) {
@@ -1318,7 +1354,7 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         if case .ready = barState { barState = .idle; render() }
-        misselectionTracker.recordBackspace()
+        if !privateField { misselectionTracker.recordBackspace() }
         if storesReady { ConsecutivePhraseTracker.shared.resetChain() }
         suppressNextTextDidChangeResetUntil = ProcessInfo.processInfo.systemUptime + 0.15
         textDocumentProxy.deleteBackward()
@@ -1337,8 +1373,8 @@ final class KeyboardViewController: UIInputViewController {
         clearInlineDocumentCandidates()
         if case .ready = barState { barState = .idle; render() }
         if storesReady { ConsecutivePhraseTracker.shared.resetChain() }
-        guard let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty else {
-            misselectionTracker.recordBackspace()
+        guard !privateField, let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty else {
+            if !privateField { misselectionTracker.recordBackspace() }
             suppressNextTextDidChangeResetUntil = ProcessInfo.processInfo.systemUptime + 0.15
             textDocumentProxy.deleteBackward()
             return
@@ -1471,7 +1507,7 @@ final class KeyboardViewController: UIInputViewController {
         let gen = queryGeneration
         pinyinQueue.async { [weak self] in
             let startTime = CFAbsoluteTimeGetCurrent()
-            let res = LocalPinyinEngine.shared.query(rawInput: tail, prevText: prev, scheme: scheme, fuzzyOptions: fuzzyOptions)
+            let res = LocalPinyinEngine.shared.query(rawInput: tail, prevText: prev, scheme: scheme, fuzzyOptions: fuzzyOptions, dictionaryOnly: isPrivate)
             let latencyMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
             if !isPrivate && config.permitsLearning([tail], context: prev) {
                 let top1 = res.candidates.first?.text ?? ""
@@ -1659,6 +1695,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func commitNextWordPrediction(_ word: String) {
+        guard !privateField, nextWordPredictions.contains(word) else { return }
         finalizeActiveAIFeedbackIfNeeded()
         playKeySound(.letter)
         hapticLight()
@@ -1772,6 +1809,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func isLocalCandidatePinned(at index: Int) -> Bool {
+        guard !privateField else { return false }
         guard case .localComposing(_, let candidates) = barState,
               candidates.indices.contains(index) else { return false }
         let candidate = candidates[index]
@@ -1781,6 +1819,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func handleCandidateControl(at index: Int, action: CandidateControlAction) {
+        guard !privateField else { return }
         let cfg = ConfigStore.shared.config
 
         switch barState {
@@ -1893,12 +1932,12 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: - Background Precompute & Auto Pause
 
-    private func stopPreview() {
+    private func stopPreview(renderAfter: Bool = true) {
         preview?.task.cancel()
         preview = nil
         previewDocument = nil
         previewEnabled = false
-        render()
+        if renderAfter { render() }
     }
 
     private func togglePreview() {
@@ -1980,12 +2019,12 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: - AI Transform & Feedback Loop
 
-    private func cancelActiveAI() {
+    private func cancelActiveAI(renderAfter: Bool = true) {
         transformGeneration &+= 1
         activeTask?.cancel()
         activeTask = nil
         barState = .idle
-        render()
+        if renderAfter { render() }
     }
 
     @MainActor

@@ -22,13 +22,19 @@ struct BinaryDictEngineTests {
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         let resDir = cwd.appendingPathComponent("ios/Shared/Resources")
 
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let config = TypeFlowConfig(hostURL: "", accessToken: "", selectedProfileID: "", cachedProfiles: [])
+        let learning = LocalLearningStore(directory: temp, config: config)
+        let engine = LocalPinyinEngine(learning: learning)
+
         // MARK: - 1. Cold-Start Load Latency & Metadata
         let tLoad0 = nowMs()
-        LocalPinyinEngine.shared.loadFromResourceDirectory(resDir)
+        engine.loadFromResourceDirectory(resDir)
         let loadMs = nowMs() - tLoad0
 
-        expect(LocalPinyinEngine.shared.isUsingBinaryStore, "Engine must load zero-copy BinaryDictStore")
-        let meta = LocalPinyinEngine.shared.binaryMetadata
+        expect(engine.isUsingBinaryStore, "Engine must load zero-copy BinaryDictStore")
+        let meta = engine.binaryMetadata
         expect(meta != nil, "BinaryDictStore metadata must be available")
         if let m = meta {
             print(String(format: "[Load] %.2f ms | exactKeys=%d, exactTerms=%d, abbrKeys=%d, abbrEntries=%d, t9Keys=%d, enKeys=%d, bigrams=%d | dict=%.2f MiB, bigram=%.2f MiB",
@@ -44,7 +50,6 @@ struct BinaryDictEngineTests {
                    "typeflow_dict.bin size should stay within target budget, got \(m.dictByteSize) bytes")
         }
 
-        let engine = LocalPinyinEngine.shared
         expect(engine.englishCompletions(for: "git").contains("GitHub"), "English prefix preserves canonical casing")
         expect(engine.englishCompletions(for: "HeLLo").contains("Hello"), "English exact word at sentence start")
         expect(engine.englishCompletions(for: "HELLO").contains("HELLO"), "English caps lock")
@@ -64,7 +69,7 @@ struct BinaryDictEngineTests {
 
         // Measure pure warm reload latency (excluding first-time OS dyld / Swift metadata setup)
         let tReload0 = nowMs()
-        LocalPinyinEngine.shared.loadFromResourceDirectory(resDir)
+        engine.loadFromResourceDirectory(resDir)
         let reloadMs = nowMs() - tReload0
         print(String(format: "[Reload] %.2f ms", reloadMs))
         expect(reloadMs < 30.0, "BinaryDictStore reload must be < 30 ms, got \(reloadMs) ms")
@@ -273,6 +278,44 @@ struct BinaryDictEngineTests {
             print(String(format: "[Benchmark] %d queries in %.2f ms (avg %.3f ms/query)",
                          benchInputs.count * 3, totalBenchMs, avgMs))
             expect(avgMs < 2.0, "Average single-query latency must be < 2.0 ms, got \(avgMs) ms")
+        }
+
+        // MARK: - 6. Dictionary-only queries bypass personal data for every decoder
+        do {
+            let sentence = "jintiantianqizhenhao"
+            let baseline = engine.query(rawInput: sentence).candidates
+            learning.updatePersonalEntries([
+                SyncedLexiconEntry(id: "1", term: "私词", pinyin: "ni hao", weight: 500, source: "manual",
+                                   note: "", device_id: nil, version: 1, updated_at: nil),
+                SyncedLexiconEntry(id: "2", term: "私密", pinyin: "jin tian", weight: 500, source: "client_sync",
+                                   note: "", device_id: nil, version: 1, updated_at: nil)
+            ])
+            learning.pinLocal(code: "nihao", text: "置顶")
+            learning.blockLocalTerm("你好")
+
+            func queries(dictionaryOnly: Bool) -> [[LocalCandidate]] {
+                [
+                    engine.query(rawInput: "nihao", prevText: "前文", dictionaryOnly: dictionaryOnly),
+                    engine.query(rawInput: "nihc", prevText: "前文", scheme: .flypy, dictionaryOnly: dictionaryOnly),
+                    engine.queryT9(digits: "64426", selectedSyllable: "ni", prevText: "前文", dictionaryOnly: dictionaryOnly)
+                ].map(\.candidates)
+            }
+
+            let normal = queries(dictionaryOnly: false)
+            for candidates in normal {
+                expect(candidates.contains { $0.text == "私词" }, "Normal query includes manual terms")
+                expect(!candidates.contains { $0.text == "你好" }, "Normal query applies blocks")
+            }
+            expect(normal[0].first?.text == "置顶", "Normal query applies pins")
+            for candidates in queries(dictionaryOnly: true) {
+                expect(candidates.first?.text == "你好", "Dictionary-only query restores 你好")
+                expect(!candidates.contains { $0.isPersonal || $0.text == "私词" || $0.text == "置顶" },
+                       "Dictionary-only query excludes manual terms and pins")
+            }
+            expect(engine.query(rawInput: sentence).candidates != baseline, "Synced prefix changes normal candidates")
+            expect(engine.query(rawInput: sentence, prevText: "前文", dictionaryOnly: true).candidates == baseline,
+                   "Dictionary-only sentence and prefix candidates match a clean store")
+            expect(queries(dictionaryOnly: false) == normal, "Isolation does not alter subsequent normal queries")
         }
 
         print("BinaryDictEngine tests finished: \(passedTests) passed, \(failedTests) failed")
