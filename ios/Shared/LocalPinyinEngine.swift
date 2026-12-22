@@ -1405,13 +1405,40 @@ public final class LocalPinyinEngine {
 
     // MARK: - 26-Key Pinyin Query (Full Pinyin + Fuzzy + Shuangpin)
 
+    // Disabling learning still permits manual terms and blocked-word filtering.
+    // Dictionary-only queries must have no store at all, including during sentence decoding.
+    private struct QueryPersonalization {
+        let store: LocalLearningStore?
+        let allowLearning: Bool
+        let prevText: String
+
+        init(store: LocalLearningStore?, code: String, prevText: String) {
+            self.store = store
+            self.prevText = store == nil ? "" : prevText
+            allowLearning = store?.allowsLearning(code: code, context: prevText) ?? false
+        }
+
+        func terms(_ code: String) -> [(term: String, weight: Int)] {
+            store?.personalTerms(forCompactCode: code, allowLearning: allowLearning) ?? []
+        }
+
+        func rank(_ candidates: [LocalCandidate], code: String, fullConsumeCount: Int) -> [LocalCandidate] {
+            guard let store else { return candidates.sorted { $0.baseScore > $1.baseScore } }
+            return store.rerank(
+                candidates: candidates, code: code, prevText: prevText, allowLearning: allowLearning,
+                fullConsumeCount: fullConsumeCount, prevContext: LocalLearningStore.trailingHan(prevText, maxLength: 12)
+            )
+        }
+    }
+
     public func query(
         rawInput: String,
         prevText: String = "",
         scheme: PinyinScheme = .quanpin,
         allowFuzzy: Bool = true,
         fuzzyOptions: FuzzyPinyinOptions? = nil,
-        limit: Int = 120
+        limit: Int = 120,
+        dictionaryOnly: Bool = false
     ) -> PinyinQueryResult {
         if let literal = PinyinQueryResult.literalIfShifted(rawInput) { return literal }
         ensureLoaded()
@@ -1424,10 +1451,9 @@ public final class LocalPinyinEngine {
             return PinyinQueryResult(segmentedDisplay: "", candidates: [], t9Syllables: [])
         }
 
-        let allowLearning = learning.allowsLearning(code: compact, context: prevText)
-        let prevCtx = LocalLearningStore.trailingHan(prevText, maxLength: 12)
+        let personalization = QueryPersonalization(store: dictionaryOnly ? nil : learning, code: compact, prevText: prevText)
         if scheme != .quanpin {
-            return queryShuangpin(rawCompact: compact, rawLetters: rawLetters, prevText: prevText, prevContext: prevCtx, scheme: scheme, limit: limit, allowLearning: allowLearning)
+            return queryShuangpin(rawCompact: compact, rawLetters: rawLetters, scheme: scheme, limit: limit, personalization: personalization)
         }
 
         let resolvedFuzzy = fuzzyOptions ?? (allowFuzzy ? .default : .disabled)
@@ -1462,22 +1488,22 @@ public final class LocalPinyinEngine {
         }
 
         // 1. Pinned abbreviations, mixed terms, and personal synced/learned entries matching full input
-        if allowLearning, let pinned = learning.activePin(forCode: compact) {
+        if personalization.allowLearning, let pinned = personalization.store?.activePin(forCode: compact) {
             appendCandidate(pinned, consumed: compact.count, score: 150.0, personal: true)
         }
-        if allowLearning, canonicalCompact != compact, let pinned = learning.activePin(forCode: canonicalCompact) {
+        if personalization.allowLearning, canonicalCompact != compact, let pinned = personalization.store?.activePin(forCode: canonicalCompact) {
             appendCandidate(pinned, consumed: compact.count, score: 148.0, personal: true)
         }
-        if allowLearning {
-            for (idx, item) in learning.mixedTermsForCode(compact, allowLearning: allowLearning).enumerated() {
+        if personalization.allowLearning, let learning = personalization.store {
+            for (idx, item) in learning.mixedTermsForCode(compact).enumerated() {
                 appendCandidate(item.term, consumed: compact.count, score: 133.0 - Double(idx), personal: true)
             }
         }
-        for (idx, item) in learning.personalTerms(forCompactCode: compact, allowLearning: allowLearning).enumerated() {
+        for (idx, item) in personalization.terms(compact).enumerated() {
             appendCandidate(item.term, consumed: compact.count, score: 132.0 - Double(idx), personal: true)
         }
         if canonicalCompact != compact {
-            for (idx, item) in learning.personalTerms(forCompactCode: canonicalCompact, allowLearning: allowLearning).enumerated() {
+            for (idx, item) in personalization.terms(canonicalCompact).enumerated() {
                 appendCandidate(item.term, consumed: compact.count, score: 128.0 - Double(idx), personal: true)
             }
         }
@@ -1488,7 +1514,7 @@ public final class LocalPinyinEngine {
                 rawLetters: rawLetters,
                 compact: compact,
                 fuzzyMask: fuzzyMask,
-                allowLearning: allowLearning
+                personalization: personalization
             )
             for (idx, text) in mixedCandidates.enumerated() {
                 appendCandidate(text, consumed: compact.count, score: 136.0 - Double(idx) * 1.5)
@@ -1529,7 +1555,7 @@ public final class LocalPinyinEngine {
             for (idx, w) in enWords.prefix(2).enumerated() {
                 let guarded = !deliberateMixedCase
                     && MixedInputHelper.isShortASCIIGuarded(code: compact, text: w)
-                    && !learning.isPinned(code: compact, text: w)
+                    && personalization.store?.isPinned(code: compact, text: w) != true
                 let adjustedBase = guarded ? min(baseScore, 88.0) : baseScore
                 appendCandidate(w, consumed: compact.count, score: adjustedBase - Double(idx) * 1.5)
             }
@@ -1540,7 +1566,7 @@ public final class LocalPinyinEngine {
             for (idx, w) in enPrefixes.prefix(4).enumerated() {
                 let guarded = !deliberateMixedCase
                     && MixedInputHelper.isShortASCIIGuarded(code: compact, text: w)
-                    && !learning.isPinned(code: compact, text: w)
+                    && personalization.store?.isPinned(code: compact, text: w) != true
                 let adjustedBase = guarded ? min(prefixBase, 84.0) : prefixBase
                 appendCandidate(w, consumed: compact.count, score: adjustedBase - Double(idx) * 1.5)
             }
@@ -1568,7 +1594,7 @@ public final class LocalPinyinEngine {
                 }
             }
 
-            let composedList = composeSentences(segments: segments, maxResults: 5, allowLearning: allowLearning)
+            let composedList = composeSentences(segments: segments, maxResults: 5, personalization: personalization)
             for (idx, composed) in composedList.enumerated() {
                 appendCandidate(composed, consumed: compact.count, score: 112.0 - Double(idx) * 1.8)
             }
@@ -1616,7 +1642,7 @@ public final class LocalPinyinEngine {
                 prefixChunks.append((idx + 1, prefixCode, rawConsumed))
             }
             for chunk in prefixChunks.reversed() where chunk.rawLen < compact.count {
-                for (idx, item) in learning.personalTerms(forCompactCode: chunk.code, allowLearning: allowLearning).prefix(4).enumerated() {
+                for (idx, item) in personalization.terms(chunk.code).prefix(4).enumerated() {
                     appendCandidate(item.term, consumed: chunk.rawLen, score: 94.0 + Double(chunk.rawLen) - Double(idx), personal: true)
                 }
                 let isFirstSyl = (chunk.segCount == 1)
@@ -1697,16 +1723,9 @@ public final class LocalPinyinEngine {
             }
         }
 
-        var reranked = learning.rerank(
-            candidates: collected,
-            code: canonicalCompact,
-            prevText: prevText,
-            allowLearning: allowLearning,
-            fullConsumeCount: compact.count,
-            prevContext: prevCtx
-        )
+        var reranked = personalization.rank(collected, code: canonicalCompact, fullConsumeCount: compact.count)
         // Speculative anti-pollution safeguard: never allow a speculative phrase to displace a non-speculative Top-1
-        if reranked.count >= 2,
+        if let learning = personalization.store, reranked.count >= 2,
            learning.isSpeculative(code: canonicalCompact, text: reranked[0].text),
            !learning.isPinned(code: canonicalCompact, text: reranked[0].text),
            let firstNonSpecIdx = reranked.firstIndex(where: { !learning.isSpeculative(code: canonicalCompact, text: $0.text) }) {
@@ -1729,7 +1748,7 @@ public final class LocalPinyinEngine {
         rawLetters: String,
         compact: String,
         fuzzyMask: FuzzyRuleMask,
-        allowLearning: Bool
+        personalization: QueryPersonalization
     ) -> [String] {
         var results: [String] = []
         var seen = Set<String>()
@@ -1752,7 +1771,7 @@ public final class LocalPinyinEngine {
                     partsOptions.append([run.text])
                 } else {
                     let lower = run.text.lowercased()
-                    let decoded = decodeLowercaseMixedSegment(lower, fuzzyMask: fuzzyMask, allowLearning: allowLearning)
+                    let decoded = decodeLowercaseMixedSegment(lower, fuzzyMask: fuzzyMask, personalization: personalization)
                     if !decoded.isEmpty {
                         decodedAnyChinese = true
                         partsOptions.append(decoded)
@@ -1787,7 +1806,7 @@ public final class LocalPinyinEngine {
     private func decodeLowercaseMixedSegment(
         _ lower: String,
         fuzzyMask: FuzzyRuleMask,
-        allowLearning: Bool
+        personalization: QueryPersonalization
     ) -> [String] {
         guard !lower.isEmpty else { return [] }
         var out: [String] = []
@@ -1808,7 +1827,7 @@ public final class LocalPinyinEngine {
             for w in lookupExactWords(for: canon, limit: 2) { add(w) }
         }
         if segs.count >= 2 {
-            for composed in composeSentences(segments: segs, maxResults: 2, allowLearning: allowLearning) {
+            for composed in composeSentences(segments: segs, maxResults: 2, personalization: personalization) {
                 add(composed)
             }
         }
@@ -1823,11 +1842,9 @@ public final class LocalPinyinEngine {
     private func queryShuangpin(
         rawCompact: String,
         rawLetters: String = "",
-        prevText: String,
-        prevContext: String = "",
         scheme: PinyinScheme,
         limit: Int,
-        allowLearning: Bool
+        personalization: QueryPersonalization
     ) -> PinyinQueryResult {
         let chars = Array(rawCompact)
         var pairSyllables: [[String]] = []
@@ -1885,7 +1902,7 @@ public final class LocalPinyinEngine {
         var hasShuangpinExact = false
         for (cIdx, segs) in combos.enumerated() {
             let code = segs.joined()
-            for (pIdx, item) in learning.personalTerms(forCompactCode: code, allowLearning: allowLearning).prefix(4).enumerated() {
+            for (pIdx, item) in personalization.terms(code).prefix(4).enumerated() {
                 hasShuangpinExact = true
                 appendCandidate(item.term, consumed: rawCompact.count, score: 132.0 - Double(cIdx) - Double(pIdx), personal: true)
             }
@@ -1911,7 +1928,7 @@ public final class LocalPinyinEngine {
             for (idx, w) in enWords.prefix(2).enumerated() {
                 let guarded = !deliberateMixedCase
                     && MixedInputHelper.isShortASCIIGuarded(code: rawCompact, text: w)
-                    && !learning.isPinned(code: rawCompact, text: w)
+                    && personalization.store?.isPinned(code: rawCompact, text: w) != true
                 let adjusted = guarded ? min(enScore, 88.0) : enScore
                 appendCandidate(w, consumed: rawCompact.count, score: adjusted - Double(idx) * 1.5)
             }
@@ -1920,7 +1937,7 @@ public final class LocalPinyinEngine {
         // 2. Multi-syllable sentence composition
         if primarySegments.count >= 2 {
             for (cIdx, segs) in combos.prefix(4).enumerated() {
-                let composed = composeSentences(segments: segs, maxResults: 1, allowLearning: allowLearning).first ?? ""
+                let composed = composeSentences(segments: segs, maxResults: 1, personalization: personalization).first ?? ""
                 if !composed.isEmpty {
                     appendCandidate(composed, consumed: rawCompact.count, score: 110.0 - Double(cIdx) * 2.0)
                 }
@@ -1931,7 +1948,7 @@ public final class LocalPinyinEngine {
                 let rawLen = pairLengths[0..<endIdx].reduce(0, +)
                 guard rawLen < rawCompact.count else { continue }
                 let prefixCode = primarySegments[0..<endIdx].joined()
-                for (pIdx, item) in learning.personalTerms(forCompactCode: prefixCode, allowLearning: allowLearning).prefix(3).enumerated() {
+                for (pIdx, item) in personalization.terms(prefixCode).prefix(3).enumerated() {
                     appendCandidate(item.term, consumed: rawLen, score: 94.0 + Double(endIdx) - Double(pIdx), personal: true)
                 }
                 let cap = (endIdx == 1) ? 48 : 10
@@ -1954,14 +1971,7 @@ public final class LocalPinyinEngine {
             }
         }
 
-        let reranked = learning.rerank(
-            candidates: collected,
-            code: primaryCompact,
-            prevText: prevText,
-            allowLearning: allowLearning,
-            fullConsumeCount: rawCompact.count,
-            prevContext: prevContext
-        )
+        let reranked = personalization.rank(collected, code: primaryCompact, fullConsumeCount: rawCompact.count)
         let withEmojis = Self.injectEmojiSuggestions(
             into: reranked,
             compactCode: primaryCompact,
@@ -2152,7 +2162,13 @@ public final class LocalPinyinEngine {
 
     // MARK: - T9 (9-Key) Query
 
-    public func queryT9(digits rawDigits: String, selectedSyllable: String? = nil, prevText: String = "", limit: Int = 80) -> PinyinQueryResult {
+    public func queryT9(
+        digits rawDigits: String,
+        selectedSyllable: String? = nil,
+        prevText: String = "",
+        limit: Int = 80,
+        dictionaryOnly: Bool = false
+    ) -> PinyinQueryResult {
         ensureLoaded()
 
         let digits = rawDigits.filter { $0 >= "2" && $0 <= "9" }
@@ -2160,7 +2176,7 @@ public final class LocalPinyinEngine {
             return PinyinQueryResult(segmentedDisplay: "", candidates: [], t9Syllables: [])
         }
 
-        let allowLearning = learning.allowsLearning(code: digits, context: prevText)
+        let personalization = QueryPersonalization(store: dictionaryOnly ? nil : learning, code: digits, prevText: prevText)
         // 1. Collect candidate leading syllables matching prefixes of the digit stream
         var matchedSyllables: [String] = []
         var seenSyl = Set<String>()
@@ -2201,7 +2217,7 @@ public final class LocalPinyinEngine {
         // 2. Direct full T9 multi-char word hits (e.g. 64426 -> nihao -> 你好)
         for (cIdx, bucket) in fullBuckets.enumerated() {
             let code = bucket.compactPinyin
-            for (idx, item) in learning.personalTerms(forCompactCode: code, allowLearning: allowLearning).prefix(3).enumerated() {
+            for (idx, item) in personalization.terms(code).prefix(3).enumerated() {
                 appendCandidate(item.term, consumed: digits.count, score: 122.0 - Double(idx), personal: true)
             }
             for (idx, m) in bucket.entries.prefix(6).enumerated() {
@@ -2231,15 +2247,7 @@ public final class LocalPinyinEngine {
         }
 
         let topDisplay = selectedSyllable ?? matchedSyllables.first ?? digits
-        let prevCtx = LocalLearningStore.trailingHan(prevText, maxLength: 12)
-        let reranked = learning.rerank(
-            candidates: collected,
-            code: topDisplay,
-            prevText: prevText,
-            allowLearning: allowLearning,
-            fullConsumeCount: digits.count,
-            prevContext: prevCtx
-        )
+        let reranked = personalization.rank(collected, code: topDisplay, fullConsumeCount: digits.count)
         let withEmojis = Self.injectEmojiSuggestions(
             into: reranked,
             compactCode: topDisplay,
@@ -2576,12 +2584,12 @@ public final class LocalPinyinEngine {
 
     /// Top-K Beam DP sentence composer supporting full syllables, abbreviated initials, mixed pinyin,
     /// true `weightLog` unigram probabilities, and Wanxiang 2–4 char cross-boundary collocation scoring.
-    private func composeSentences(segments: [String], maxResults: Int, allowLearning: Bool) -> [String] {
+    private func composeSentences(segments: [String], maxResults: Int, personalization: QueryPersonalization) -> [String] {
         let n = segments.count
         guard n >= 2 else { return [] }
 
         if let store = binaryStore {
-            return composeSentencesBinary(segments: segments, maxResults: maxResults, store: store, allowLearning: allowLearning)
+            return composeSentencesBinary(segments: segments, maxResults: maxResults, store: store, personalization: personalization)
         }
 
         let beamWidth = max(4, maxResults)
@@ -2601,7 +2609,7 @@ public final class LocalPinyinEngine {
                     spanOptions.append((word, gain))
                 }
 
-                if let personal = learning.personalTerms(forCompactCode: compact, allowLearning: allowLearning).first {
+                if let personal = personalization.terms(compact).first {
                     addOption(personal.term, gain: Double(span * span) * 15.0 + 22.0)
                 }
                 if let words = exactMap[compact] {
@@ -2657,7 +2665,7 @@ public final class LocalPinyinEngine {
         segments: [String],
         maxResults: Int,
         store: BinaryDictStore,
-        allowLearning: Bool
+        personalization: QueryPersonalization
     ) -> [String] {
         let n = segments.count
         let useBigram = bigramEnabled && store.hasBigram
@@ -2690,7 +2698,7 @@ public final class LocalPinyinEngine {
                 }
 
                 // 1. Personal synced / learned term (strong boost)
-                if let personal = learning.personalTerms(forCompactCode: compact, allowLearning: allowLearning).first {
+                if let personal = personalization.terms(compact).first {
                     addOption(personal.term, unigramScore: -2.0 + Double(span) * 0.6)
                 }
 

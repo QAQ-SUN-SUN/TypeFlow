@@ -417,6 +417,7 @@ private final class NativeKeyboardCanvasView: UIView {
         "&": ["&", "§"]
     ]
 
+    var onKeyTouch: (() -> Void)?
     var onKeyDownFeedback: (() -> Void)?
     var onCommitKey: ((String) -> Void)?
     var onAdaptiveLetterCommitted: ((AdaptiveHitResolution, [Float], String, CGFloat) -> (probs: [Float], confidence: Float, contextSignature: String)?)?
@@ -1032,6 +1033,7 @@ private final class NativeKeyboardCanvasView: UIView {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        onKeyTouch?()
         let now = ProcessInfo.processInfo.systemUptime
         cancelLongPress()
         hideVariantBar()
@@ -1964,6 +1966,7 @@ private final class ClipboardPanelView: UIView, UITableViewDataSource, UITableVi
 
 final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
     // Callbacks wired to KeyboardViewController
+    var onKeyTouch: (() -> Void)?
     var onLetterDownFeedback: (() -> Void)?
     var onCommitLetter: ((String) -> Void)?
     var onCommitSymbol: ((String, Bool) -> Void)?
@@ -2000,6 +2003,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
     var onDismissError: (() -> Void)?
     var onControlCandidate: ((Int, CandidateControlAction) -> Void)?
     var isCandidatePinned: ((Int) -> Bool)?
+    var privateSpaceTitle: String?
     var hasContextForControl: Bool = false
     var onAdaptiveLetterCommitted: ((AdaptiveHitResolution, [Float], String, CGFloat) -> (probs: [Float], confidence: Float, contextSignature: String)?)?
 
@@ -2294,6 +2298,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
         headerContainer.addSubview(candidateControlOverlay)
 
         // 2. Unified 4-row keyboard canvas (covers ALL 4 rows with zero dead pixels!)
+        keyboardCanvas.onKeyTouch = { [weak self] in self?.onKeyTouch?() }
         keyboardCanvas.onKeyDownFeedback = { [weak self] in self?.onLetterDownFeedback?() }
         keyboardCanvas.onCommitKey = { [weak self] key in
             guard let self else { return }
@@ -2742,7 +2747,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
 
         let symTitle = keyboardPage == .letters ? "123" : (isChineseMode ? "拼音" : "ABC")
         let langTitle = isChineseMode ? "中" : "英"
-        let spaceTitle = isChineseMode ? "空格" : "space"
+        let spaceTitle = privateSpaceTitle ?? (isChineseMode ? "空格" : "space")
         let prominent = returnKeyProminent && !hasActiveComposing
         let retTitle = hasActiveComposing ? "确认" : returnKeyTitle
 
@@ -2889,6 +2894,7 @@ final class KeyboardRootView: UIView, UICollectionViewDataSource, UICollectionVi
     }
 
     @objc private func handleCandidateLongPress(_ recognizer: UILongPressGestureRecognizer) {
+        guard privateSpaceTitle == nil else { return }
         guard recognizer.state == .began,
               let cv = recognizer.view as? UICollectionView else { return }
         let pt = recognizer.location(in: cv)
