@@ -48,13 +48,24 @@ class OfflineTest(unittest.TestCase):
 
     def test_desktop_development_versions_match(self):
         root = Path(__file__).resolve().parents[1]
-        mac = plistlib.loads((root / "Resources/Info.plist").read_bytes())["CFBundleShortVersionString"]
+        info = plistlib.loads((root / "Resources/Info.plist").read_bytes())
+        mac = info["CFBundleShortVersionString"]
         windows = ET.parse(root / "windows/TypeFlow.csproj").findtext("./PropertyGroup/Version")
         self.assertEqual(mac, windows)
         self.assertRegex(mac, r"^\d+\.\d+\.\d+$")
         self.assertIn('?? "' + mac + '"', (root / "Sources/TypeFlow/UpdateClient.swift").read_text())
         self.assertIn(': "' + windows + '"', (root / "windows/Core/UpdateManager.cs").read_text())
         self.assertIn("Print :CFBundleShortVersionString", (root / "scripts/package_macos.sh").read_text())
+
+        project = (root / "ios/project.yml").read_text()
+        self.assertIn(f'MARKETING_VERSION: "{mac}"', project)
+        self.assertIn(f'CURRENT_PROJECT_VERSION: "{info["CFBundleVersion"]}"', project)
+        self.assertIn(f'?? "{mac}"', (root / "ios/Shared/UpdateClient.swift").read_text())
+        self.assertIn(f'SERVER_VERSION = "{mac}"', (root / "server/update_manager.py").read_text())
+        for target in ("TypeFlowApp", "TypeFlowKeyboard"):
+            bundle = plistlib.loads((root / "ios" / target / "Info.plist").read_bytes())
+            self.assertEqual(bundle["CFBundleShortVersionString"], "$(MARKETING_VERSION)")
+            self.assertEqual(bundle["CFBundleVersion"], "$(CURRENT_PROJECT_VERSION)")
 
     def test_source_archive(self):
         with tempfile.TemporaryDirectory() as tmp:
