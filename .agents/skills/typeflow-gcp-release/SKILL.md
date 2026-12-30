@@ -5,7 +5,7 @@ description: 处理 TypeFlow 的 GCP Cloud Build Linux 测试、Windows 标签�
 
 # TypeFlow 构建与发布
 
-从仓库根目录执行命令。先核对 [AGENTS.md](../../../AGENTS.md) 和[维护者说明](../../../使用说明.md#tag-release)。GitHub 保存代码、标签、排队草稿和发布附件。两台构建机各自轮询同一源标签。Windows 负责本地打包与独立的 Server 云端验证，Mac 并行构建 macOS 和 iOS。以仓库 `ci/` 中的实现为准。
+从仓库根目录执行命令。先核对 [AGENTS.md](../../../AGENTS.md) 和[维护者说明](../../../使用说明.md#tag-release)。GitHub 保存代码、标签、排队草稿和发布附件。两台构建机各自轮询同一源标签。Windows 只负责 Windows 本地打包。Mac 构建 macOS 和 iOS，并独立发起 Server 云端验证和发布。以仓库 `ci/` 中的实现为准。
 
 ## 按用户意图选一个入口
 
@@ -37,13 +37,13 @@ description: 处理 TypeFlow 的 GCP Cloud Build Linux 测试、Windows 标签�
 
 1. 确认用户要求正式发布该版本。执行 `git fetch origin` 和 `git rev-parse origin/main`，记录完整 SHA。核对待发布 PR 已合入、版本和升级说明匹配、相应测试通过。检查下方 Windows 任务和 GCP 配置，确认 Windows 和 Mac 均已重新安装新版后台副本，并更新中转主机。首次安装按当时的标签建立基线，重装保留历史。某端离线仅影响该机负责的任务。
 2. 仓库约定新标签为小写 `v` 加三段数字。按已核对的完整 SHA 创建附注标签，例如 `git tag -a vX.Y.Z <SHA> -m "TypeFlow vX.Y.Z"`。复核 `git rev-parse "vX.Y.Z^{commit}"` 一致后，只执行 `git push origin refs/tags/vX.Y.Z`。若推送响应中断，先查远端实际状态。不要同时创建草稿。
-3. 沿同一 SHA 跟进。Windows 本地回归并打包 EXE 和双架构 TSF，使用原始标签并维护 Latest。Server 单独经 Cloud Build 验证 Rime 与服务端，使用 `server-vX.Y.Z`，不改变 main 部署定时器。Mac 独立执行 Swift 测试和通用包构建、未签名 IPA 构建与校验，分别使用 `macos-vX.Y.Z`、`ios-vX.Y.Z`。派生标签由构建程序创建。逐端报告已发布、失败或等待状态。
+3. 沿同一 SHA 跟进。Windows 本地回归并打包 EXE 和双架构 TSF，使用原始标签并维护 Latest。Mac 单独提交 Server 到 Cloud Build 验证 Rime 与服务端，使用 `server-vX.Y.Z`，不改变 main 部署定时器。Mac 独立执行 Swift 测试和通用包构建、未签名 IPA 构建与校验，分别使用 `macos-vX.Y.Z`、`ios-vX.Y.Z`。派生标签由构建程序创建。逐端报告已发布、失败或等待状态。
 
 ## 定位阻塞点
 
-- **Windows** 在指定构建机执行 `Get-ScheduledTaskInfo -TaskName TypeFlowReleaseTags`。查看 `%LOCALAPPDATA%\TypeFlowRelease\build\` 下的 `tag-state.json`、`tag-worker.log`。用 `python "$env:LOCALAPPDATA\TypeFlowRelease\ci\watch_tags.py" --dry-run` 预览。每五分钟检查，首次安装跳过历史标签。任务返回 0 也可能没有待办。首次基线和旧状态不会自动重排。按端查看 `published`、`existing`、`failed`。失败间隔一小时，最多三次。修复后确认任务空闲、草稿可安全续传、标签未变，获准才用 `--retry vX.Y.Z --platform windows` 或 `--retry vX.Y.Z --platform server` 替代 `--dry-run`。云端提交结果不明时先查 Cloud Build，避免重复计费。旧版标签自动草稿须先核对原提交、三个 Windows 附件与发布意图，仅在获明确发布授权后用 `python ci/windows_queue.py vX.Y.Z --resume-windows` 发布 Windows。
-- **GCP** 缺少 Google Cloud CLI 或有效配置时，Server 保留待办，Windows 仍可正常打包发布。查实际执行副本的 `build/ci-settings.json` 及 `TYPEFLOW_GCP_PROJECT`、`TYPEFLOW_CI_BUCKET` 覆盖值。由 [cloud_check.py](../../../ci/cloud_check.py) 仅归档提交中允许的文件，专用账号运行 [cloudbuild.yaml](../../../ci/cloudbuild.yaml)。从 Windows 日志取构建 ID，执行 `gcloud builds describe <ID> --project=<项目> --region=us-central1` 和 `gcloud builds log <ID> --project=<项目> --region=us-central1`。确认 `linux-tests` 和整体状态，不能仅凭最近一条成功记录推断。上传到私有桶的 `source/`，核对两天清理规则。600 秒超时不能保证免费。不要输出令牌、上传工作区或自动升级计费。
-- **Mac** 用 `launchctl print "gui/$(id -u)/local.typeflow.build"` 检查用户任务，查看 `~/Library/Application Support/TypeFlowBuild/worker.log`。同目录的 `apple-tags.json` 逐端记录进度。登录或唤醒后可补处理，失败约一小时后自动重试。仅在获准补发历史基线或重试失败、中断记录且标签未变时执行 `python3 "$HOME/Library/Application Support/TypeFlowBuild/mac_worker.py" --retry macos vX.Y.Z`，iOS 把 `macos` 改为 `ios`。开发包 `dev-<SHA>` 仅在本机。安装或更新两端后台任务会改变机器配置，按维护者说明和已获授权执行，仓库更新不会自动替换已安装副本。
+- **Windows** 在指定构建机执行 `Get-ScheduledTaskInfo -TaskName TypeFlowReleaseTags`。查看 `%LOCALAPPDATA%\TypeFlowRelease\build\` 下的 `tag-state.json`、`tag-worker.log`。用 `python "$env:LOCALAPPDATA\TypeFlowRelease\ci\watch_tags.py" --dry-run` 预览。每五分钟检查，首次安装跳过历史标签。任务返回 0 也可能没有待办。首次基线和旧状态不会自动重排。按端查看 `published`、`existing`、`failed`。失败间隔一小时，最多三次。修复后确认任务空闲、草稿可安全续传、标签未变，获准才用 `--retry vX.Y.Z --platform windows` 替代 `--dry-run`。云端提交结果不明时先查 Cloud Build，避免重复计费。旧版标签自动草稿须先核对原提交、三个 Windows 附件与发布意图，仅在获明确发布授权后用 `python ci/windows_queue.py vX.Y.Z --resume-windows` 发布 Windows。
+- **GCP** 缺少 Google Cloud CLI 或有效配置时，Server 保留待办，Windows 仍可正常打包发布。核对 Mac 的 `~/Library/Application Support/TypeFlowBuild/build/ci-settings.json`、当前用户的 gcloud 登录和启动环境。迁移时重装两端任务，旧 Windows 任务仍可提交同一云构建，推下个标签前必须停用或更新它。由 [cloud_check.py](../../../ci/cloud_check.py) 仅归档提交中允许的文件，专用账号运行 [cloudbuild.yaml](../../../ci/cloudbuild.yaml)。从 Mac 的 `worker.log` 取构建 ID，执行 `gcloud builds describe <ID> --project=<项目> --region=us-central1` 和 `gcloud builds log <ID> --project=<项目> --region=us-central1`。确认 `linux-tests` 和整体状态，不能仅凭最近一条成功记录推断。上传到私有桶的 `source/`，核对两天清理规则。600 秒超时不能保证免费。不要输出令牌、上传工作区或自动升级计费。
+- **Mac** 用 `launchctl print "gui/$(id -u)/local.typeflow.build"` 检查用户任务，查看 `~/Library/Application Support/TypeFlowBuild/worker.log`。同目录的 `apple-tags.json` 逐端记录进度。登录或唤醒后可补处理，失败约一小时后自动重试。仅在获准补发历史基线或重试失败、中断记录且标签未变时执行 `python3 "$HOME/Library/Application Support/TypeFlowBuild/mac_worker.py" --retry macos vX.Y.Z`，iOS 或服务端分别换成 `ios` 或 `server`。迁移时历史服务端版本不自动回补。若 `server-<标签>-<提交>/linux-gate` 表示已提交但结果不明，先查原构建，禁止盲目重试。开发包 `dev-<SHA>` 仅在本机。安装或更新两端后台任务会改变机器配置，按维护者说明和已获授权执行，仓库更新不会自动替换已安装副本。
 
 ## 验收并汇报
 
