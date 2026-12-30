@@ -8,7 +8,6 @@ import Foundation
 public enum LocalPrivacyRedactor {
     private static let sensitiveAppBundleIDs: Set<String> = [
         "com.apple.keychainaccess",
-        "com.apple.systempreferences",
         "com.apple.Passwords",
         "com.1password.1password",
         "com.agilebits.onepassword7",
@@ -65,15 +64,24 @@ public enum LocalPrivacyRedactor {
 #endif
     }
 
+    enum InputPolicy {
+        case blocked, localOnly, standard
+    }
+
+    // System Settings has ordinary search fields. Secure input always takes precedence.
+    static func inputPolicy(bundleID: String?, secureInput: Bool = isSecureInputActive()) -> InputPolicy {
+        guard !secureInput else { return .blocked }
+        let id = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if id == "com.apple.systempreferences" { return .localOnly }
+        if sensitiveAppBundleIDs.contains(where: { $0.lowercased() == id })
+            || id.contains("1password") || id.contains("bitwarden") || id.contains("keepass") {
+            return .blocked
+        }
+        return .standard
+    }
+
     public static func isSensitiveApp(bundleID: String?) -> Bool {
-        guard let bid = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines), !bid.isEmpty else {
-            return false
-        }
-        let lower = bid.lowercased()
-        if sensitiveAppBundleIDs.contains(where: { $0.lowercased() == lower }) {
-            return true
-        }
-        return lower.contains("1password") || lower.contains("bitwarden") || lower.contains("keepass")
+        inputPolicy(bundleID: bundleID, secureInput: false) != .standard
     }
 
     public static func isSensitive(text: String, contextHint: String = "") -> Bool {
@@ -157,7 +165,7 @@ public enum LocalPrivacyRedactor {
     }
 
     public static func shouldDropEvent(fields: [String], contextHint: String = "", bundleID: String? = nil) -> Bool {
-        if isSecureInputActive() || isSensitiveApp(bundleID: bundleID) {
+        if inputPolicy(bundleID: bundleID) != .standard {
             return true
         }
         for f in fields where !f.isEmpty {

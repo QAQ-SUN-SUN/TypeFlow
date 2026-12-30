@@ -230,7 +230,8 @@ public final class TypeFlowInputController: IMKInputController {
 
     public override func commitComposition(_ sender: Any!) {
         if let client = sender as? (IMKTextInput & NSObjectProtocol) {
-            flushRimeCompositionIfNeeded(client: client, commit: true)
+            let policy = LocalPrivacyRedactor.inputPolicy(bundleID: client.bundleIdentifier())
+            flushRimeCompositionIfNeeded(client: client, commit: policy != .blocked)
         }
         super.commitComposition(sender)
         resetTransientState()
@@ -328,7 +329,7 @@ public final class TypeFlowInputController: IMKInputController {
         passthroughPrefix = nil
         guard RimeEngine.shared.beginTyping(waitForKey: event.type == .keyDown) else {
             if event.type == .keyDown, !wasComposingInRime, ConfigStore.shared.config.enableLocalRime,
-               !LocalPrivacyRedactor.shouldDropEvent(fields: [], bundleID: client.bundleIdentifier()),
+               LocalPrivacyRedactor.inputPolicy(bundleID: client.bundleIdentifier()) != .blocked,
                let letter = PassthroughPrefix.letter(event.characters, flags: event.modifierFlags) {
                 passthroughPrefix = PassthroughPrefix(previous: previousPrefix, letter: letter,
                                                        selection: client.selectedRange(), time: event.timestamp)
@@ -339,11 +340,15 @@ public final class TypeFlowInputController: IMKInputController {
             return false
         }
         defer { RimeEngine.shared.endTyping() }
-        if LocalPrivacyRedactor.shouldDropEvent(fields: [], bundleID: client.bundleIdentifier()) {
+        let policy = LocalPrivacyRedactor.inputPolicy(bundleID: client.bundleIdentifier())
+        if policy == .blocked {
             flushRimeCompositionIfNeeded(client: client, commit: false)
             resetTransientState()
             return false
         }
+
+        // The shadow buffer is fallback input for AI transforms, never for local composition.
+        defer { if policy == .localOnly { shadowBuffer = "" } }
 
         if event.type == .flagsChanged {
             automaticTask?.cancel()
@@ -401,7 +406,7 @@ public final class TypeFlowInputController: IMKInputController {
         let config = ConfigStore.shared.config
         var flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
 
-        if config.convertHotkey.matches(event: event) {
+        if policy == .standard && config.convertHotkey.matches(event: event) {
             resetTypingContext()
             capitalizedWord.reset()
             triggerTransform(action: .convert, client: client)
@@ -409,7 +414,7 @@ public final class TypeFlowInputController: IMKInputController {
         }
 
         // Option + Shift + Return -> Polish
-        if flags == [.option, .shift] && (event.keyCode == 36 || event.keyCode == 76) {
+        if policy == .standard && flags == [.option, .shift] && (event.keyCode == 36 || event.keyCode == 76) {
             resetTypingContext()
             capitalizedWord.reset()
             triggerTransform(action: .polish, client: client)
@@ -417,7 +422,7 @@ public final class TypeFlowInputController: IMKInputController {
         }
 
         // Control + Option + Return -> Translate
-        if flags == [.control, .option] && (event.keyCode == 36 || event.keyCode == 76) {
+        if policy == .standard && flags == [.control, .option] && (event.keyCode == 36 || event.keyCode == 76) {
             resetTypingContext()
             capitalizedWord.reset()
             triggerTransform(action: .translate, client: client)
@@ -620,7 +625,7 @@ public final class TypeFlowInputController: IMKInputController {
                     return true
                 }
                 numericPunctuation.observe(nil)
-                if isChinese && (config.enableLocalLearning || config.enableLearningUpload) {
+                if policy == .standard && isChinese && (config.enableLocalLearning || config.enableLearningUpload) {
                     trackDraftDeletion(event, flags: flags, client: client)
                 }
                 if wasComposingInRime && currentDisplayedCandidates.contains(where: {
@@ -754,6 +759,7 @@ public final class TypeFlowInputController: IMKInputController {
                     }
                 }
 
+                if policy == .localOnly && !isChinese && !wasComposingInRime { return false }
                 if !isChinese && !wasComposingInRime && !config.isDeveloperApp(bundleID: bundleID) {
                     return handleEnglish(event, client: client, pendingSpace: pendingSpace)
                 }
@@ -1801,6 +1807,7 @@ public final class TypeFlowInputController: IMKInputController {
             hud.model.onSelectCandidate = { displayIdx in
                 guard let self, let client, self.rimeSessionID != 0, self.wasComposingInRime,
                       self.lastRimeSnapshot == snap, self.currentRerankedIndexMap == idxMap,
+                      LocalPrivacyRedactor.inputPolicy(bundleID: client.bundleIdentifier()) != .blocked,
                       idxMap.indices.contains(displayIdx)
                 else { return }
                 if LocalCandidateReranker.shared.isBlocked(code: snap.preedit, text: displayItems[displayIdx].text) {
@@ -1987,6 +1994,7 @@ public final class TypeFlowInputController: IMKInputController {
     }
 
     private func observePassthrough(_ event: NSEvent, client: IMKTextInput & NSObjectProtocol) {
+        guard !LocalPrivacyRedactor.isSensitiveApp(bundleID: client.bundleIdentifier()) else { return }
         let prior = shadowBuffer
         updateShadowBuffer(with: event)
         let config = ConfigStore.shared.config

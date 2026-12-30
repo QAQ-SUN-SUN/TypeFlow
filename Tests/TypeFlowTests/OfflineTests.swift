@@ -91,6 +91,28 @@ final class OfflineTests: XCTestCase {
         XCTAssertLessThan(meanMs, 1)
     }
 
+    func testSystemSettingsAllowsOnlyLocalComposition() {
+        var config = TypeFlowConfig.default
+        config.enableLocalLearning = true
+        config.enableLearningUpload = true
+        for id in ["com.apple.systempreferences", "  com.apple.SystemPreferences\n"] {
+            XCTAssertEqual(LocalPrivacyRedactor.inputPolicy(bundleID: id, secureInput: false), .localOnly)
+            XCTAssertEqual(LocalPrivacyRedactor.inputPolicy(bundleID: id, secureInput: true), .blocked)
+            XCTAssertTrue(LocalPrivacyRedactor.isSensitiveApp(bundleID: id))
+            XCTAssertTrue(LocalPrivacyRedactor.shouldDropEvent(fields: ["jianpan", "键盘"], bundleID: id))
+            XCTAssertFalse(config.permitsLearning([], bundleID: id)) // Rime private mode
+            XCTAssertFalse(config.permitsLearning(["jianpan", "键盘"], bundleID: id))
+        }
+    }
+
+    func testLocalCompositionStillRespectsSecureInputAndPasswordManagers() {
+        for id in ["com.apple.Passwords", "com.apple.KeychainAccess", "com.1password.1password", "com.bitwarden.desktop"] {
+            XCTAssertEqual(LocalPrivacyRedactor.inputPolicy(bundleID: id, secureInput: false), .blocked)
+        }
+        XCTAssertEqual(LocalPrivacyRedactor.inputPolicy(bundleID: "com.apple.TextEdit", secureInput: true), .blocked)
+        XCTAssertEqual(LocalPrivacyRedactor.inputPolicy(bundleID: "com.apple.TextEdit", secureInput: false), .standard)
+    }
+
     func testPrivateFieldsStayLocal() {
         for field in ["123456", "验证码 345678", "test@example.org", "13800138000",
                       "4111 1111 1111 1111", "11010519491231002X", "望京路8号楼",

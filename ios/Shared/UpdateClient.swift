@@ -67,7 +67,7 @@ public final class UpdateClient {
     }
 
     public static var currentAppVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.4"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.5"
     }
 
     public func checkForUpdates(
