@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -12,6 +13,7 @@ import threading
 import time
 import traceback
 
+import cloud_check
 import release
 from release import (API, APPLE, GUIDE, META, REPO, URL, WIN, digest, gh, metadata,
                      parse_request, verify, verify_job_tag)
@@ -29,6 +31,7 @@ def notify(message):
 
 
 PACKAGES = dict(zip(("macos", "ios"), APPLE))
+PLATFORMS = (*PACKAGES, "server")
 
 
 def compile_apple(sha, tag, folder, platform=None):
@@ -138,16 +141,57 @@ def save_tags(state):
 def initialize_tags():
     path = HOME / "apple-tags.json"
     if not path.exists():
-        save_tags({tag: dict(sha=sha, **{p: {"status": "baseline"} for p in PACKAGES})
+        save_tags({tag: dict(sha=sha, **{p: {"status": "baseline"} for p in PLATFORMS})
                    for tag, sha in release.remote_tags().items()})
 
 
-def build_platform(platform, tag, sha, tip):
+def server_settings(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        project, bucket = data["project"], data["bucket"]
+        if (re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project)
+                and re.fullmatch(r"gs://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket)):
+            return dict(project=project, bucket=bucket)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def prepare_server(tag, sha, folder, cache, retry):
+    gate = folder / "linux-gate"
+    passed = gate.exists() and gate.read_text() == sha
+    if not passed:
+        if gate.exists() and not retry:
+            raise ValueError("Inspect the previous Cloud Build before explicit --retry server " + tag)
+        settings = server_settings(HOME / "build/ci-settings.json")
+        if not settings or not shutil.which(cloud_check.CLOUD):
+            if retry:
+                raise ValueError("Server retry requires gcloud and valid CI settings")
+            print("Waiting for gcloud and valid CI settings:", tag)
+            return False
+        target = release.platform_tag("server", tag)
+        if target in release.remote_tags(target) or any(r["tag_name"] == target for r in release.release_list()):
+            raise ValueError("Existing server tag or release without a local Linux gate")
+        release.verify_tag(tag, sha)
+        folder.mkdir(parents=True, exist_ok=True)
+        # A lost submit response can still mean a billable build. Never resubmit automatically.
+        gate.write_text("started")
+        cloud_check.check(sha, repo=cache, settings=settings)
+        gate.write_text(sha)
+    (folder / GUIDE).write_bytes(subprocess.check_output(["git", "show", sha + ":使用说明.md"], cwd=cache))
+    return True
+
+
+def build_platform(platform, tag, sha, tip, *, retry=False):
     cache = HOME / "main.git"
     run("git", "merge-base", "--is-ancestor", sha, tip, cwd=cache)
     release.verify_tag(tag, sha)
     folder = HOME / f"{platform}-{tag}-{sha}"
-    compile_apple(sha, tag, folder, platform)
+    if platform == "server":
+        if not prepare_server(tag, sha, folder, cache, retry):
+            return False
+    else:
+        compile_apple(sha, tag, folder, platform)
     # Check current upstream history again, using separate refs for concurrent fetches.
     ref = "refs/typeflow/" + platform
     run("git", "fetch", "-q", "--no-tags", "--no-write-fetch-head", URL,
@@ -155,10 +199,14 @@ def build_platform(platform, tag, sha, tip):
     run("git", "merge-base", "--is-ancestor", sha, ref, cwd=cache)
     release.verify_tag(tag, sha)
     release.publish_platform(platform, tag, sha, folder)
+    return True
 
 
 def poll(tip, tags, releases, retry=None):
     state = json.loads((HOME / "apple-tags.json").read_text(encoding="utf-8"))
+    # Upgraded installations must never bill for a tag previously observed by Apple.
+    for record in state.values():
+        record.setdefault("server", {"status": "baseline"})
     # The Windows-only release uses the source tag too. Only a combined release
     # or a legacy queue reservation prevents independent Apple uploads.
     combined = {r["tag_name"] for r in releases if r["tag_name"] in tags
@@ -169,14 +217,14 @@ def poll(tip, tags, releases, retry=None):
     if retry:
         platform, tag = retry
         record = state.get(tag)
-        if (not record or record["sha"] != tags.get(tag) or tag in combined
+        if (not record or record["sha"] != tags.get(tag) or tag in legacy
                 or release.platform_tag(platform, tag) in published
                 or record[platform]["status"] not in ("baseline", "failed", "running")):
             raise ValueError("Expected an unchanged historical or failed platform tag")
     for tag, sha in tags.items():
         if tag not in state and not retry:
             status = "existing" if tag in legacy else "new"
-            state[tag] = dict(sha=sha, **{p: {"status": status} for p in PACKAGES})
+            state[tag] = dict(sha=sha, **{p: {"status": status} for p in PLATFORMS})
     save_tags(state)
     lock = threading.Lock()
 
@@ -204,7 +252,12 @@ def poll(tip, tags, releases, retry=None):
                 save_tags(state)
             try:
                 print("Building", platform, tag, sha, flush=True)
-                build_platform(platform, tag, sha, tip)
+                if not build_platform(platform, tag, sha, tip, retry=bool(retry)):
+                    with lock:
+                        job.clear()
+                        job.update(status="waiting")
+                        save_tags(state)
+                    continue
             except Exception:
                 with lock:
                     job.update(status="failed", after=time.time() + 3600)
@@ -223,8 +276,8 @@ def poll(tip, tags, releases, retry=None):
     if retry:
         worker(platform)
     else:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            list(pool.map(worker, PACKAGES))
+        with ThreadPoolExecutor(max_workers=len(PLATFORMS)) as pool:
+            list(pool.map(worker, PLATFORMS))
     return any(record["sha"] == tip and any(record[p]["status"] in ("published", "failed", "running")
                                             for p in PACKAGES) for record in state.values())
 
@@ -235,8 +288,8 @@ def main():
     parser.add_argument("--retry", nargs=2, metavar=("PLATFORM", "TAG"))
     args = parser.parse_args()
     retry = tuple(args.retry) if args.retry else None
-    if retry and retry[0] not in PACKAGES:
-        parser.error("Expected macos or ios")
+    if retry and retry[0] not in PLATFORMS:
+        parser.error("Expected macos, ios or server")
     HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (HOME / "worker.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

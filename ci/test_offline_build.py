@@ -79,6 +79,23 @@ class OfflineTest(unittest.TestCase):
             self.assertTrue(all(f.endswith((".py", ".c", ".h", ".yaml", ".modulemap")) for f in files))
             self.assertNotIn("server/config.json", files)
 
+    def test_cloud_gate_archives_only_pinned_sources_from_bare_cache(self):
+        settings = dict(project="test-project", bucket="gs://test-bucket")
+        sha = "a" * 40
+        cache = Path("main.git")
+        with patch.object(cloud_check.subprocess, "run") as run:
+            cloud_check.check(sha, repo=cache, settings=settings)
+        archive, submit = run.call_args_list
+        self.assertEqual(archive.kwargs, dict(cwd=cache, check=True))
+        self.assertEqual(archive.args[0][:3], ["git", "archive", "-o"])
+        self.assertEqual(archive.args[0][4:], [sha, "--", *cloud_check.SOURCES])
+        command = submit.args[0]
+        self.assertEqual(command[:4], [cloud_check.CLOUD, "builds", "submit", archive.args[0][3]])
+        self.assertEqual(command[command.index("--config") + 1], Path(cloud_check.__file__).with_name("cloudbuild.yaml"))
+        self.assertIn("gs://test-bucket/source", command)
+        self.assertIn("test-project", command)
+        self.assertTrue(submit.kwargs["check"])
+
     def test_launch_agent(self):
         plist = plistlib.loads(plistlib.dumps(install_mac.config()))
         self.assertTrue(plist["RunAtLoad"])

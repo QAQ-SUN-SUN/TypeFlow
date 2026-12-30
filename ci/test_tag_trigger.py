@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
-import threading
 import unittest
 from unittest.mock import patch
 
@@ -21,7 +20,6 @@ class TagTriggerTest(unittest.TestCase):
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.path = self.root / "state.json"
-        self.ready = stack.enter_context(patch.object(watch_tags, "server_ready", return_value=True))
 
     def test_offline_new_tags_only_once(self):
         remote = {"v0.1.0": "a" * 40}
@@ -40,9 +38,7 @@ class TagTriggerTest(unittest.TestCase):
             watch_tags.poll(self.path)
             remote["v1.1.0"] = "d" * 40
             watch_tags.poll(self.path)
-            self.assertEqual(queue.call_count, 2)
-            for platform in watch_tags.PLATFORMS:
-                queue.assert_any_call(platform, "v1.1.0", "c" * 40, retry=False)
+            queue.assert_called_once_with("windows", "v1.1.0", "c" * 40, retry=False)
 
     def test_retries_bounded_and_retarget_blocked(self):
         remote = {}
@@ -60,62 +56,38 @@ class TagTriggerTest(unittest.TestCase):
                 watch_tags.poll(self.path)
             clock.return_value = 50000
             watch_tags.poll(self.path)
-            self.assertEqual(queue.call_count, 6)
+            self.assertEqual(queue.call_count, 3)
             remote["v1.1.1"] = "e" * 40
             with self.assertRaises(ValueError):
-                watch_tags.poll(self.path, retry="v1.1.1", platform="server")
+                watch_tags.poll(self.path, retry="v1.1.1", platform="windows")
             remote["v1.1.1"] = "a" * 40
             queue.side_effect = None
-            watch_tags.poll(self.path, retry="v1.1.1", platform="server")
+            watch_tags.poll(self.path, retry="v1.1.1", platform="windows")
             state = json.loads(self.path.read_text())["v1.1.1"]
-            self.assertEqual(state["server"]["status"], "published")
-            self.assertEqual(state["windows"]["status"], "failed")
+            self.assertEqual(state["windows"]["status"], "published")
+            self.assertNotIn("server", state)
 
-    def test_independent_parallel_tasks_and_legacy_state(self):
-        barrier = threading.Barrier(2)
-
-        def build(platform, tag, sha, retry):
-            barrier.wait(timeout=3)
-            if platform == "windows":
-                raise RuntimeError("native build failed")
-
+    def test_legacy_windows_state_keeps_server_history_without_resubmitting(self):
         old = {f"v1.0.{i}": dict(status=status, sha="a" * 40) for i, status in
                enumerate(("queued", "running", "existing", "baseline", "failed"))}
+        tag = "v2.0.0"
+        server = dict(status="failed", attempts=1)
+        old[tag] = dict(sha="b" * 40, windows=dict(status="new"), server=server)
         self.path.write_text(json.dumps(old))
         tags = {tag: row["sha"] for tag, row in old.items()}
-        tags["v2.0.0"] = "b" * 40
-        with patch.object(watch_tags, "remote_tags", return_value=tags), \
-                patch.object(watch_tags, "release_list", return_value=[]), \
-                patch.object(watch_tags, "checked_main"), patch.object(watch_tags.traceback, "print_exc"), \
-                patch.object(watch_tags, "run_platform", side_effect=build) as run:
-            with self.assertRaises(RuntimeError):
-                watch_tags.poll(self.path)
-            self.assertEqual(run.call_count, 2)
-            state = json.loads(self.path.read_text())
-            current = state.pop("v2.0.0")
-            self.assertEqual(old, state)
-            self.assertEqual(current["server"]["status"], "published")
-            self.assertEqual(current["windows"]["status"], "failed")
-            run.side_effect = None
-            watch_tags.poll(self.path, retry="v2.0.0", platform="windows")
-            self.assertEqual(run.call_count, 3)
-            run.assert_called_with("windows", "v2.0.0", "b" * 40, retry=True)
-
-    def test_missing_cloud_config_only_defers_server(self):
-        self.path.write_text("{}")
-        tag = "v1.0.0"
-        tags = {tag: "b" * 40}
         with patch.object(watch_tags, "remote_tags", return_value=tags), \
                 patch.object(watch_tags, "release_list", return_value=[]), \
                 patch.object(watch_tags, "checked_main"), patch.object(watch_tags, "run_platform") as run:
-            self.ready.return_value = False
             watch_tags.poll(self.path)
+            watch_tags.poll(self.path)
+            with self.assertRaises(ValueError):
+                watch_tags.poll(self.path, retry=tag, platform="server")
             run.assert_called_once_with("windows", tag, tags[tag], retry=False)
-            self.assertEqual(json.loads(self.path.read_text())[tag]["server"], {"status": "new"})
-            self.ready.return_value = True
-            watch_tags.poll(self.path)
-            run.assert_called_with("server", tag, tags[tag], retry=False)
-            self.assertEqual(run.call_count, 2)
+            state = json.loads(self.path.read_text())
+            self.assertEqual(state[tag]["server"], server)
+            self.assertEqual(state[tag]["windows"]["status"], "published")
+            self.assertEqual(state.pop(tag)["sha"], old.pop(tag)["sha"])
+            self.assertEqual(state, old)
 
     def test_real_git_push_and_delayed_build(self):
         # Use a real local Git remote so peeling and ancestry are not simulated.

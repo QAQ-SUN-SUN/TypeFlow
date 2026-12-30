@@ -7,6 +7,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+import install_mac
 import mac_worker as worker
 import release
 from test_offline_build import request
@@ -27,12 +28,127 @@ class AppleReleaseTest(unittest.TestCase):
         self.run = stack.enter_context(patch.object(worker, "run"))
         self.publish = stack.enter_context(patch.object(release, "publish_platform"))
 
+        self.config = self.home / "build/ci-settings.json"
+        self.settings = {"project": "test-project", "bucket": "gs://test-bucket"}
+        self.gate = self.home / f"server-{self.tag}-{self.sha}/linux-gate"
+        self.check = stack.enter_context(patch.object(worker.cloud_check, "check"))
+        self.show = stack.enter_context(patch.object(worker.subprocess, "check_output", return_value=b"pinned"))
+        self.releases = stack.enter_context(patch.object(release, "release_list", return_value=[]))
+        self.which = stack.enter_context(patch.object(worker.shutil, "which", return_value="/bin/gcloud"))
+
+    def configure(self):
+        self.config.parent.mkdir(exist_ok=True)
+        self.config.write_text(json.dumps(self.settings))
+
     def state(self):
         return json.loads((self.home / "apple-tags.json").read_text())[self.tag]
 
     def new(self):
         worker.initialize_tags()
         self.tags[self.tag] = self.sha
+
+    def test_server_migration_does_not_requeue_apple_history(self):
+        self.configure()
+        self.tags[self.tag] = self.sha
+        old = dict(sha=self.sha, macos=dict(status="published"), ios=dict(status="published"))
+        worker.save_tags({self.tag: old})
+        worker.initialize_tags()
+        worker.poll(self.sha, self.tags, [])
+        self.assertEqual(self.state(), dict(old, server=dict(status="baseline")))
+        self.check.assert_not_called()
+        self.publish.assert_not_called()
+
+    def test_invalid_or_missing_server_settings_leave_apple_independent(self):
+        self.new()
+        self.config.parent.mkdir()
+        with patch.object(worker, "compile_apple"):
+            for text in ("{", "[]", '{"project": "test-project", "bucket": "gs://test/path"}'):
+                self.config.write_text(text)
+                worker.poll(self.sha, self.tags, [])
+            self.configure()
+            self.which.return_value = None
+            worker.poll(self.sha, self.tags, [])
+            self.assertEqual(self.state()["server"], {"status": "waiting"})
+            self.check.assert_not_called()
+            self.assertCountEqual([c.args[0] for c in self.publish.call_args_list], ["ios", "macos"])
+            self.which.return_value = "/bin/gcloud"
+            worker.poll(self.sha, self.tags, [])
+        self.check.assert_called_once_with(self.sha, repo=self.home / "main.git", settings=self.settings)
+        self.show.assert_called_once_with(["git", "show", self.sha + ":使用说明.md"], cwd=self.home / "main.git")
+        self.assertEqual(self.gate.read_text(), self.sha)
+        self.assertEqual((self.gate.parent / release.GUIDE).read_bytes(), b"pinned")
+        self.assertEqual(self.state()["server"]["status"], "published")
+
+    def test_server_timeout_does_not_block_apple_or_repeat_charge(self):
+        self.new()
+        self.configure()
+        apple = threading.Barrier(3)
+        def fail(*args, **kwargs):
+            apple.wait(5)
+            raise TimeoutError
+        self.check.side_effect = fail
+        with patch.object(worker, "compile_apple", side_effect=lambda *args: apple.wait(5)):
+            worker.poll(self.sha, self.tags, [])
+        self.assertEqual(self.state()["server"]["status"], "failed")
+        self.assertCountEqual([c.args[0] for c in self.publish.call_args_list], ["macos", "ios"])
+        self.assertEqual(self.gate.read_text(), "started")
+        with patch.object(worker.time, "time", return_value=10**10):
+            worker.poll(self.sha, self.tags, [])
+        self.assertEqual(self.check.call_count, 1)
+        self.check.side_effect = None
+        worker.poll(self.sha, self.tags, [], ("server", self.tag))
+        self.assertEqual(self.check.call_count, 2)
+        self.assertEqual(self.state()["server"]["status"], "published")
+
+    def test_server_upload_retry_reuses_successful_gate(self):
+        self.new()
+        self.configure()
+        self.publish.side_effect = ConnectionError
+        with self.assertRaises(ConnectionError):
+            worker.build_platform("server", self.tag, self.sha, self.sha)
+        self.publish.side_effect = None
+        self.which.return_value = None
+        worker.build_platform("server", self.tag, self.sha, self.sha)
+        self.assertEqual(self.check.call_count, 1)
+        self.assertEqual(self.publish.call_count, 2)
+
+    def test_existing_server_draft_or_tag_blocks_cloud_without_gate(self):
+        self.new()
+        self.configure()
+        target = "server-" + self.tag
+        self.releases.return_value = [dict(tag_name=target, draft=True)]
+        with self.assertRaises(ValueError):
+            worker.build_platform("server", self.tag, self.sha, self.sha)
+        self.releases.return_value = []
+        self.tags[target] = self.sha
+        with self.assertRaises(ValueError):
+            worker.build_platform("server", self.tag, self.sha, self.sha)
+        self.check.assert_not_called()
+        self.publish.assert_not_called()
+
+    def test_server_rechecks_source_tag_after_cloud_success(self):
+        self.new()
+        self.configure()
+        self.check.side_effect = lambda *args, **kwargs: self.tags.clear()
+        with self.assertRaises(ValueError):
+            worker.build_platform("server", self.tag, self.sha, self.sha)
+        self.publish.assert_not_called()
+
+    def test_installer_copies_reviewed_gate_and_preserves_valid_config(self):
+        source = self.home / "checkout"
+        ci = source / "ci"
+        ci.mkdir(parents=True)
+        for name in ("mac_worker.py", "release.py", "cloud_check.py", "cloudbuild.yaml"):
+            (ci / name).write_text(name)
+        settings = source / "build/ci-settings.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps(dict(self.settings, ignored=True)))
+        install_mac.install_files(ci, self.home)
+        settings.write_text("{}")
+        install_mac.install_files(ci, self.home)
+        self.assertEqual(json.loads(self.config.read_text()), self.settings)
+        self.assertEqual((self.home / "cloudbuild.yaml").read_text(), "cloudbuild.yaml")
+        self.assertEqual((self.home / "cloud_check.py").read_text(), "cloud_check.py")
 
     def test_baseline_survives_reinstall_and_can_backfill_one_platform(self):
         self.tags[self.tag] = self.sha

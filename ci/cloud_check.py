@@ -13,24 +13,27 @@ SOURCES = ["server/*.py", "Sources/CRimeShim/*.c", "Sources/CRimeShim/include/*.
            "rime/*.yaml"]
 
 
-def archive(commit, target):
-    subprocess.run(["git", "archive", "-o", target, commit, "--", *SOURCES], cwd=ROOT, check=True)
+def archive(commit, target, *, repo=ROOT):
+    subprocess.run(["git", "archive", "-o", target, commit, "--", *SOURCES], cwd=repo, check=True)
 
 
-def check(commit):
-    config = ROOT / "build/ci-settings.json"
-    defaults = json.loads(config.read_text(encoding="utf-8-sig")) if config.exists() else {}
-    project = os.getenv("TYPEFLOW_GCP_PROJECT") or defaults.get("project")
-    bucket = os.getenv("TYPEFLOW_CI_BUCKET") or defaults.get("bucket")
+def check(commit, *, repo=ROOT, settings=None):
+    if settings is None:
+        config = ROOT / "build/ci-settings.json"
+        defaults = json.loads(config.read_text(encoding="utf-8-sig")) if config.exists() else {}
+        project = os.getenv("TYPEFLOW_GCP_PROJECT") or defaults.get("project")
+        bucket = os.getenv("TYPEFLOW_CI_BUCKET") or defaults.get("bucket")
+    else:
+        project, bucket = settings["project"], settings["bucket"]
     if not project or not bucket or not bucket.startswith("gs://"):
         raise ValueError("Configure TYPEFLOW_GCP_PROJECT and TYPEFLOW_CI_BUCKET first")
     print(f"Cloud Build: {commit} -> {project}, {bucket}/source", flush=True)
     with tempfile.TemporaryDirectory() as directory:
         source = Path(directory) / "tests.tar.gz"
-        archive(commit, source)
+        archive(commit, source, repo=repo)
         subprocess.run([
             CLOUD, "builds", "submit", source, "--project", project,
-            "--config", ROOT / "ci/cloudbuild.yaml", "--region", "us-central1",
+            "--config", Path(__file__).with_name("cloudbuild.yaml"), "--region", "us-central1",
             "--service-account", f"projects/{project}/serviceAccounts/typeflow-ci@{project}.iam.gserviceaccount.com",
             "--gcs-source-staging-dir", bucket.rstrip("/") + "/source",
             "--suppress-logs", "--quiet",
